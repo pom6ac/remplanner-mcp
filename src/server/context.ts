@@ -235,7 +235,7 @@ export class ServerContext {
         (this.depsOverride?.openPreviewEditor ?? base.openPreviewEditor!)(s, objectId, planId, { ...editorOpts, anonymous: editorOpts?.anonymous ?? anon });
       this.workspaceInternal = new Workspace(deps);
     }
-    const project = await this.workspaceInternal.open(objectId, planId, { anon: opts.anon });
+    const project = await this.workspaceInternal.open(objectId, this.resolvePlanId(objectId, planId), { anon: opts.anon });
     // major 376 №3 (ИБ): предупреждение о строках модели, которые редактор
     // вставляет в HTML без экранирования (пользовательские листы); редактор с
     // таким проектом в Chromium MCP не запускается (ensureEditor fail-closed)
@@ -243,6 +243,28 @@ export class ServerContext {
       `модель содержит строку, которую редактор вставляет в HTML без экранирования (${u.collection}[${u.id.slice(0, 20)}].${u.field}) — редактор/сохранение заблокированы`,
     );
     return { project, compact: compactModel(this.workspaceInternal.model), warnings };
+  }
+
+  /**
+   * Планировка проекта: явный plan_id, иначе cookie object_plan_id при совпадении
+   * object_id, иначе "1". Номер планировки не равен "1" (живой случай: проект
+   * 123456 → plan 654321): GET по plan_id=1 отдаёт не тот лист, а редактор
+   * открывается на 654321 и первое же изменение падает EDITOR_PROJECT_MISMATCH.
+   * Публичный: project_open (tools-projects) проверяет привязку plan_id к
+   * объекту по ИТОГОВОМУ номеру — выбор из cookie не должен обходить эту
+   * проверку (P1, PR #70).
+   */
+  resolvePlanId(objectId: string, requested: string): string {
+    const explicit = requested.trim();
+    if (explicit !== "" && explicit !== "1") return explicit;
+    const session = this.session();
+    const cookie = (name: string): string =>
+      (session.cookies as { name: string; value: string }[]).find((c) => c.name === name)?.value ?? "";
+    if (cookie("object_id") === objectId) {
+      const fromCookie = cookie("object_plan_id");
+      if (fromCookie !== "") return fromCookie;
+    }
+    return explicit !== "" ? explicit : "1";
   }
 
   /**

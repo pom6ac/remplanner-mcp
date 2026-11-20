@@ -226,14 +226,18 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
       async (args) => {
         const objectId = args["object_id"] as string;
         const explicitPlanId = args["plan_id"] as string | undefined;
-        const planId = explicitPlanId ?? "1";
+        // 503: планировка — явный plan_id, иначе cookie object_plan_id при
+        // совпадении object_id, иначе «1» (см. ServerContext.resolvePlanId)
+        const planId = ctx.resolvePlanId(objectId, explicitPlanId ?? "");
         // 468 (P1) + 471 (ревью 469 №3): привязка plan_id к объекту — ДО
         // переключения рабочего пространства. Сайт на несуществующий plan_id
         // МОЛЧА отдаёт пустую модель (проба 468-1); отказ после ctx.open уже
         // заменил бы модель/историю и сбросил dirty. Проверяются ВСЕ явно
-        // переданные plan_id, включая «1» (такой неверный ID в пробе 468-1).
+        // переданные plan_id, включая «1» (такой неверный ID в пробе 468-1),
+        // а также планировка, выбранная из cookie (503): выбор из cookie не
+        // должен обходить проверку привязки object_id ↔ plan_id.
         const planWarnings: string[] = [];
-        if (explicitPlanId !== undefined) {
+        if (explicitPlanId !== undefined || planId !== "1") {
           try {
             const html = await ctx.plannerPage(ctx.session(), objectId);
             const listing = parsePlanListing(html);
