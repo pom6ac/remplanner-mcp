@@ -961,6 +961,48 @@ export function itemsRenderDiagInPage(ids: string[]): RenderDiag {
   return { statuses, svg: Boolean(svg), activeSheet, itemsInEditor, sizes };
 }
 
+/** Элемент-цель скриншота render_plan. */
+export type RenderTarget = { selector: string; index: number };
+
+/**
+ * Выбор элемента для скриншота плана (исполняется в page.evaluate —
+ * экспортирован для офлайн-тестов с мок DOM).
+ *
+ * 1) главный слой плана — #main_svg. Приоритет над эвристикой «самый большой svg»:
+ * оверлеи-«обложки» (svgCover/cover, 1 ребёнок) на весь холст после ресайза viewport
+ * дают пустой белый PNG.
+ * 2) видимый #canvas_v2_wrapper; 3) самый большой непустой svg (>1 ребёнка — пустые
+ * слои-обложки планом не являются); 4) первый видимый canvas.
+ */
+export function pickRenderTargetInPage(): RenderTarget | null {
+  const box = (el: Element | null): { w: number; h: number } => {
+    if (!el) return { w: 0, h: 0 };
+    const r = el.getBoundingClientRect();
+    return { w: r.width, h: r.height };
+  };
+  const wrapper = document.querySelector("#canvas_v2_wrapper");
+  const main = document.querySelector("#main_svg");
+  const mb = box(main);
+  if (mb.w > 100 && mb.h > 100) return { selector: "#main_svg", index: 0 };
+  if (box(wrapper).h > 50) return { selector: "#canvas_v2_wrapper", index: 0 };
+  const svgs = [...(wrapper?.querySelectorAll("svg") ?? [])];
+  let best = -1;
+  let bestArea = 0;
+  svgs.forEach((svg, i) => {
+    const b = box(svg);
+    // пустые слои-обложки планом не являются
+    if (svg.childElementCount > 1 && b.w > 100 && b.h > 100 && b.w * b.h > bestArea) {
+      best = i;
+      bestArea = b.w * b.h;
+    }
+  });
+  if (best >= 0) return { selector: "#canvas_v2_wrapper svg", index: best };
+  const canvases = [...document.querySelectorAll("canvas")];
+  const visIdx = canvases.findIndex((c) => { const b = box(c); return b.w > 100 && b.h > 100; });
+  if (visIdx >= 0) return { selector: "canvas", index: visIdx };
+  return null;
+}
+
 /**
  * Рендер плана в PNG: переключение листа, скриншот элемента #canvas_v2_wrapper.
  * Публичные точки редактора ($Project.setPlanName / $Project.focus) опциональны:
@@ -1017,6 +1059,12 @@ export async function renderPlan(page: Page, options: RenderOptions): Promise<Bu
     const vp = page.viewportSize();
     if (vp && vp.width !== width) {
       await page.setViewportSize({ width, height: Math.round((width * vp.height) / vp.width) });
+      // ждать переразложения SVG: по устаревшему bbox скриншот берёт пустой оверлей
+      await page.waitForFunction((w) => {
+        const m = document.querySelector("#main_svg");
+        if (!m) return true;
+        return Math.abs(m.getBoundingClientRect().width - w) <= 2;
+      }, width, { timeout: 3000, polling: 100 }).catch(() => {});
       await page.waitForTimeout(400);
     }
   }
@@ -1028,30 +1076,7 @@ export async function renderPlan(page: Page, options: RenderOptions): Promise<Bu
   await page.waitForTimeout(600);
   // план редактора — SVG внутри #canvas_v2_wrapper; сам wrapper может иметь нулевую
   // высоту (SVG inline переполняет его) — берём первый ВИДИМЫЙ элемент (живая проба)
-  const target = await page.evaluate(() => {
-    const box = (el: Element | null): { w: number; h: number } => {
-      if (!el) return { w: 0, h: 0 };
-      const r = el.getBoundingClientRect();
-      return { w: r.width, h: r.height };
-    };
-    const wrapper = document.querySelector("#canvas_v2_wrapper");
-    if (box(wrapper).h > 50) return { selector: "#canvas_v2_wrapper", index: 0 };
-    const svgs = [...(wrapper?.querySelectorAll("svg") ?? [])];
-    let best = -1;
-    let bestArea = 0;
-    svgs.forEach((svg, i) => {
-      const b = box(svg);
-      if (b.w > 100 && b.h > 100 && b.w * b.h > bestArea) {
-        best = i;
-        bestArea = b.w * b.h;
-      }
-    });
-    if (best >= 0) return { selector: "#canvas_v2_wrapper svg", index: best };
-    const canvases = [...document.querySelectorAll("canvas")];
-    const visIdx = canvases.findIndex((c) => { const b = box(c); return b.w > 100 && b.h > 100; });
-    if (visIdx >= 0) return { selector: "canvas", index: visIdx };
-    return null;
-  }).catch(() => null);
+  const target = await page.evaluate(pickRenderTargetInPage).catch(() => null);
   if (!target) {
     throw new McpError("EDITOR_INCOMPATIBLE", "не найден видимый элемент плана (#canvas_v2_wrapper/svg/canvas)");
   }
