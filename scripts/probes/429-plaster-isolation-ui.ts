@@ -276,15 +276,7 @@ try {
     process.exit(1);
   }
 
-  // 1. Свежесть бандла: editor_status против офлайн-копий
-  const st = await call("editor_status", {}) as { global_version?: unknown; compatible?: unknown };
-  const liveV = st["global_version"] === null || st["global_version"] === undefined ? null : Number(st["global_version"]);
-  const v268 = offlineVersion("268-app.js");
-  const v429 = offlineVersion("429-app.js");
-  check(v268 !== null && liveV === v268, `свежесть офлайн-копии 268-app.js: editor_status global_version=${String(liveV)}, копия=${String(v268)}`);
-  check(v429 !== null && liveV === v429, `свежесть офлайн-копии 429-app.js (этап 429): editor_status global_version=${String(liveV)}, копия=${String(v429)}`);
-
-  // 2. Открытие dev-объекта + гард плана
+  // 1. Открытие dev-объекта + гард плана
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
   await call("render_plan", {});
   await assertEditorPlanMatch(editorOf(), ids.planId);
@@ -292,6 +284,14 @@ try {
   const editor = editorOf();
   if (!editor) throw new Error("редактор не открыт — рекон разметки невозможен");
   const page = editor.page;
+
+  // 2. Свежесть бандла: editor_status (редактор уже открыт) против офлайн-копий
+  const st = await call("editor_status", {}) as { global_version?: unknown; compatible?: unknown };
+  const liveV = st["global_version"] === null || st["global_version"] === undefined ? null : Number(st["global_version"]);
+  const v268 = offlineVersion("268-app.js");
+  const v429 = offlineVersion("429-app.js");
+  check(v268 !== null && liveV === v268, `свежесть офлайн-копии 268-app.js: editor_status global_version=${String(liveV)}, копия=${String(v268)}`);
+  check(v429 !== null && liveV === v429, `свежесть офлайн-копии 429-app.js (этап 429): editor_status global_version=${String(liveV)}, копия=${String(v429)}`);
 
   // 3. Рекон разметки листов (без кликов по комнате)
   const TARGET_KEYS = ["plaster_wall", "isolation_wall", "isolation_ceiling_cotton"] as const;
@@ -338,7 +338,7 @@ try {
   const room = chooseRoom(bm);
   const centerClick = roomCenterClick(room.poly);
   const faceClick = wallFaceClick(room.poly);
-  console.log(`комната съёма: ${room.rid} (id обезличен в эталонах), клик центра ${JSON.stringify(centerClick)}, у стены ${JSON.stringify(faceClick)}`);
+  console.log(`комната съёма: (id только в журнале ${CAPTURED.split("/").pop()}), клик центра ${JSON.stringify(centerClick)}, у стены ${JSON.stringify(faceClick)}`);
 
   let candidateN = 0;
   for (const cand of candidates.slice(0, 3)) {
