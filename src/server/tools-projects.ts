@@ -18,6 +18,7 @@ import {
   type ResolvedRootedPath,
 } from "../paths-root.ts";
 import { PRO_TOOL_GROUPS, assertProToolAllowed } from "./pro.ts";
+import { parsePlanListing, assertPlanInListing } from "../variants.ts";
 import { digestDiffExcerpt, exportEditorPdf, exportEditorPng, pageEditDigestInPage, PRINTER_SHEET_KEYS, publishExport, withExportLock } from "../export.ts";
 import { modelHash } from "../model/canonical.ts";
 import type { Page } from "playwright-core";
@@ -222,8 +223,31 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
       },
       async (args) => {
         const objectId = args["object_id"] as string;
-        const planId = (args["plan_id"] as string | undefined) ?? "1";
+        const explicitPlanId = args["plan_id"] as string | undefined;
+        const planId = explicitPlanId ?? "1";
+        // 468 (P1) + 471 (ревью 469 №3): привязка plan_id к объекту — ДО
+        // переключения рабочего пространства. Сайт на несуществующий plan_id
+        // МОЛЧА отдаёт пустую модель (проба 468-1); отказ после ctx.open уже
+        // заменил бы модель/историю и сбросил dirty. Проверяются ВСЕ явно
+        // переданные plan_id, включая «1» (такой неверный ID в пробе 468-1).
+        const planWarnings: string[] = [];
+        if (explicitPlanId !== undefined) {
+          try {
+            const html = await ctx.plannerPage(ctx.session(), objectId);
+            const listing = parsePlanListing(html);
+            if (listing.complete) assertPlanInListing(listing, objectId, planId);
+            else if (listing.partial) {
+              planWarnings.push("привязка plan_id к объекту не проверена: перечень планировок распознан частично (элементы вне контейнера #planner_subobjects) — перечень «нет данных»");
+            } else {
+              planWarnings.push("привязка plan_id к объекту не проверена: перечень планировок в разметке страницы /planner/ не распознан");
+            }
+          } catch (e) {
+            if (e instanceof McpError && e.code === "NOT_FOUND") throw e;
+            planWarnings.push(`привязка plan_id к объекту не проверена (${e instanceof Error ? e.message : "ошибка чтения страницы"})`);
+          }
+        }
         const res = await ctx.open(objectId, planId);
+        res.warnings.push(...planWarnings);
         return ok(res);
       },
     ),

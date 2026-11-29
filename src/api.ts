@@ -124,6 +124,29 @@ export async function fetchClientPage(session: SessionState): Promise<string> {
   return res.text();
 }
 
+/**
+ * GET страницы /planner/ (только чтение; этап 468): серверный рендер содержит
+ * перечень этажей/планировок (#planner_subobjects) — единственный известный
+ * источник перечня вариантов. authkey страницы наружу не возвращается.
+ */
+export async function fetchPlannerPage(session: SessionState, objectId: string, planId?: string): Promise<string> {
+  const q = new URLSearchParams({ object_id: objectId });
+  if (planId !== undefined) q.set("plan_id", planId);
+  await globalLimiter.acquire();
+  const res = await fetch(`${BASE_URL}/planner/?${q.toString()}`, {
+    headers: {
+      cookie: cookieHeader(session, "remplanner.ru"),
+      "user-agent": USER_AGENT,
+      referer: `${BASE_URL}/client/`,
+    },
+    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+  });
+  if (res.status === 403 || res.status === 429) {
+    throw new McpError("CAPTCHA_REQUIRED", `сайт ответил ${res.status} на /planner/`);
+  }
+  return res.text();
+}
+
 /** Статус сессии по странице ЛК: logged_in, тариф, проекты. */
 export async function checkStatus(session: SessionState): Promise<ClientPageInfo> {
   return parseClientPage(await fetchClientPage(session));
@@ -153,7 +176,45 @@ export type LoadedModel = {
   /** Сырой floors из ответа GET (этажи/планировки объекта) — для гардов проб
    *  «PLAN_ID принадлежит объекту» (ревью 319 №3); форма не нормализуется. */
   floors?: unknown;
+  /** Форма поля switches ответа — ТОЛЬКО тип (ревью 477 blocker №1):
+   *  значение поля наружу не передаётся, произвольные строки ответа сайта
+   *  не попадают в вывод инструментов. */
+  switches_form?: "array" | "object" | "null" | "scalar" | "absent";
 };
+
+/**
+ * ID из ответа сайта — только числовая строка (ревью 473 №1): нечисловое
+ * значение не выводится и не используется (в ошибках и логах — маска, само
+ * значение наружу не идёт).
+ */
+const NUMERIC_ID_RE = /^\d+$/;
+function requireIdField(name: string, value: unknown): string {
+  const s = String(value ?? "");
+  if (s !== "" && !NUMERIC_ID_RE.test(s)) {
+    throw new McpError("SITE_ERROR", `в ответе загрузки поле ${name} не является числовым id — значение скрыто (в вывод не попадает)`);
+  }
+  return s;
+}
+
+/**
+ * units — только фиксированный перечень (ревью 477 blocker №1): произвольная
+ * строка ответа сайта сквозно не передаётся; незнакомое значение — «cm»
+ * (значение по умолчанию сайта), само оно наружу не идёт.
+ */
+const UNITS_WHITELIST = new Set(["cm", "mm"]);
+
+function requireUnits(value: unknown): string {
+  return typeof value === "string" && UNITS_WHITELIST.has(value) ? value : "cm";
+}
+
+/** Форма поля switches — только тип, значение наружу не идёт (ревью 477 blocker №1). */
+function switchesForm(value: unknown): NonNullable<LoadedModel["switches_form"]> {
+  if (value === undefined) return "absent";
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  if (typeof value === "object") return "object";
+  return "scalar";
+}
 
 /** Разбор ответа GET /setup/api/planner/: data — строка JSON модели. */
 export function parseLoadResponse(body: RawLoadResponse): LoadedModel {
@@ -168,13 +229,14 @@ export function parseLoadResponse(body: RawLoadResponse): LoadedModel {
     throw new McpError("SITE_ERROR", "строка data не является JSON модели");
   }
   return {
-    object_id: String(body.object_id ?? ""),
-    plan_id: String(body.plan_id ?? ""),
-    save_id: String(body.save_id ?? ""),
-    units: body.units ?? "cm",
+    object_id: requireIdField("object_id", body.object_id),
+    plan_id: requireIdField("plan_id", body.plan_id),
+    save_id: requireIdField("save_id", body.save_id),
+    units: requireUnits(body.units),
     model,
     data_empty: body.data.trim() === "",
     floors: body.floors,
+    switches_form: switchesForm(body.switches),
   };
 }
 

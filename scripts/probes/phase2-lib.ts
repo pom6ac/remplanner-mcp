@@ -50,7 +50,12 @@ export async function clearFog(page: Page) {
 export async function newAnonProject(browser: Browser): Promise<Page> {
   const ctx = await browser.newContext({ viewport: { width: 1600, height: 1000 }, locale: "ru-RU" });
   const page = await ctx.newPage();
-  page.on("pageerror", (e) => console.error("[pageerror]", String(e).slice(0, 300)));
+  // ревью 477 major №3: текст ошибки страницы наружу не идёт — только факт и счётчик
+  let pageErrors = 0;
+  page.on("pageerror", () => {
+    pageErrors++;
+    console.error(`[pageerror] ошибка страницы (текст скрыт; счётчик=${pageErrors})`);
+  });
   await page.goto(BASE + "/planner/", { waitUntil: "domcontentloaded" });
   await Promise.all([
     page.waitForNavigation({ timeout: 60000 }).catch(() => null),
