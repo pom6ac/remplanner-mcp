@@ -237,31 +237,39 @@ try {
   await delay(3000);
 
   // === №6: PNG листа по старым именам навигации ===
-  console.log("=== №6: PNG листа water → активный лист waterplan; PNG листа a → init ===");
-  const png6a = await call("project_export_png", { sheet: "water" }) as { path?: string; bytes?: number; sheets?: string[]; png?: { width: number | null; height: number | null } };
-  const ihdr6a = pngIhdr(readBuf(png6a));
-  check(ihdr6a.magic && (ihdr6a.width ?? 0) > 0, `№6: PNG листа water целая картинка ${ihdr6a.width}x${ihdr6a.height}`);
-  const plan6a = await pageOf().evaluate(() => String((window as unknown as { plan?: unknown }).plan));
-  check(plan6a === "water", `№6: активный лист страницы после переключения: ${plan6a} (ожидался water)`);
-  const nav6a = await pageOf().evaluate(() => {
-    const active = document.querySelector("#groups_navi_wrapper .groups_navi_item.active");
-    return active instanceof HTMLElement ? active.dataset["plan"] ?? null : null;
-  });
-  check(nav6a === "waterplan", `№6: активный пункт навигации data-plan=${nav6a} (ожидался waterplan — старое имя)`);
+  // 448: пара PNG water → PNG a повторяется REMPLANNER_PROBE_PNG_PAIRS раз
+  // (по умолчанию 1, максимум 3): повторная подготовка PNG с листом на той же
+  // странице после PNG water — именно здесь ревью 447 M1 ловило потерянный
+  // клик (cookie waterplan → отложенный change_group из restore).
+  const pngPairs = Math.min(Math.max(Number(process.env["REMPLANNER_PROBE_PNG_PAIRS"] ?? "1") || 1, 1), 3);
+  console.log(`=== №6: PNG листа water → активный лист waterplan; PNG листа a → init (пар: ${pngPairs}) ===`);
+  for (let pair = 1; pair <= pngPairs; pair++) {
+    if (pair > 1) await delay(3000);
+    const png6a = await call("project_export_png", { sheet: "water" }) as { path?: string; bytes?: number; sheets?: string[]; png?: { width: number | null; height: number | null } };
+    const ihdr6a = pngIhdr(readBuf(png6a));
+    check(ihdr6a.magic && (ihdr6a.width ?? 0) > 0, `№6/${pair}: PNG листа water целая картинка ${ihdr6a.width}x${ihdr6a.height}`);
+    const plan6a = await pageOf().evaluate(() => String((window as unknown as { plan?: unknown }).plan));
+    check(plan6a === "water", `№6/${pair}: активный лист страницы после переключения: ${plan6a} (ожидался water)`);
+    const nav6a = await pageOf().evaluate(() => {
+      const active = document.querySelector("#groups_navi_wrapper .groups_navi_item.active");
+      return active instanceof HTMLElement ? active.dataset["plan"] ?? null : null;
+    });
+    check(nav6a === "waterplan", `№6/${pair}: активный пункт навигации data-plan=${nav6a} (ожидался waterplan — старое имя)`);
 
-  await delay(3000);
+    await delay(3000);
 
-  const png6b = await call("project_export_png", { sheet: "a" }) as { path?: string; bytes?: number; sheets?: string[] };
-  const ihdr6b = pngIhdr(readBuf(png6b));
-  check(ihdr6b.magic && (ihdr6b.width ?? 0) > 0, `№6: PNG листа a целая картинка ${ihdr6b.width}x${ihdr6b.height}`);
-  check(JSON.stringify(png6b["sheets"]) === JSON.stringify(["a"]), `№6: ответ sheets=[a] (${JSON.stringify(png6b["sheets"])})`);
-  const plan6b = await pageOf().evaluate(() => String((window as unknown as { plan?: unknown }).plan));
-  check(plan6b === "a", `№6: активный лист страницы: ${plan6b} (ожидался a)`);
-  const nav6b = await pageOf().evaluate(() => {
-    const active = document.querySelector("#groups_navi_wrapper .groups_navi_item.active");
-    return active instanceof HTMLElement ? active.dataset["plan"] ?? null : null;
-  });
-  check(nav6b === "init", `№6: активный пункт навигации data-plan=${nav6b} (ожидался init — старое имя)`);
+    const png6b = await call("project_export_png", { sheet: "a" }) as { path?: string; bytes?: number; sheets?: string[] };
+    const ihdr6b = pngIhdr(readBuf(png6b));
+    check(ihdr6b.magic && (ihdr6b.width ?? 0) > 0, `№6/${pair}: PNG листа a целая картинка ${ihdr6b.width}x${ihdr6b.height}`);
+    check(JSON.stringify(png6b["sheets"]) === JSON.stringify(["a"]), `№6/${pair}: ответ sheets=[a] (${JSON.stringify(png6b["sheets"])})`);
+    const plan6b = await pageOf().evaluate(() => String((window as unknown as { plan?: unknown }).plan));
+    check(plan6b === "a", `№6/${pair}: активный лист страницы: ${plan6b} (ожидался a)`);
+    const nav6b = await pageOf().evaluate(() => {
+      const active = document.querySelector("#groups_navi_wrapper .groups_navi_item.active");
+      return active instanceof HTMLElement ? active.dataset["plan"] ?? null : null;
+    });
+    check(nav6b === "init", `№6/${pair}: активный пункт навигации data-plan=${nav6b} (ожидался init — старое имя)`);
+  }
 
   // === Экспорт не меняет сервер: canon-дифф после и vs бэкап-430 ===
   await delay(3000);
