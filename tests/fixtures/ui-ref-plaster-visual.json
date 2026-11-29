@@ -1,0 +1,47 @@
+{
+ "_source": "Клик мышью в UI (инструмент «Штукатурка стен под правило», plannertool_plaster_visual, лист «Штукатурка», клик в комнате — создана часть на одном ребре): dev-объект PRO-аккаунта, scripts/probes/430d-persist-3d-pdf.ts (фаза A), рабочая модель project.copy(\"server\") после клика, global_version 769, 2026-11-29. Обезличено: id комнат заменены на RR*, id частей на P*, координаты сохранены (см, система листа). ВАЖНО (находка 430d): запись «живая» только в рабочей модели страницы; project_save MCP пишет host.model() (модель без кликов UI) — живая часть при этом теряется и на сервере после save/reopen остаются только заглушки {exist:false} (сверка канон-диффом). Для MCP-инструментов штукатурки/изоляции запись должна попадать в модель, которую пишет save (открытый вопрос этапа реализации).",
+ "global_version": "769",
+ "tool": "plaster_visual",
+ "sheet": "shtukaturka",
+ "click": "центр bounding box комнаты RR2; порог редактора 40 см до ребра: дальше — «на всю комнату» (части на всех рёбрах, кроме стеклянных skip_materials), ближе — только это ребро (observed: клик в 45+ см от стен попал на ребро — создана 1 часть из 10)",
+ "record_format": {
+  "note": "массив rooms2[rid].plasters параллелен demolines комнаты (элемент i = ребро i); пустая запись — {exist:false}; живая запись ниже",
+  "skeleton_entry": { "exist": false },
+  "array_length_example": 10,
+  "live_entry": {
+   "exist": true,
+   "parts": {
+    "P1": {
+     "id": "P1",
+     "type": "plaster_visual",
+     "layer": 1,
+     "line": { "p1": { "x": 777, "y": 356.299 }, "p2": { "x": 777, "y": 670.1 } },
+     "line_wall": { "p1": { "x": 777, "y": 356.299 }, "p2": { "x": 777, "y": 670.1 } },
+     "distance": 323.8
+    }
+   }
+  },
+  "field_notes": "type — ключ кнопки инструмента (plaster_visual/plaster_full для plasters; isolation_cotton/penoplex/zips/soundline/membrane/roll для isolations); line — отрезок части, line_wall — опорное ребро (координаты пересчитываются редактором); часть — DecorLineBase.serialize бандла (поля distance/height/height_from_floor/props — по инструменту); сериализация при save — $PlasterLining.serialize (ManagerLining), slopes — serialize_slopes (словарь, ключ привязан к скату проёма)"
+ },
+ "derived": {
+  "slopes_dict_example": { "SLOPE1_l1": { "exist": false }, "SLOPE1_l2": { "exist": false } },
+  "ceiling_polygons_example": [
+   {
+    "exist": false,
+    "polygon": [
+     { "x": 767, "y": 261.2999 },
+     { "x": 767, "y": 351.2999 },
+     { "x": 782, "y": 351.2999 },
+     { "x": 782, "y": 675.1 },
+     { "x": 377.2999, "y": 675.1 },
+     { "x": 377.2999, "y": 261.3 }
+    ]
+   }
+  ],
+  "note": "заглушки {exist:false} в plasters/isolations и скатах пересоздаются редактором при открытии/restore комнат и попадают в сохранённую модель как производные — допустимое расхождение при сверке save (решение координатора этапа 430)"
+ },
+ "post_save": {
+  "note": "после save/reopen (независимый loadModel) живых записей НЕТ: сервер содержит только skeleton-записи {exist:false} (черновики эталонов 430b: tmp/430-etalon-plaster_visual.json и ещё 9; raw-дампы 430d: tmp/430d-working-*.json, tmp/430d-server-1.json — вне git). Формат живой записи — по бандлу DecorLiningBase.create_line/DecorLineBase.serialize (429 §3) и живому клику 430d (выше)",
+  "removal": "снятие — remove_plaster/remove_isolation (free): eraser удаляет части (клик в комнате — все рёбра, у ребра — это ребро); когда частей нет — запись снова {exist:false}"
+ }
+}
