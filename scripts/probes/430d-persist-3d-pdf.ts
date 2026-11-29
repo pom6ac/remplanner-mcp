@@ -139,6 +139,9 @@ const canvasStats = (page: import("playwright-core").Page) => page.evaluate(() =
 
 let roGuard: Awaited<ReturnType<typeof readonlyGuard>> | null = null;
 const consoleErrors: string[] = [];
+/** REMPLANNER_PROBE_PHASES — какие фазы выполнять (по умолчанию ABC; повторные прогоны: BC). */
+const PHASES = process.env["REMPLANNER_PROBE_PHASES"] ?? "ABC";
+const wantPhase = (p: string): boolean => PHASES.includes(p);
 try {
   const ids = probeWriteEnv();
   const backupPath = join(ROOT, ".orca-reports", `backup-${ids.objectId}-430.json`);
@@ -161,6 +164,8 @@ try {
 
   // === Фаза A: plaster persist ===
   console.log("=== Фаза A: plaster persist ===");
+  if (!wantPhase("A")) console.log("пропущена (REMPLANNER_PROBE_PHASES=" + PHASES + ")");
+  else {
   await switchSheet(page, "shtukaturka");
   await clearFog(page);
   const pick = await pickTool(page, "plaster_visual");
@@ -248,13 +253,32 @@ try {
   for (const d of diffs.slice(0, 20)) console.log("  ", d);
   check(other.length === 0, "канон-дифф: кроме скатов расхождений нет (политика координатора)");
   if (other.length > 0) { console.error("СТОП по политике координатора: иное расхождение"); exitCode = 1; }
+  }
 
   // === Фаза B: 3D ===
   console.log("=== Фаза B: 3D /planner/visual/ ===");
-  try {
+  if (!wantPhase("B")) console.log("пропущена (REMPLANNER_PROBE_PHASES=" + PHASES + ")");
+  else try {
     const resp = await page.goto(`${BASE}/planner/visual/`, { waitUntil: "domcontentloaded", timeout: 90_000 });
     check(resp !== null && resp.status() === 200, `GET /planner/visual/: status=${resp ? resp.status() : "null"}`);
-    await page.waitForTimeout(25_000);
+    await page.waitForTimeout(30_000);
+    // выкачиваем бандлы visual-страницы для офлайн-разбора (п.3)
+    const bundles = await page.evaluate(async () => {
+      const urls = performance.getEntriesByType("resource").map((e) => e.name).filter((u) => /planner\.visual|render\.js|bundle1_51_2/.test(u));
+      const out: Record<string, string> = {};
+      for (const u of urls.slice(0, 6)) {
+        try { const r = await fetch(u); if (r.ok) out[u.split("/").slice(-1)[0]!.split("?")[0]!] = await r.text(); } catch { /* игнор */ }
+      }
+      return out;
+    });
+    for (const [name, body] of Object.entries(bundles)) {
+      writeFileSync(join(TMP, `430-visual-${name}`), body);
+      console.log(`бандл сохранён: tmp/430-visual-${name} (${body.length} байт)`);
+    }
+    const netAll = await page.evaluate(() =>
+      performance.getEntriesByType("resource").map((e) => `${e.name.split("?")[0]!.slice(-60)}`).filter((u) => /api\//.test(u)),
+    );
+    console.log(`сеть visual-страницы (api): ${netAll.length}`, JSON.stringify([...new Set(netAll)].slice(0, 12)));
     const scripts = await page.evaluate(() =>
       performance.getEntriesByType("resource").map((e) => e.name).filter((u) => /\.js/.test(u)).map((u) => u.split("/").slice(-1)[0]),
     );
@@ -293,10 +317,12 @@ try {
 
   // === Фаза C: PDF с корректным диалогом ===
   console.log("=== Фаза C: PDF (checkedPages) ===");
+  if (!wantPhase("C")) console.log("пропущена (REMPLANNER_PROBE_PHASES=" + PHASES + ")");
+  else {
   await page.goto(`${BASE}/planner/`, { waitUntil: "domcontentloaded", timeout: 90_000 });
   await page.waitForTimeout(12_000);
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
-  await call("render_plan", {});
+  await page.waitForTimeout(4000);
   const cur = await page.evaluate(() => String((window as any).plan));
   const pdfSetup = await page.evaluate((curPlan) => {
     const P: any = (window as any).$Printer;
@@ -334,6 +360,7 @@ try {
   }
   const pdfUrls: string[] = await page.evaluate(() => performance.getEntriesByType("resource").map((e) => e.name).filter((u) => /pdf_file_api|pdf_download/.test(u)));
   console.log(`сеть PDF-фазы (итог): ${pdfUrls.length} запросов; pdf_download: ${pdfUrls.filter((u) => /pdf_download/.test(u)).length}`);
+  }
 
   // модель не менялась от фаз B/C (фаза A уже сверена)
   const got3: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
