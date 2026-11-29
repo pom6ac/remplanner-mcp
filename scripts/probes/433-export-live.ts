@@ -124,9 +124,14 @@ try {
   const parsed1 = pdfPages(buf1);
   check(buf1.subarray(0, 5).toString("latin1") === "%PDF-", "№1: сигнатура %PDF- есть");
   check((pdf1["bytes"] ?? 0) > 10_000, `№1: bytes=${pdf1["bytes"]} > 10000`);
-  check(parsed1 !== null && (pdf1["sheets"] ?? []).length > 0 && parsed1 === (pdf1["sheets"] ?? []).length,
-    `№1: страницы (${parsed1}) == числу листов (${(pdf1["sheets"] ?? []).length}) — без обложки`);
+  // развёртки (projections) печатаются на НЕСКОЛЬКИХ страницах (addProjections),
+  // поэтому точное равенство — только когда развёрток в выборе нет
   const sheets1 = (pdf1["sheets"] ?? []) as string[];
+  if (sheets1.includes("projections")) {
+    check(parsed1 !== null && parsed1 >= sheets1.length, `№1: страниц (${parsed1}) >= листов (${sheets1.length}) — развёртки добавляют страницы`);
+  } else {
+    check(parsed1 !== null && sheets1.length > 0 && parsed1 === sheets1.length, `№1: страницы (${parsed1}) == числу листов (${sheets1.length}) — без обложки`);
+  }
   check(sheets1.includes("radiators"), `№1: лист radiators выбран (старый фонд radiator_old): ${JSON.stringify(sheets1)}`);
   check(sheets1.includes("water"), `№1: лист water выбран (вводы воды): ${JSON.stringify(sheets1)}`);
   await assertEditorPlanMatch(editorOf(), ids.planId);
@@ -136,14 +141,17 @@ try {
 
   // === №2: изменение стены → сразу PNG (без render_plan) → модель страницы отражает ===
   console.log("=== №2: wall_move → сразу project_export_png; страница отражает изменение; undo ===");
-  const mg1 = await call("model_get", {}) as { walls?: Record<string, { site_id?: string; from?: [number, number]; to?: [number, number] }> };
-  const wallEntry = Object.entries(mg1.walls ?? {}).find(([, w]) => typeof w.site_id === "string" && w.from && w.to);
+  const mg1 = await call("model_get", {}) as { walls?: Array<{ id?: string; site_id?: string; from?: [number, number]; to?: [number, number] }> | Record<string, { id?: string; site_id?: string; from?: [number, number]; to?: [number, number] }> };
+  const wallList = Object.values(mg1.walls ?? {});
+  const wallEntry = wallList.find((w) => typeof w.site_id === "string" && w.from && w.to && w.id);
   if (!wallEntry) {
-    check(false, "№2: в модели нет стены с site_id и координатами — сценарий пропущен");
+    check(false, "№2: в модели нет стены с id/site_id и координатами — сценарий пропущен");
   } else {
-    const wallKey = wallEntry[0];
-    const siteId = String(wallEntry[1].site_id);
-    const wallBefore = { from: wallEntry[1].from!, to: wallEntry[1].to! };
+    const wallKey = String(wallEntry.id);
+    const siteId = String(wallEntry.site_id);
+    const wallBefore = { from: wallEntry.from!, to: wallEntry.to! };
+    const wallOf = (mg: { walls?: Array<{ id?: string; from?: [number, number]; to?: [number, number] }> | Record<string, { id?: string; from?: [number, number]; to?: [number, number] }> }) =>
+      Object.values(mg.walls ?? {}).find((w) => w.id === wallKey);
     // координаты страницы (см) против компакта (мм) — сравнение с допуском 0.5 мм
     const pageWallCoord = async (): Promise<string> =>
       JSON.stringify(await pageOf().evaluate((sid: string) => {
@@ -160,8 +168,9 @@ try {
     check(near(beforePage, compactCoord(wallBefore)), `№2: страница до переноса совпадает с моделью (${beforePage})`);
 
     await call("wall_move", { wall_id: wallKey, offset_mm: 10 });
-    const mg2 = await call("model_get", {}) as { walls?: Record<string, { from?: [number, number]; to?: [number, number] }> };
-    const moved = { from: mg2.walls?.[wallKey]?.from!, to: mg2.walls?.[wallKey]?.to! };
+    const mg2 = await call("model_get", {}) as { walls?: Array<{ id?: string; from?: [number, number]; to?: [number, number] }> | Record<string, { id?: string; from?: [number, number]; to?: [number, number] }> };
+    const movedW = wallOf(mg2)!;
+    const moved = { from: movedW.from!, to: movedW.to! };
     check(!near(beforePage, compactCoord(moved)), "№2: wall_move действительно сдвинул стену");
 
     // экспорт БЕЗ render_plan — подготовка внутри инструмента обязана синхронизировать
@@ -180,8 +189,9 @@ try {
     check((png2b["bytes"] ?? 0) > 10_000, "№2: PNG после undo получен");
     const revertedPage = await pageWallCoord();
     check(near(revertedPage, compactCoord(wallBefore)), `№2: после undo модель страницы вернулась (${revertedPage})`);
-    const mg3 = await call("model_get", {}) as { walls?: Record<string, { from?: [number, number]; to?: [number, number] }> };
-    check(JSON.stringify([mg3.walls?.[wallKey]?.from, mg3.walls?.[wallKey]?.to]) === JSON.stringify([wallBefore.from, wallBefore.to]),
+    const mg3 = await call("model_get", {}) as { walls?: Array<{ id?: string; from?: [number, number]; to?: [number, number] }> | Record<string, { id?: string; from?: [number, number]; to?: [number, number] }> };
+    const revertedW = wallOf(mg3)!;
+    check(JSON.stringify([revertedW.from, revertedW.to]) === JSON.stringify([wallBefore.from, wallBefore.to]),
       "№2: рабочая модель после undo == исходной");
   }
 

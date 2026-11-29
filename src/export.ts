@@ -206,16 +206,21 @@ const WATER_OLD_FUND_ITEMS: readonly string[] = [
  */
 export function extraSheetsForOldFund(model: Record<string, unknown> | undefined | null): string[] {
   if (!model || typeof model !== "object") return [];
-  const items = model["items"] as Record<string, { props?: { name?: string; demount?: number } }> | undefined;
+  // Форма модели сайта: items[id] — САМ props (id, name, pc, plan, demount, …);
+  // на всякий случай поддерживаем и вложенную форму {props:{…}}.
+  const items = model["items"] as
+    | Record<string, { name?: string; demount?: number; props?: { name?: string; demount?: number } }>
+    | undefined;
   if (!items || typeof items !== "object") return [];
   const out = new Set<string>();
   for (const item of Object.values(items)) {
-    const name = item?.props?.name;
+    const name = item?.name ?? item?.props?.name;
     if (!name) continue;
+    const demount = item?.demount ?? item?.props?.demount;
     if (name === "radiator_old") {
       // демонтированный радиатор рисуется только на листе демонтажа (b) —
       // его штатная эвристика уже включает по props.demount
-      if (item.props?.demount !== 1) out.add("radiators");
+      if (demount !== 1) out.add("radiators");
     } else if (WATER_OLD_FUND_ITEMS.includes(name)) {
       out.add("water");
     }

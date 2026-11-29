@@ -218,14 +218,16 @@ function pngBuf(width = 100, height = 80): Buffer {
 // ---------- №1: умолчание листов по профильным сущностям ----------
 
 test("437 №1: extraSheetsForOldFund — старый фонд даёт radiators/water, демонтаж и посторонние предметы — нет", () => {
+  // форма модели сайта: items[id] — сам props (name/plan/demount на верхнем уровне)
   const model = {
     items: {
-      i1: { props: { name: "radiator_old", plan: { a: 1 } } }, // старый радиатор
-      i2: { props: { name: "water_column_cold", plan: { a: 1 } } }, // ввод воды
-      i3: { props: { name: "water", plan: { a: 1 } } },
-      i4: { props: { name: "radiator_old", plan: { a: 1 }, demount: 1 } }, // демонтирован → нет
-      i5: { props: { name: "sofa", plan: { a: 1 } } }, // посторонний с plan.a → отрицательный контроль
-      i6: { props: { name: "sofa", plan: { furniture: 1 } } },
+      i1: { name: "radiator_old", plan: { a: 1 } }, // старый радиатор
+      i2: { name: "water_column_cold", plan: { a: 1 } }, // ввод воды
+      i3: { name: "water", plan: { a: 1 } },
+      i4: { name: "radiator_old", plan: { a: 1 }, demount: 1 }, // демонтирован → нет
+      i5: { name: "sofa", plan: { a: 1 } }, // посторонний с plan.a → отрицательный контроль
+      i6: { name: "sofa", plan: { furniture: 1 } },
+      i7: { props: { name: "ceiling_water", plan: { a: 1 } } }, // вложенная форма — тоже видна
     },
   };
   assert.deepEqual(extraSheetsForOldFund(model).sort(), ["radiators", "water"].sort());
@@ -238,7 +240,7 @@ test("437 №1: умолчание PDF — номера передаются я�
     editorPicks: ["a"], // бандл не помечает radiators/water (предметы с plan.a)
     walls: 5,
   });
-  const model = { items: { i1: { props: { name: "radiator_old", plan: { a: 1 } } }, i2: { props: { name: "water", plan: { a: 1 } } } } };
+  const model = { items: { i1: { name: "radiator_old", plan: { a: 1 } }, i2: { name: "water", plan: { a: 1 } } } };
   const p = await exportEditorPdf(page, { timeoutMs: 5000 }, "1", { model });
   const printer = page.__printer();
   assert.equal(printer["onCount"], 1, "on() вызван ровно один раз");
@@ -251,7 +253,7 @@ test("437 №1: умолчание PDF — номера передаются я�
 
 test("437 №1: отрицательный контроль — модель без старого фонда не добавляет листов", async () => {
   const page = makeFakePage({ editorPicks: ["a"], walls: 2 });
-  const model = { items: { i1: { props: { name: "sofa", plan: { a: 1 } } } } };
+  const model = { items: { i1: { name: "sofa", plan: { a: 1 } } } };
   const p = await exportEditorPdf(page, { timeoutMs: 5000 }, "1", { model });
   const call = (page.__printer()["onLog"] as Record<string, unknown>[])[0]!;
   assert.deepEqual([...(call["checkedPages"] as number[])].sort(), [1], "только лист a от эвристики");
