@@ -1273,11 +1273,11 @@ function roomHasCeilingNiches(room: RoomRec): boolean {
   );
 }
 
-function wallSigs(room: RoomRec, edges: RoomRec["edges"]): NonNullable<FinishSig["walls"]> {
+function wallSigs(room: RoomRec, edges: RoomRec["edges"], key: "decors" | "plasters" | "isolations" = "decors"): NonNullable<FinishSig["walls"]> {
   const out: NonNullable<FinishSig["walls"]> = [];
-  const decors = Array.isArray(room.decors) ? room.decors : [];
-  for (let i = 0; i < decors.length; i++) {
-    const d = decors[i] as { exist?: unknown; parts?: Record<string, Record<string, unknown>> } | undefined;
+  const container = Array.isArray(room[key]) ? room[key] : [];
+  for (let i = 0; i < container.length; i++) {
+    const d = container[i] as { exist?: unknown; parts?: Record<string, Record<string, unknown>> } | undefined;
     if (!d || d.exist !== true) continue;
     const e = edges?.[i];
     for (const part of Object.values(d.parts ?? {})) {
@@ -1574,6 +1574,7 @@ export const FINISH_LOSS_KINDS = [
   "floor_molding", "ceiling_molding", "niche",
   "ceiling_complex", "ceiling",
   "floor", "wall_side",
+  "plaster", "isolation",
   "foreign_ceiling",
 ] as const;
 export type FinishLossKind = (typeof FINISH_LOSS_KINDS)[number];
@@ -1605,11 +1606,15 @@ export const FINISH_LOSS_REGISTRY: readonly FinishLossRule[] = [
   { kind: "ceiling", label: "покрытие потолка", tool: "finish_ceiling_remove", order: 5 },
   { kind: "floor", label: "покрытие пола", tool: "finish_floor_remove", order: 6 },
   { kind: "wall_side", label: "отделку сторон стен", tool: "finish_wall_remove", order: 7 },
+  // штукатурка и изоляция (этап 450): комнаты, которая исчезает/сливается, записи
+  // plasters/isolations не переживают (как отделка сторон) — снятие до операции
+  { kind: "plaster", label: "штукатурку стен", tool: "room_plaster_remove", order: 8 },
+  { kind: "isolation", label: "изоляцию стен", tool: "room_isolation_remove", order: 9 },
   // n5 ревью 339: чужое покрытие при split снимается ластиком покрытия потолка
   // ИСХОДНОЙ комнаты — expCeils становится пустым, проверка частей не выполняется
   // (проба 339 .orca-reports/tmp/339-foreign-probe.ts: после removeCeilingFinish
   // problems пусты). Снятую отделку комнаты наносят заново после операции.
-  { kind: "foreign_ceiling", label: "чужое покрытие потолка", tool: "finish_ceiling_remove", order: 8 },
+  { kind: "foreign_ceiling", label: "чужое покрытие потолка", tool: "finish_ceiling_remove", order: 10 },
 ];
 
 export type FinishCompareResult = { problems: string[]; warnings: string[]; losses: FinishLoss[] };
@@ -1799,15 +1804,13 @@ export function finishCompare(
     }
   }
 
-  // 4. отделка сторон стен: каждая ожидаемая сторона должна быть покрыта частями got
-  //    по рёбрам. Принадлежность стороне ориентированная (ревью 98 N2): часть может
+  // 4. отделка сторон стен, штукатурка и изоляция (этап 450): каждая ожидаемая
+  //    сторона должна быть покрыта частями got по рёбрам (контейнеры decors/
+  //    plasters/isolations — единый формат DecorLiningBase по рёбрам комнаты).
+  //    Принадлежность стороне ориентированная (ревью 98 N2): часть может
   //    покрывать только сторону СВОЕЙ комнаты — чужая сторона той же стены не компенсирует
   //    потерю. При изменившейся топологии (normalize) отделка переживает разрез в
   //    комнате-наследнике (эталон 98: split), при merge не сверяется — предупреждение.
-  const gotPartsByRoom = new Map<string, WallPartSig[]>();
-  for (const [gk, gr] of Object.entries(got)) {
-    gotPartsByRoom.set(gk, wallSigs(gr, Array.isArray(gr.edges) ? gr.edges : undefined));
-  }
   /** Часть отделки пересекает ожидаемый отрезок по длине (хоть немного). */
   const overlapsExpLine = (w: { line: [Point, Point] }, g: { line: [Point, Point] }): boolean => {
     const t1 = projT(g.line[0], w.line[0], w.line[1]);
@@ -1830,8 +1833,13 @@ export function finishCompare(
     }
     return best <= PERP_TOL;
   };
+  const compareWallContainer = (key: "decors" | "plasters" | "isolations", lossKind: FinishLossKind, noun: string): void => {
+  const gotPartsByRoom = new Map<string, WallPartSig[]>();
+  for (const [gk, gr] of Object.entries(got)) {
+    gotPartsByRoom.set(gk, wallSigs(gr, Array.isArray(gr.edges) ? gr.edges : undefined, key));
+  }
   for (const [rid, room] of Object.entries(exp)) {
-    const expWallsList = wallSigs(room, Array.isArray(room.edges) ? room.edges : undefined);
+    const expWallsList = wallSigs(room, Array.isArray(room.edges) ? room.edges : undefined, key);
     if (expWallsList.length === 0) continue;
     const sameParams = (w: WallPartSig) => (g: { type: string; layer: number; height: number; fromFloor: number }): boolean =>
       g.type === w.type && g.layer === w.layer &&
@@ -1840,20 +1848,20 @@ export function finishCompare(
     if (!gid) {
       if (mode === "save") {
         for (const sig of expWallsList) {
-          add("wall_side", `room ${rid}: потеряна отделка стены ${sig.pid ?? "?"} (${sig.type}, слой ${sig.layer}) — комната не найдена на сервере`);
+          add(lossKind, `room ${rid}: потеряна ${noun} ${sig.pid ?? "?"} (${sig.type}, слой ${sig.layer}) — комната не найдена на сервере`);
         }
         continue;
       }
       const heir = heirOf.get(rid) ?? null;
       if (!heir) {
         for (const sig of expWallsList) {
-          add("wall_side", `room ${rid}: потеряна отделка стены ${sig.pid ?? "?"} (${sig.type}, слой ${sig.layer}) при split/merge`);
+          add(lossKind, `room ${rid}: потеряна ${noun} ${sig.pid ?? "?"} (${sig.type}, слой ${sig.layer}) при split/merge`);
         }
         continue;
       }
       if (heir.kind === "merge") {
         // merge: эталона наследования отделки сторон нет — не блокируем, предупреждение
-        warnings.push(`finish_topology_changed: room ${rid}: отделка сторон (${expWallsList.length}) при merge не сверяется — проверьте finish_get после сохранения`);
+        warnings.push(`finish_topology_changed: room ${rid}: ${noun} (${expWallsList.length}) при merge не сверяется — проверьте finish_get после сохранения`);
         continue;
       }
       // split: отделка переживает разрез в одной из частей (эталон 98: обе части без
@@ -1863,7 +1871,7 @@ export function finishCompare(
           (gotPartsByRoom.get(k) ?? []).some((g) => sameParams(w)(g) && nearRoom(g, k) && gotPartNear(w, g, gotW) !== null && overlapsExpLine(w, g)),
         );
         if (!survived) {
-          add("wall_side", `room ${rid}: потеряна отделка стены ${w.pid ?? "?"} (${w.type}, слой ${w.layer}) при split`);
+          add(lossKind, `room ${rid}: потеряна ${noun} ${w.pid ?? "?"} (${w.type}, слой ${w.layer}) при split`);
         }
       }
       continue;
@@ -1913,10 +1921,16 @@ export function finishCompare(
         covered = firstBadGap(expSpan, spans, openingsAxis, axisLen, END_TRIM_TOL, GAP_TOL) === null;
       }
       if (!covered) {
-        add("wall_side", `room ${rid}: потеряна отделка стены ${w.pid ?? "?"} (${w.type}, слой ${w.layer})`);
+        add(lossKind, `room ${rid}: потеряна ${noun} ${w.pid ?? "?"} (${w.type}, слой ${w.layer})`);
       }
     }
   }
+  };
+  compareWallContainer("decors", "wall_side", "отделка стены");
+  // штукатурка и изоляция (этап 450): тот же формат по рёбрам, потери — через
+  // FINISH_LOSS_REGISTRY (room_plaster_remove/room_isolation_remove)
+  compareWallContainer("plasters", "plaster", "штукатурка");
+  compareWallContainer("isolations", "isolation", "изоляция");
 
   // 5. плинтусы и ниши (245) — правила сопоставления те же, что у отделки сторон
   //    (точное совпадение комнаты — строгое покрытие рёбер с допусками UI; split —

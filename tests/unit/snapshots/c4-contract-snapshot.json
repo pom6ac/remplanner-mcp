@@ -4431,6 +4431,170 @@
    }
   },
   {
+   "name": "room_isolation_apply",
+   "description": "Нанести изоляцию стен в комнате (лист «Изоляция»; PRO). kind — ключ инструмента: isolation_cotton (минвата), isolation_penoplex (Пеноплэкс), isolation_zips (ZIPS), isolation_soundline (ЗвукЛайн), isolation_membrane (мембрана), isolation_roll (рулонная). scope=room — все рёбра комнаты (стеклянные и реечные стены пропускаются, как клик «на всю комнату»); scope=wall — только рёбра стороны стены wall_id. layer — слой части (по умолчанию 1). После правки вызывайте model_validate и project_save.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "room_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "метка R<n> из model_get или id комнаты"
+     },
+     "kind": {
+      "type": "string",
+      "minLength": 1,
+      "description": "ключ изоляции (isolation_cotton, isolation_penoplex, isolation_zips, isolation_soundline, isolation_membrane, isolation_roll)"
+     },
+     "scope": {
+      "type": "string",
+      "enum": [
+       "room",
+       "wall"
+      ],
+      "description": "room — вся комната, wall — сторона стены wall_id"
+     },
+     "wall_id": {
+      "description": "метка W<n> из model_get или id стены (только scope=wall)",
+      "type": "string",
+      "minLength": 1
+     },
+     "layer": {
+      "description": "слой части (по умолчанию 1)",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2
+     }
+    },
+    "required": [
+     "room_id",
+     "kind",
+     "scope"
+    ],
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
+   "name": "room_isolation_remove",
+   "description": "Снять изоляцию (инструмент remove_isolation — ластик листа «Изоляция»). scope=room — со всех рёбер комнаты; scope=wall — только со стороны стены wall_id. layer — снять только указанный слой.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "room_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "метка R<n> из model_get или id комнаты"
+     },
+     "scope": {
+      "default": "room",
+      "description": "room — вся комната, wall — сторона стены wall_id",
+      "type": "string",
+      "enum": [
+       "room",
+       "wall"
+      ]
+     },
+     "wall_id": {
+      "description": "метка W<n> из model_get или id стены (только scope=wall)",
+      "type": "string",
+      "minLength": 1
+     },
+     "layer": {
+      "description": "снять только слой (по умолчанию — весь)",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2
+     }
+    },
+    "required": [
+     "room_id"
+    ],
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
+   "name": "room_plaster_apply",
+   "description": "Нанести штукатурку в комнате (лист «Штукатурка»; PRO). kind — ключ инструмента: plaster_visual («под правило», стены), plaster_full (стены), plaster_visual_ceiling (потолок), plaster_full_ceiling (потолок). scope=room — все рёбра комнаты (стеклянные и реечные стены пропускаются, как клик «на всю комнату») или потолок; scope=wall — только сторона стены wall_id (для потолочных kind не допускается). layer — слой части (по умолчанию 1). Ответ — число созданных частей. После правки вызывайте model_validate и project_save.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "room_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "метка R<n> из model_get или id комнаты"
+     },
+     "kind": {
+      "type": "string",
+      "minLength": 1,
+      "description": "ключ штукатурки (plaster_visual, plaster_full, plaster_visual_ceiling, plaster_full_ceiling)"
+     },
+     "scope": {
+      "type": "string",
+      "enum": [
+       "room",
+       "wall"
+      ],
+      "description": "room — вся комната (или потолок), wall — сторона стены wall_id"
+     },
+     "wall_id": {
+      "description": "метка W<n> из model_get или id стены (только scope=wall)",
+      "type": "string",
+      "minLength": 1
+     },
+     "layer": {
+      "description": "слой части (по умолчанию 1)",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2
+     }
+    },
+    "required": [
+     "room_id",
+     "kind",
+     "scope"
+    ],
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
+   "name": "room_plaster_remove",
+   "description": "Снять штукатурку (инструмент remove_plaster — ластик листа «Штукатурка»). scope=room — со всех рёбер комнаты (а если настенных записей нет, но есть потолочная — то и с потолка); scope=wall — только со стороны стены wall_id. layer — снять только указанный слой.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "room_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "метка R<n> из model_get или id комнаты"
+     },
+     "scope": {
+      "default": "room",
+      "description": "room — вся комната, wall — сторона стены wall_id",
+      "type": "string",
+      "enum": [
+       "room",
+       "wall"
+      ]
+     },
+     "wall_id": {
+      "description": "метка W<n> из model_get или id стены (только scope=wall)",
+      "type": "string",
+      "minLength": 1
+     },
+     "layer": {
+      "description": "снять только слой (по умолчанию — весь)",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2
+     }
+    },
+    "required": [
+     "room_id"
+    ],
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
    "name": "room_prs_layout",
    "description": "Создать раскладку развёрток комнаты (лист «Развёртки», режим «Стены») — то, что редактор делает при первом открытии развёрток комнаты: линии развёрток по рёбрам комнаты получают постоянные идентификаторы (их назначает сам редактор, MCP вызывает его код). Нужна перед prs_set со скрытием/«первой». Если раскладка уже есть — ничего не меняет (created:false). Ответ: lines — развёртки комнаты (edge_index, стена W<n>, сторона, длина_мм). Террасы и комнаты, ещё не перестроенные редактором, — INVALID_ARGUMENT. Не PRO. Изменение рабочей копии: на сайт — project_save.",
    "inputSchema": {

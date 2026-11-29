@@ -50,6 +50,10 @@ import {
   setFloorOffset, setFloorAnchor,
 } from "../model/finish.ts";
 import { setRoomName, setRoomColor } from "../model/room-fields.ts";
+import {
+  applyPlaster, removePlaster, applyIsolation, removeIsolation,
+  PLASTER_KINDS, ISOLATION_KINDS, liningPartsOfRoom, ceilingLiningOfRoom,
+} from "../model/plaster.ts";
 import { addZoneDelimiter, removeZoneDelimiter, zoneDelimiterList, ZONE_DELIMITER_PLANS, type ZoneDelimiterType } from "../model/zone.ts";
 import { addCeilingRigel, updateCeilingRigel, deleteCeilingRigel, ceilingRigelList, type CeilingRigelRec } from "../model/ceiling-rigels.ts";
 import { setCeilingComplex } from "../model/ceiling-complex.ts";
@@ -2579,6 +2583,122 @@ export function planTools(ctx: ServerContext): Record<string, ToolDefLike> {
           a["wall_id"] ? resolveWall(m, a["wall_id"] as string).id : undefined,
         ));
         return ok({ room_id: a["room_id"], wall_id: a["wall_id"] ?? null, sides: res.parts, hint: SCENARIO_HINT });
+      },
+    ),
+
+    // ---------- Штукатурка и изоляция (листы «Штукатурка»/«Изоляция», этап 450) ----------
+    // Ключи apply-инструментов — plannertool_plaster_*/isolation_* (10 ключей,
+    // все PRO — отчёт 430 п.1, единый список PRO_EDITOR_KEYS). Формат записей —
+    // DecorLiningBase (plasters/isolations по рёбрам комнаты, plasters_ceilings
+    // по зонам потолка); эталон живой записи — tests/fixtures/ui-ref-plaster-visual.json.
+    // Запись переживает project_save (эксперимент шага 1, 450-plaster-save-experiment.ts).
+    // Снятие (remove) НЕ гейтится — ластик редактора не помечен is_pro (pro.ts).
+    room_plaster_apply: tool(
+      "Нанести штукатурку в комнате (лист «Штукатурка»; PRO). kind — ключ инструмента: " +
+        "plaster_visual («под правило», стены), plaster_full (стены), plaster_visual_ceiling " +
+        "(потолок), plaster_full_ceiling (потолок). scope=room — все рёбра комнаты (стеклянные " +
+        "и реечные стены пропускаются, как клик «на всю комнату») или потолок; scope=wall — " +
+        "только сторона стены wall_id (для потолочных kind не допускается). layer — слой части " +
+        "(по умолчанию 1). Ответ — число созданных частей. После правки вызывайте model_validate " +
+        "и project_save.",
+      {
+        room_id: z.string().min(1).describe("метка R<n> из model_get или id комнаты"),
+        kind: z.string().min(1).describe(`ключ штукатурки (${PLASTER_KINDS.join(", ")})`),
+        scope: z.enum(["room", "wall"]).describe("room — вся комната (или потолок), wall — сторона стены wall_id"),
+        wall_id: z.string().min(1).optional().describe("метка W<n> из model_get или id стены (только scope=wall)"),
+        layer: z.number().finite().int().min(1).max(2).optional().describe("слой части (по умолчанию 1)"),
+      },
+      async (a) => {
+        const ws = wsOf();
+        // PRO-гейт по ключу (единый реестр pro.ts: все apply-ключи листа is_pro)
+        await proGateKey("room_plaster_apply", a["kind"] as string);
+        const res = ws.apply("room_plaster_apply", (m) => applyPlaster(m, a["room_id"] as string, {
+          scope: a["scope"] as "room" | "wall",
+          wallId: a["wall_id"] ? resolveWall(m, a["wall_id"] as string).id : undefined,
+          kind: a["kind"] as string,
+          layer: a["layer"] as number | undefined,
+        }));
+        return ok({
+          room_id: a["room_id"], kind: a["kind"], scope: a["scope"], wall_id: a["wall_id"] ?? null,
+          parts: res.parts, hint: SCENARIO_HINT,
+        });
+      },
+    ),
+
+    room_plaster_remove: tool(
+      "Снять штукатурку (инструмент remove_plaster — ластик листа «Штукатурка»). scope=room — " +
+        "со всех рёбер комнаты (а если настенных записей нет, но есть потолочная — то и с потолка); " +
+        "scope=wall — только со стороны стены wall_id. layer — снять только указанный слой.",
+      {
+        room_id: z.string().min(1).describe("метка R<n> из model_get или id комнаты"),
+        scope: z.enum(["room", "wall"]).default("room").describe("room — вся комната, wall — сторона стены wall_id"),
+        wall_id: z.string().min(1).optional().describe("метка W<n> из model_get или id стены (только scope=wall)"),
+        layer: z.number().finite().int().min(1).max(2).optional().describe("снять только слой (по умолчанию — весь)"),
+      },
+      async (a) => {
+        const ws = wsOf();
+        const res = ws.apply("room_plaster_remove", (m) => removePlaster(m, a["room_id"] as string, {
+          scope: a["scope"] as "room" | "wall",
+          wallId: a["wall_id"] ? resolveWall(m, a["wall_id"] as string).id : undefined,
+          layer: a["layer"] as number | undefined,
+        }));
+        return ok({
+          room_id: a["room_id"], scope: a["scope"], wall_id: a["wall_id"] ?? null,
+          parts: res.parts, hint: SCENARIO_HINT,
+        });
+      },
+    ),
+
+    room_isolation_apply: tool(
+      "Нанести изоляцию стен в комнате (лист «Изоляция»; PRO). kind — ключ инструмента: " +
+        "isolation_cotton (минвата), isolation_penoplex (Пеноплэкс), isolation_zips (ZIPS), " +
+        "isolation_soundline (ЗвукЛайн), isolation_membrane (мембрана), isolation_roll (рулонная). " +
+        "scope=room — все рёбра комнаты (стеклянные и реечные стены пропускаются, как клик «на всю " +
+        "комнату»); scope=wall — только рёбра стороны стены wall_id. layer — слой части " +
+        "(по умолчанию 1). После правки вызывайте model_validate и project_save.",
+      {
+        room_id: z.string().min(1).describe("метка R<n> из model_get или id комнаты"),
+        kind: z.string().min(1).describe(`ключ изоляции (${ISOLATION_KINDS.join(", ")})`),
+        scope: z.enum(["room", "wall"]).describe("room — вся комната, wall — сторона стены wall_id"),
+        wall_id: z.string().min(1).optional().describe("метка W<n> из model_get или id стены (только scope=wall)"),
+        layer: z.number().finite().int().min(1).max(2).optional().describe("слой части (по умолчанию 1)"),
+      },
+      async (a) => {
+        const ws = wsOf();
+        await proGateKey("room_isolation_apply", a["kind"] as string);
+        const res = ws.apply("room_isolation_apply", (m) => applyIsolation(m, a["room_id"] as string, {
+          scope: a["scope"] as "room" | "wall",
+          wallId: a["wall_id"] ? resolveWall(m, a["wall_id"] as string).id : undefined,
+          kind: a["kind"] as string,
+          layer: a["layer"] as number | undefined,
+        }));
+        return ok({
+          room_id: a["room_id"], kind: a["kind"], scope: a["scope"], wall_id: a["wall_id"] ?? null,
+          parts: res.parts, hint: SCENARIO_HINT,
+        });
+      },
+    ),
+
+    room_isolation_remove: tool(
+      "Снять изоляцию (инструмент remove_isolation — ластик листа «Изоляция»). scope=room — со всех " +
+        "рёбер комнаты; scope=wall — только со стороны стены wall_id. layer — снять только указанный слой.",
+      {
+        room_id: z.string().min(1).describe("метка R<n> из model_get или id комнаты"),
+        scope: z.enum(["room", "wall"]).default("room").describe("room — вся комната, wall — сторона стены wall_id"),
+        wall_id: z.string().min(1).optional().describe("метка W<n> из model_get или id стены (только scope=wall)"),
+        layer: z.number().finite().int().min(1).max(2).optional().describe("снять только слой (по умолчанию — весь)"),
+      },
+      async (a) => {
+        const ws = wsOf();
+        const res = ws.apply("room_isolation_remove", (m) => removeIsolation(m, a["room_id"] as string, {
+          scope: a["scope"] as "room" | "wall",
+          wallId: a["wall_id"] ? resolveWall(m, a["wall_id"] as string).id : undefined,
+          layer: a["layer"] as number | undefined,
+        }));
+        return ok({
+          room_id: a["room_id"], scope: a["scope"], wall_id: a["wall_id"] ?? null,
+          parts: res.parts, hint: SCENARIO_HINT,
+        });
       },
     ),
 

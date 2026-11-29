@@ -158,7 +158,8 @@ remplanner://skills/remont-normy/references/electrics.md  # heating, finishing
   ниши, плинтусы, комментарии, перегородки glass/bar; `shield_*` — старшие тарифы). Частичный гейт
   по ключу: `item_add` — is_pro-позиции каталога (точки воды, розетки, выключатели, коробки,
   датчики), `finish_floor_set`/`finish_wall_set` — PRO-покрытия (керамогранит, метлах, мозаика,
-  фартук и др.), `finish_floor_anchor_set` — точка начала укладки (`anchor_floor`). Удаление
+  фартук и др.), `finish_floor_anchor_set` — точка начала укладки (`anchor_floor`),
+  `room_plaster_apply`/`room_isolation_apply` — штукатурка и изоляция (этап 450). Удаление
   (delete/remove) не гейтится: ластик в редакторе не помечен is_pro.
   В офлайн-режиме (`REMPLANNER_OFFLINE_FIXTURE`) тариф неизвестен и трактуется как бесплатный —
   все PRO-инструменты и is_pro-ключи отказывают.
@@ -322,6 +323,12 @@ finish_floor_anchor_set   # точка начала укладки покрыт�
 room_set_name / room_set_color  # имя помещения и цвет зоны (null/"#ffffff" — снять);
                           #  номер зоны (по площади) виден в rooms_list/model_get
 finish_wall_set type=wall_apron|painting_tile|wallpaper_tiles  # фартук и комбинированные (PRO, слои 1+2)
+room_plaster_apply / room_plaster_remove  # штукатурка (лист «Штукатурка», PRO; этап 450):
+                          #  kind=plaster_visual|plaster_full (стены) или *_ceiling (потолок),
+                          #  scope=room (все рёбра/потолок) или wall (сторона wall_id);
+                          #  лист «Штукатурка» альбома PDF включается сам, когда записи есть
+room_isolation_apply / room_isolation_remove  # изоляция стен (лист «Изоляция», PRO): kind=
+                          #  isolation_cotton|penoplex|zips|soundline|membrane|roll, scope room/wall
 zone_ceiling_add / zone_ceiling_remove  # линии-разделители зон потолка (PRO): концы
                           #  на рёбрах комнаты или гранях ригелей/закладных, без пересечений
 zone_floor_add / zone_hydroisolation_add / zone_floor_cap_add  # разделители зон

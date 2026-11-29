@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### Добавлено (этап 450 — штукатурка и изоляция стен и потолков, листы «Штукатурка»/«Изоляция»)
+
+- **Новые инструменты** (`src/server/tools-plan.ts`, модельный слой `src/model/plaster.ts`):
+  `room_plaster_apply` / `room_plaster_remove` и `room_isolation_apply` / `room_isolation_remove` —
+  нанесение/снятие штукатурки (plaster_visual/plaster_full, потолочные plaster_visual_ceiling/
+  plaster_full_ceiling) и изоляции (isolation_cotton/penoplex/zips/soundline/membrane/roll):
+  `scope=room` — все рёбра комнаты (стеклянные/реечные пропускаются, как клик «на всю комнату»)
+  или потолок, `scope=wall` — сторона стены; `layer` — слой части. Ответ — число созданных/удалённых
+  частей. Формат записей — DecorLiningBase редактора (`rooms2[rid].plasters/isolations` по рёбрам,
+  `plasters_ceilings` по зонам; эталон живого клика `tests/fixtures/ui-ref-plaster-visual.json`);
+  запись переживает `project_save` (эксперимент шага 1 — probes/450-plaster-save-experiment.ts).
+- **PRO-гейт** (единый реестр `src/server/pro.ts`): все 10 apply-ключей is_pro — на free/в анонимных
+  проектах `NOT_AVAILABLE_ON_TARIFF`; снятие (remove) не гейтится (ластик).
+- **Перепланировка:** записи штукатурки/изоляции сверяются как отделка стен (`finishCompare`):
+  потеря при мутации стен — отказ с подсказкой через общий реестр `finishLossHint`
+  (room_plaster_remove/room_isolation_remove; виды потери plaster/isolation).
+- **model_get:** в комнатах появились компактные `plasters`/`isolations` (стены — метки W<n>,
+  потолок — тип и число зон) — только когда записи есть.
+- **Экспорт:** листы «Штукатурка»/«Изоляция» альбома `project_export_pdf` включаются умолчанием,
+  когда есть записи (эвристика редактора getPlans_Current бандла: `plasters[e].exist` /
+  `isolations[e].exist` / `*_slopes`; offset 3600554/3600732).
+- **Тесты:** tests/unit/plaster-isolation.test.ts (формат по эталону 430d, гейт на каждый ключ,
+  отказы, remove, подсказка перепланировки, компактный model_get, умолчание экспорта);
+  снапшот контракта c4 переснят (4 новых инструмента).
+
 ### Добавлено (этап 431 — скил «Нормы и практика проектирования квартиры» поставляется с сервером)
 
 - **Скил `skills/remont-normy/`** (формат Agent Skills: `SKILL.md` с frontmatter name/description +

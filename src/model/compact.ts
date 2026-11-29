@@ -8,6 +8,7 @@ import { parseSwitchVertexId } from "./electric.ts";
 import { zoneDelimiterList } from "./zone.ts";
 import { ceilingRigelList } from "./ceiling-rigels.ts";
 import { ceilingFinishZones } from "./finish.ts";
+import { liningPartsOfRoom, ceilingLiningOfRoom } from "./plaster.ts";
 import { unescapeCommentText } from "./dims.ts";
 import { zoneNumbersByEditorRule } from "./room-fields.ts";
 import { prsStateOf } from "./projections.ts";
@@ -93,6 +94,16 @@ export type CompactRoom = {
   floor?: string | null;
   /** Покрытие потолка комнаты (лист «Потолки», этап 94). */
   ceiling?: string | null;
+  /** Штукатурка комнаты (лист «Штукатурка», этап 450): части по стенам (метки
+   *  W<n>, null — ребро без стены) и потолок. Выводится только когда записи есть. */
+  plasters?: {
+    walls?: Array<{ wall: string | null; type: string; layer: number }>;
+    ceiling?: { type: string; zones: number };
+  };
+  /** Изоляция комнаты (лист «Изоляция», этап 450): части по стенам. */
+  isolations?: {
+    walls?: Array<{ wall: string | null; type: string; layer: number }>;
+  };
   /** Настройки развёрток комнаты (этап 389): hidden — «скрыть развёртки»,
    *  first_edge — ребро «первой» развёртки (null — авто), disabled_edges —
    *  скрытые развёртки (индексы рёбер). */
@@ -670,6 +681,19 @@ export function compactModel(model: Model, rooms?: RoomPolygon[]): CompactModel 
     // после пересчёта зон (закладная/делитель) отделка может стоять в любой
     // записи; чтение только ceilings[0] показывало null (регрессия против 141fd2b)
     const ceilingZone = room2 ? ceilingFinishZones(room2 as Parameters<typeof ceilingFinishZones>[0])[0] : undefined;
+    // этап 450: штукатурка и изоляция комнаты — компактно, только когда записи есть
+    const room2Rec = room2 as unknown as Record<string, unknown> | undefined;
+    const wallLabelOf = (pid: string | undefined): string | null => (pid ? siteToLabel.get(pid) ?? null : null);
+    const plasterWalls = room2Rec ? liningPartsOfRoom(model, room2Rec as never, "plasters", wallLabelOf) : [];
+    const isolationWalls = room2Rec ? liningPartsOfRoom(model, room2Rec as never, "isolations", wallLabelOf) : [];
+    const plasterCeiling = room2Rec ? ceilingLiningOfRoom(room2Rec as never, "plasters_ceilings") : null;
+    const compactPlasters = plasterWalls.length > 0 || plasterCeiling !== null
+      ? {
+          ...(plasterWalls.length > 0 ? { walls: plasterWalls } : {}),
+          ...(plasterCeiling !== null ? { ceiling: plasterCeiling } : {}),
+        }
+      : undefined;
+    const compactIsolations = isolationWalls.length > 0 ? { walls: isolationWalls } : undefined;
     return {
       id: `R${i + 1}`,
       name,
@@ -683,6 +707,8 @@ export function compactModel(model: Model, rooms?: RoomPolygon[]): CompactModel 
       ...(compactEdges.length > 0 ? { edges: compactEdges } : {}),
       floor: floorRec && floorRec["exist"] === true && typeof floorRec["cover"] === "string" ? floorRec["cover"] as string : null,
       ceiling: ceilingZone ? ceilingZone.material : null,
+      ...(compactPlasters ? { plasters: compactPlasters } : {}),
+      ...(compactIsolations ? { isolations: compactIsolations } : {}),
       ...(room2 ? { prs: (({ hidden, firstEdge, disabledEdges }) => ({ hidden, first_edge: firstEdge, disabled_edges: disabledEdges }))(prsStateOf(room2 as Parameters<typeof prsStateOf>[0])) } : {}),
     };
     });
