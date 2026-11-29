@@ -1,6 +1,42 @@
 {
  "tools": [
   {
+   "name": "audit_layout",
+   "description": "Аудит планировки только для чтения (кухня и санузел): сопоставляет сырую модель (см), запись подтверждённых обмеров (мм) и профили сценариев (мм), возвращает проверяемые результаты pass/conflict/unknown/not_applicable с объектами, фактом и критерием в мм, источниками, объяснением и списком «что замерить». Модель не меняет, на сайт и в редактор не ходит, сессия не нужна. Порогов по умолчанию нет: порог не задан — unknown. Нормы и модель статусов — ресурс remplanner://skills/remont-normy/SKILL.md.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "model": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": {},
+      "description": "Сырая модель редактора (см), как в .plan / project_export_plan, или конверт {model: …}"
+     },
+     "survey": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": {},
+      "description": "SurveyRecord (мм): {id, entries[], roles?, rooms?, tolerance_mm?}; у записей — id, source, date (YYYY-MM-DD), element и поля по kind"
+     },
+     "scenarios": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {},
+       "additionalProperties": {}
+      },
+      "description": "Профили сценариев (мм): [{id, label, basis?, kitchen?: {min_passage_mm, chair_pullout_mm, chair_sides, open_doors, dimension_tolerance_mm}}]"
+     }
+    },
+    "required": [
+     "model",
+     "survey",
+     "scenarios"
+    ],
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
    "name": "auth_status",
    "description": "Статус сессии remplanner: вошли ли в аккаунт, тариф (free/pro), режим (account/anon/offline), лимит проектов. Вызывайте первым, чтобы понять режим работы: в режиме anon проекты анонимные (живут в cookies, ~до месяца), в режиме account — проекты вашего аккаунта (на бесплатном тарифе только 1 проект). Офлайн-режим (переменная REMPLANNER_OFFLINE_FIXTURE) — только для проверки инструментов без сайта.",
    "inputSchema": {

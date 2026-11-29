@@ -138,7 +138,7 @@ test("451 (в): неизвестная створка — unknown с переч�
   // порог прохода не задан в профиле — unknown, не pass и не «норма по умолчанию»
   const noMin: ScenarioProfile = { id: "nomin", label: "без порога", kitchen: { chair_pullout_mm: 300, chair_sides: ["y+"] } };
   const nm = run(survey(), [noMin]);
-  const r = find(nm, "kitchen.passage.tbl1.chair", "nomin");
+  const r = find(nm, "kitchen.passage.tbl1.y+.chair", "nomin");
   assert.equal(r.status, "unknown");
   assert.match(r.needs.join(" "), /min_passage_mm/);
   assert.ok(!nm.results.some((x) => x.scenario === "nomin" && x.status === "pass"));

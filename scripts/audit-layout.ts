@@ -6,13 +6,16 @@
 // .plan — сырая модель редактора (см), как пишет project_export_plan
 // ({model: …} или сама модель); проверяется той же Zod-схемой, что и
 // project_import_plan (parseModelImport). survey — SurveyRecord (мм),
-// profiles — массив ScenarioProfile или {scenarios: [...]}. Типы — src/audit/types.ts.
+// profiles — массив ScenarioProfile или {scenarios: [...]}. Вход обмеров и
+// профилей проверяется общим валидатором модуля (этап 458, ревью №3).
+// Типы — src/audit/types.ts.
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { auditLayout, renderAuditMarkdown, type ScenarioProfile, type SurveyRecord } from "../src/audit/index.ts";
-import { parseModelImport } from "../src/model/import-schema.ts";
+import { auditLayout, renderAuditMarkdown } from "../src/audit/index.ts";
+import { auditModelInput } from "../src/audit/model-input.ts";
+import { validateScenarios, validateSurvey } from "../src/audit/validate.ts";
 
 function readJson(path: string, what: string): unknown {
   try {
@@ -24,9 +27,7 @@ function readJson(path: string, what: string): unknown {
 
 /** Модель из содержимого .plan: конверт {model} или сама модель, проверка схемой импорта. */
 export function modelFromPlan(raw: unknown): unknown {
-  const root = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
-  if (!root) throw new Error(".plan: ожидается JSON-объект модели");
-  return parseModelImport(root["model"] ?? root);
+  return auditModelInput(raw);
 }
 
 function main(): void {
@@ -43,9 +44,10 @@ function main(): void {
     process.exit(2);
   }
   const model = modelFromPlan(readJson(values.plan, ".plan"));
-  const survey = readJson(values.survey, "survey") as SurveyRecord;
-  const prof = readJson(values.profiles, "profiles") as ScenarioProfile[] | { scenarios: ScenarioProfile[] };
-  const scenarios = Array.isArray(prof) ? prof : prof.scenarios;
+  const survey = validateSurvey(readJson(values.survey, "survey"));
+  const prof = readJson(values.profiles, "profiles");
+  const rawScenarios = Array.isArray(prof) ? prof : (prof as { scenarios?: unknown })["scenarios"];
+  const scenarios = validateScenarios(rawScenarios);
   const report = auditLayout({ model, survey, scenarios });
   process.stdout.write(values.format === "json" ? JSON.stringify(report, null, 2) + "\n" : renderAuditMarkdown(report));
 }

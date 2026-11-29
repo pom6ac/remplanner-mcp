@@ -135,8 +135,9 @@ function clipHalf(poly: Poly, value: (p: Vec) => number, c: number, keepGreater:
 }
 
 /**
- * Свободное расстояние от зоны (полоса lateral ∈ [-half, half], outward ≤ edge)
- * до препятствия по направлению outward. Препятствия целиком «за» гранью предмета
+ * Свободное расстояние от зоны (полоса lateral ∈ [band.from, band.to] —
+ * по умолчанию вся грань предмета, outward ≤ edge) до препятствия по
+ * направлению outward. Препятствия целиком «за» гранью предмета
  * (outward ≤ face) не учитываются. Возвращает null — препятствие не попадает
  * в полосу прохода; 0 — препятствие заходит в зону.
  */
@@ -144,14 +145,16 @@ export function clearanceAhead(
   ax: ReturnType<typeof sideAxes>,
   edge: number,
   obstacle: Poly,
+  band?: { from: number; to: number },
 ): number | null {
   if (obstacle.length < 3) return null;
   const lat = (p: Vec): number => ax.project(p).lat;
   const out = (p: Vec): number => ax.project(p).out;
   // открытая полоса: касание боковой границы (соседний предмет) — не препятствие
-  const h = ax.half - 1e-6;
-  let clipped = clipHalf(obstacle, lat, -h, true);
-  clipped = clipHalf(clipped, lat, h, false);
+  const from = band ? band.from + 1e-6 : -ax.half + 1e-6;
+  const to = band ? band.to - 1e-6 : ax.half - 1e-6;
+  let clipped = clipHalf(obstacle, lat, from, true);
+  clipped = clipHalf(clipped, lat, to, false);
   if (clipped.length < 3) return null;
   let lo = Infinity;
   let hi = -Infinity;

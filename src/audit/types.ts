@@ -97,6 +97,13 @@ export type SurveyRouteLength = SurveyBase & {
   kind: "route_length";
   value_mm: number;
   state: MeasureState;
+  /**
+   * Явная связь трассы с конечной врезкой (этап 458, ревью №4): site_id стояка,
+   * в который врезается отвод. Не задан — врезка берётся по однозначной связи
+   * на плане (труба прибора → стояк); кандидатов несколько → «unknown»,
+   * порядок записей обмера вывод не определяет.
+   */
+  riser?: string;
 };
 
 /** Параметры, выбранные инженером для отвода прибора (element). */
@@ -125,6 +132,20 @@ export type SurveyRevisionAccess = SurveyBase & {
   access: "open" | "hatch" | "closed" | "none_present";
 };
 
+/**
+ * Боковое положение выдвинутого стула у стола (этап 458, ревью №1):
+ * element — site_id стола. Полоса прохода за стулом на стороне side —
+ * seat_width_mm с центром, смещённым на offset_mm от середины грани
+ * вдоль неё. Не задана — полоса берётся по стульям модели у этой стороны;
+ * нет и их — вся грань стола (как было до этапа 458).
+ */
+export type SurveyChairPosition = SurveyBase & {
+  kind: "chair_position";
+  side: Side;
+  offset_mm: number;
+  seat_width_mm: number;
+};
+
 export type SurveyEntry =
   | SurveyDimension
   | SurveyDoorSwing
@@ -132,7 +153,8 @@ export type SurveyEntry =
   | SurveyRouteLength
   | SurveyEngineerParam
   | SurveyFinishFloor
-  | SurveyRevisionAccess;
+  | SurveyRevisionAccess
+  | SurveyChairPosition;
 
 /** Роль предмета в проверках (переопределяет распознавание по имени каталога). */
 export type ItemRole =
@@ -167,6 +189,14 @@ export type ScenarioProfile = {
     chair_sides?: Side[];
     /** Створки, открытые одновременно со стулом: site_id техники; не задано — каждая техника с дверью. */
     open_doors?: string[];
+    /**
+     * Сценарный допуск сравнения «модель ↔ чистовой обмер», мм (этап 458,
+     * ревью №8): критерий решения вопроса о проходе именно этого сценария,
+     * задан в профиле — два профиля могут применить разные допуски к одному
+     * замеру. Погрешность самого измерения — survey.tolerance_mm (ручная
+     * сверка). Не задан — противоречащий обмер не разрешить → «unknown».
+     */
+    dimension_tolerance_mm?: number;
   };
 };
 
