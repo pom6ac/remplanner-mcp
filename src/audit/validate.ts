@@ -14,6 +14,7 @@ import { McpError } from "../errors.ts";
 import type {
   ItemRole, MeasureState, ScenarioProfile, Side, SurveyBase, SurveyEntry, SurveyRecord,
 } from "./types.ts";
+import type { CoordinationProfile } from "./coordination.ts";
 
 const SIDES: Side[] = ["x+", "x-", "y+", "y-"];
 const ROLES: ItemRole[] = [
@@ -212,5 +213,51 @@ export function validateScenarios(raw: unknown): ScenarioProfile[] {
     }
     out.push(sc);
   });
+  return out;
+}
+
+/**
+ * Профиль координации (этап 468, часть 2): явные пороги, без значений
+ * «по умолчанию». Все поля необязательны: пропуск порога даёт «unknown»
+ * с запросом, никогда не «pass».
+ */
+export function validateCoordinationProfile(raw: unknown): CoordinationProfile {
+  const r = obj(raw, "profile");
+  const out: CoordinationProfile = { id: str(r["id"], "profile.id", 64) };
+  if (r["label"] !== undefined) out.label = str(r["label"], "profile.label", 256);
+  if (r["appliance"] !== undefined) {
+    const a = obj(r["appliance"], "profile.appliance");
+    const sec: CoordinationProfile["appliance"] = {};
+    const s = optNum(a["socket_radius_mm"], "profile.appliance.socket_radius_mm", { minExclusive: 0 });
+    if (s !== undefined) sec.socket_radius_mm = s;
+    const w = optNum(a["water_radius_mm"], "profile.appliance.water_radius_mm", { minExclusive: 0 });
+    if (w !== undefined) sec.water_radius_mm = w;
+    const d = optNum(a["drain_radius_mm"], "profile.appliance.drain_radius_mm", { minExclusive: 0 });
+    if (d !== undefined) sec.drain_radius_mm = d;
+    out.appliance = sec;
+  }
+  if (r["furniture"] !== undefined) {
+    const f = obj(r["furniture"], "profile.furniture");
+    const sec: CoordinationProfile["furniture"] = {};
+    const m = optNum(f["overlap_margin_mm"], "profile.furniture.overlap_margin_mm", { min: 0 });
+    if (m !== undefined) sec.overlap_margin_mm = m;
+    out.furniture = sec;
+  }
+  if (r["climate"] !== undefined) {
+    const c = obj(r["climate"], "profile.climate");
+    const sec: CoordinationProfile["climate"] = {};
+    const s = optNum(c["socket_radius_mm"], "profile.climate.socket_radius_mm", { minExclusive: 0 });
+    if (s !== undefined) sec.socket_radius_mm = s;
+    const d = optNum(c["drain_radius_mm"], "profile.climate.drain_radius_mm", { minExclusive: 0 });
+    if (d !== undefined) sec.drain_radius_mm = d;
+    out.climate = sec;
+  }
+  if (r["floor_levels"] !== undefined) {
+    const f = obj(r["floor_levels"], "profile.floor_levels");
+    const sec: CoordinationProfile["floor_levels"] = {};
+    const m = optNum(f["max_diff_mm"], "profile.floor_levels.max_diff_mm", { min: 0 });
+    if (m !== undefined) sec.max_diff_mm = m;
+    out.floor_levels = sec;
+  }
   return out;
 }

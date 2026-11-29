@@ -124,6 +124,29 @@ export async function fetchClientPage(session: SessionState): Promise<string> {
   return res.text();
 }
 
+/**
+ * GET страницы /planner/ (только чтение; этап 468): серверный рендер содержит
+ * перечень этажей/планировок (#planner_subobjects) — единственный известный
+ * источник перечня вариантов. authkey страницы наружу не возвращается.
+ */
+export async function fetchPlannerPage(session: SessionState, objectId: string, planId?: string): Promise<string> {
+  const q = new URLSearchParams({ object_id: objectId });
+  if (planId !== undefined) q.set("plan_id", planId);
+  await globalLimiter.acquire();
+  const res = await fetch(`${BASE_URL}/planner/?${q.toString()}`, {
+    headers: {
+      cookie: cookieHeader(session, "remplanner.ru"),
+      "user-agent": USER_AGENT,
+      referer: `${BASE_URL}/client/`,
+    },
+    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+  });
+  if (res.status === 403 || res.status === 429) {
+    throw new McpError("CAPTCHA_REQUIRED", `сайт ответил ${res.status} на /planner/`);
+  }
+  return res.text();
+}
+
 /** Статус сессии по странице ЛК: logged_in, тариф, проекты. */
 export async function checkStatus(session: SessionState): Promise<ClientPageInfo> {
   return parseClientPage(await fetchClientPage(session));

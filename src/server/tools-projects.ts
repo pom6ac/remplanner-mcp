@@ -18,6 +18,8 @@ import {
   type ResolvedRootedPath,
 } from "../paths-root.ts";
 import { PRO_TOOL_GROUPS, assertProToolAllowed } from "./pro.ts";
+import { fetchPlannerPage } from "../api.ts";
+import { parsePlanListing, assertPlanInListing } from "../variants.ts";
 import { digestDiffExcerpt, exportEditorPdf, exportEditorPng, pageEditDigestInPage, PRINTER_SHEET_KEYS, publishExport, withExportLock } from "../export.ts";
 import { modelHash } from "../model/canonical.ts";
 import type { Page } from "playwright-core";
@@ -222,8 +224,23 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
       },
       async (args) => {
         const objectId = args["object_id"] as string;
-        const planId = (args["plan_id"] as string | undefined) ?? "1";
+        const explicitPlanId = args["plan_id"] as string | undefined;
+        const planId = explicitPlanId ?? "1";
         const res = await ctx.open(objectId, planId);
+        // 468 (P1): привязка plan_id к объекту. Сайт на несуществующий plan_id
+        // МОЛЧА отдаёт пустую модель (проба 468-1), поэтому явная проверка:
+        // перечень планировок — из серверной разметки страницы /planner/ (GET).
+        if (explicitPlanId !== undefined && explicitPlanId !== "1") {
+          try {
+            const html = await fetchPlannerPage(ctx.session(), objectId);
+            const listing = parsePlanListing(html);
+            if (listing.complete) assertPlanInListing(listing, objectId, explicitPlanId);
+            else res.warnings.push("привязка plan_id к объекту не проверена: перечень планировок в разметке страницы /planner/ не распознан");
+          } catch (e) {
+            if (e instanceof McpError && e.code === "NOT_FOUND") throw e;
+            res.warnings.push(`привязка plan_id к объекту не проверена (${e instanceof Error ? e.message : "ошибка чтения страницы"})`);
+          }
+        }
         return ok(res);
       },
     ),
