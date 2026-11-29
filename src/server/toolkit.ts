@@ -12,6 +12,8 @@ export type ToolDefLike = {
   description: string;
   inputSchema: Record<string, z.ZodType>;
   handler: (args: Record<string, unknown>) => Promise<ToolResult>;
+  /** Аннотации MCP (этап 458): read-only инструменты объявляют readOnlyHint. */
+  annotations?: { readOnlyHint?: boolean; openWorldHint?: boolean; idempotentHint?: boolean; destructiveHint?: boolean };
 };
 
 export function ok(value: unknown, extra?: Content[]): ToolResult {
@@ -29,6 +31,7 @@ export function tool(
   description: string,
   inputSchema: Record<string, z.ZodType>,
   handler: (args: Record<string, unknown>) => Promise<ToolResult>,
+  annotations?: ToolDefLike["annotations"],
 ): ToolDefLike {
   return {
     description,
@@ -40,5 +43,6 @@ export function tool(
         return jsonError(e);
       }
     },
+    ...(annotations ? { annotations } : {}),
   };
 }

@@ -1,0 +1,387 @@
+{
+ "_source": "Синтетическая модель (этап 451, аудит только для чтения): собрана вручную, не снята с сайта и не относится к реальной квартире. Единицы — см, как в сыром .plan. Кухня 4000×3000 мм по осям: стол 1100×700 мм, стул, холодильник и ПММ 600×600 у нижней стены; санузел 2000×2000: унитаз, раковина, канализационный стояк, труба канализации унитаз→стояк 1150 мм по плану.",
+ "response_meta": {
+  "units": "cm"
+ },
+ "model": {
+  "v": 3,
+  "id": "0",
+  "plan_id": "0",
+  "walls": {
+   "wk1": {
+    "id": "wk1",
+    "plan": "a",
+    "role": "wall",
+    "child": 0,
+    "archive": 0,
+    "demount": 0,
+    "depth": 10,
+    "height": 270,
+    "p1": {
+     "x": 0,
+     "y": 0
+    },
+    "p2": {
+     "x": 400,
+     "y": 0
+    },
+    "material": "a_block",
+    "holes": {}
+   },
+   "wk2": {
+    "id": "wk2",
+    "plan": "a",
+    "role": "wall",
+    "child": 0,
+    "archive": 0,
+    "demount": 0,
+    "depth": 10,
+    "height": 270,
+    "p1": {
+     "x": 400,
+     "y": 0
+    },
+    "p2": {
+     "x": 400,
+     "y": 300
+    },
+    "material": "a_block",
+    "holes": {}
+   },
+   "wk3": {
+    "id": "wk3",
+    "plan": "a",
+    "role": "wall",
+    "child": 0,
+    "archive": 0,
+    "demount": 0,
+    "depth": 10,
+    "height": 270,
+    "p1": {
+     "x": 400,
+     "y": 300
+    },
+    "p2": {
+     "x": 0,
+     "y": 300
+    },
+    "material": "a_block",
+    "holes": {}
+   },
+   "wk4": {
+    "id": "wk4",
+    "plan": "a",
+    "role": "wall",
+    "child": 0,
+    "archive": 0,
+    "demount": 0,
+    "depth": 10,
+    "height": 270,
+    "p1": {
+     "x": 0,
+     "y": 300
+    },
+    "p2": {
+     "x": 0,
+     "y": 0
+    },
+    "material": "a_block",
+    "holes": {}
+   },
+   "wb1": {
+    "id": "wb1",
+    "plan": "a",
+    "role": "wall",
+    "child": 0,
+    "archive": 0,
+    "demount": 0,
+    "depth": 10,
+    "height": 270,
+    "p1": {
+     "x": 400,
+     "y": 0
+    },
+    "p2": {
+     "x": 600,
+     "y": 0
+    },
+    "material": "a_block",
+    "holes": {}
+   },
+   "wb2": {
+    "id": "wb2",
+    "plan": "a",
+    "role": "wall",
+    "child": 0,
+    "archive": 0,
+    "demount": 0,
+    "depth": 10,
+    "height": 270,
+    "p1": {
+     "x": 600,
+     "y": 0
+    },
+    "p2": {
+     "x": 600,
+     "y": 200
+    },
+    "material": "a_block",
+    "holes": {}
+   },
+   "wb3": {
+    "id": "wb3",
+    "plan": "a",
+    "role": "wall",
+    "child": 0,
+    "archive": 0,
+    "demount": 0,
+    "depth": 10,
+    "height": 270,
+    "p1": {
+     "x": 600,
+     "y": 200
+    },
+    "p2": {
+     "x": 400,
+     "y": 200
+    },
+    "material": "a_block",
+    "holes": {}
+   }
+  },
+  "items": {
+   "tbl1": {
+    "id": "tbl1",
+    "name": "dining_table",
+    "pc": {
+     "x": 200,
+     "y": 110
+    },
+    "angle": 0,
+    "width": 110,
+    "height": 70,
+    "self_height": 80,
+    "plan": {
+     "furniture": 1
+    },
+    "id_room": "kit"
+   },
+   "chr1": {
+    "id": "chr1",
+    "name": "chair",
+    "pc": {
+     "x": 200,
+     "y": 165
+    },
+    "angle": 0,
+    "width": 45,
+    "height": 45,
+    "self_height": 80,
+    "plan": {
+     "furniture": 1
+    },
+    "id_room": "kit"
+   },
+   "frg1": {
+    "id": "frg1",
+    "name": "refrigerator",
+    "pc": {
+     "x": 230,
+     "y": 265
+    },
+    "angle": 0,
+    "width": 60,
+    "height": 60,
+    "self_height": 80,
+    "plan": {
+     "furniture": 1
+    },
+    "id_room": "kit"
+   },
+   "pmm1": {
+    "id": "pmm1",
+    "name": "dishwasher",
+    "pc": {
+     "x": 170,
+     "y": 265
+    },
+    "angle": 0,
+    "width": 60,
+    "height": 60,
+    "self_height": 80,
+    "plan": {
+     "furniture": 1
+    },
+    "id_room": "kit"
+   },
+   "wc1": {
+    "id": "wc1",
+    "name": "toilet",
+    "pc": {
+     "x": 560,
+     "y": 100
+    },
+    "angle": 0,
+    "width": 40,
+    "height": 65,
+    "self_height": 80,
+    "plan": {
+     "furniture": 1
+    },
+    "id_room": "bath"
+   },
+   "snk1": {
+    "id": "snk1",
+    "name": "sink_standalone",
+    "pc": {
+     "x": 450,
+     "y": 30
+    },
+    "angle": 0,
+    "width": 50,
+    "height": 40,
+    "self_height": 80,
+    "plan": {
+     "furniture": 1
+    },
+    "id_room": "bath"
+   },
+   "dc1": {
+    "id": "dc1",
+    "name": "drainage_column",
+    "pc": {
+     "x": 590,
+     "y": 15
+    },
+    "angle": 0,
+    "width": 15,
+    "height": 15,
+    "self_height": 80,
+    "plan": {
+     "furniture": 1
+    },
+    "id_room": "bath"
+   }
+  },
+  "pillars": {},
+  "pipes": {
+   "pp1": {
+    "id": "pp1",
+    "type": "drainage_pipe",
+    "length": 1.15,
+    "vertexes": [
+     {
+      "id": "wc1",
+      "point": {
+       "x": 560,
+       "y": 100
+      },
+      "type": "waterspot"
+     },
+     {
+      "id": "nd1",
+      "point": {
+       "x": 590,
+       "y": 100
+      },
+      "type": "node"
+     },
+     {
+      "id": "dc1",
+      "point": {
+       "x": 590,
+       "y": 15
+      },
+      "type": "multi"
+     }
+    ],
+    "matrix": [
+     [
+      null,
+      {
+       "length": 1
+      },
+      null
+     ],
+     [
+      {
+       "length": 1
+      },
+      null,
+      {
+       "length": 1
+      }
+     ],
+     [
+      null,
+      {
+       "length": 1
+      },
+      null
+     ]
+    ],
+    "items": {
+     "wc1": "waterspot",
+     "nd1": "node",
+     "dc1": "multi"
+    }
+   }
+  },
+  "total_height": 270,
+  "final": false,
+  "rooms2": {
+   "kit": {
+    "polygon": [
+     {
+      "x": 5,
+      "y": 5
+     },
+     {
+      "x": 395,
+      "y": 5
+     },
+     {
+      "x": 395,
+      "y": 295
+     },
+     {
+      "x": 5,
+      "y": 295
+     }
+    ],
+    "area": 11.31,
+    "zones": [
+     {
+      "name": "Кухня"
+     }
+    ]
+   },
+   "bath": {
+    "polygon": [
+     {
+      "x": 405,
+      "y": 5
+     },
+     {
+      "x": 595,
+      "y": 5
+     },
+     {
+      "x": 595,
+      "y": 195
+     },
+     {
+      "x": 405,
+      "y": 195
+     }
+    ],
+    "area": 3.61,
+    "zones": [
+     {
+      "name": "Санузел"
+     }
+    ]
+   }
+  }
+ }
+}
