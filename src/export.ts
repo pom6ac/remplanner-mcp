@@ -399,13 +399,15 @@ async function waitActivePlan(page: Page, expected: string, ms: number): Promise
 // ---------- ревью 436 minor 8: снимок редактируемых данных страницы ----------
 
 /**
- * Ревью 436 minor 8: канонический снимок редактируемых данных СТРАНИЦЫ вокруг
- * печати (счётчики коллекций редактора, координаты/план/демонтаж стен, props
- * предметов). Вызывается обработчиком до запуска экспорта и после получения
- * download; расхождение — страница менялась во время операции, файл не
- * публикуется. Текущий лист (window.plan) в снимок не входит: его переключает
- * сама операция PNG. Граница снимка: скалярные поля перечисленных коллекций;
- * изменения служебных кэшей (рамки развёрток pc) не отслеживаются.
+ * Ревью 436 minor 8: канонический снимок РЕДАКТИРУЕМЫХ данных страницы вокруг
+ * печати. Покрывает то, что может изменить модель с точки зрения контракта MCP:
+ * геометрия/план/демонтаж стен, имя/план/демонтаж/геометрия предметов и счётчики
+ * всех коллекций редактора. Поля, которые штатный flow печати дозаполняет сам
+ * (defaults предметов при отрисовке, кэши, ссылки id_room/id_wall), в снимок не
+ * входят — их изменение не является мутацией модели (ревизию рабочей копии
+ * контролирует modelHash в обработчике). Вызывается обработчиком до запуска
+ * экспорта и после получения download; расхождение — страница менялась во время
+ * операции, файл не публикуется.
  */
 export function pageEditDigestInPage(): string {
   const w = window as unknown as Record<string, unknown>;
@@ -417,19 +419,36 @@ export function pageEditDigestInPage(): string {
     const o = v as { length?: unknown };
     return typeof o.length === "function" ? (o.length as () => number)() : Object.keys(v as object).length;
   };
-  // стены: координаты/глубина/план/демонтаж без ссылок link (циклические)
+  const num = (x: unknown): number => (typeof x === "number" && Number.isFinite(x) ? Math.round(x * 100) / 100 : -9999);
+  // стены: координаты/глубина/план/демонтаж/участки (без ссылок link — циклические)
   const walls = Object.values(mapLike(w["WALLS"])).map((x) => {
     const p1 = x["p1"] as { x?: number; y?: number } | undefined;
     const p2 = x["p2"] as { x?: number; y?: number } | undefined;
-    return [x["id"], p1?.x, p1?.y, p2?.x, p2?.y, x["depth"], x["plan"], x["demount"], Object.keys((x["sectors"] ?? {}) as object).length].join(",");
+    return [x["id"], num(p1?.x), num(p1?.y), num(p2?.x), num(p2?.y), num(x["depth"]), x["plan"], x["demount"] ?? 0, Object.keys((x["sectors"] ?? {}) as object).length].join(",");
   }).sort().join("|");
-  // предметы: props целиком (каталог, позиции, план, демонтаж)
-  const items = Object.values(mapLike(w["ITEMS"])).map((x) => [x["id"], j(x["props"])].join(":")).sort().join("|");
+  // предметы: редактируемые поля props (имя/план/демонтаж/геометрия/угол)
+  const items = Object.values(mapLike(w["ITEMS"])).map((x) => {
+    const p = (x["props"] ?? {}) as Record<string, unknown>;
+    const pc = p["pc"] as { x?: number; y?: number } | undefined;
+    return [x["id"], p["name"], j(p["plan"] ?? {}), p["demount"] ?? 0, num(p["angle"]), num(p["width"]), num(p["height"]), num(pc?.x), num(pc?.y)].join(",");
+  }).sort().join("|");
   const counts: string[] = [];
   for (const k of ["PILLARS", "RIGELS", "ROOMS2", "COMMENTS", "FREE_LINES", "THICK_LINES", "FREE_FIGURES", "PICTURES", "RULERS", "PIPES", "PIPES_HEAT", "PIPES_GAS", "CABLES", "CABLES_SOCKET", "SHIELDS", "PIPES_VENTILATION", "PIPES_CONDITIONER", "CABLES_CONDITIONER", "WARM_FLOORS", "CABLES_WARM_FLOOR", "PIPES_WARM_FLOOR", "ZONE_DELIMITERS", "LEVEL_HOLES"]) {
     counts.push(`${k}=${countLike(w[k])}`);
   }
   return JSON.stringify({ walls, items, counts: counts.join(",") });
+}
+
+/** Диагностика расхождения снимков: первый фрагмент различия (для details). */
+export function digestDiffExcerpt(before: string, after: string): { at: number; before: string; after: string } {
+  let i = 0;
+  const n = Math.min(before.length, after.length);
+  while (i < n && before[i] === after[i]) i++;
+  return {
+    at: i,
+    before: before.slice(Math.max(0, i - 120), i + 180),
+    after: after.slice(Math.max(0, i - 120), i + 180),
+  };
 }
 
 // ---------- экспорт PDF ----------

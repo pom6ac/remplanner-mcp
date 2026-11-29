@@ -537,9 +537,13 @@ test("437 minor 8: pageEditDigest видит мутацию страницы (к
   (base.window["WALLS"] as Record<string, Record<string, unknown>>)["w1"]!["p2"] = { x: 200, y: 0 };
   const d2 = vm.runInContext(`(${pageEditDigestInPage.toString()})()`, ctx) as string;
   assert.notEqual(d1, d2, "сдвиг стены меняет снимок страницы");
-  // меняем props предмета
+  // меняем редактируемое поле предмета (план)
   (base.window["WALLS"] as Record<string, Record<string, unknown>>)["w1"]!["p2"] = { x: 100, y: 0 };
-  ((base.window["ITEMS"] as Record<string, { props: unknown }>)["i1"] as { props: Record<string, unknown> })["props"] = { name: "sofa", plan: { furniture: 1 }, moved: 1 };
+  ((base.window["ITEMS"] as Record<string, { props: Record<string, unknown> }>)["i1"]!)["props"] = { name: "sofa", plan: { a: 1 } };
   const d3 = vm.runInContext(`(${pageEditDigestInPage.toString()})()`, ctx) as string;
-  assert.notEqual(d1, d3, "мутация props предмета меняет снимок страницы");
+  assert.notEqual(d1, d3, "мутация плана предмета меняет снимок страницы");
+  // дозаполнение редактором служебных полей props — НЕ мутация для снимка
+  ((base.window["ITEMS"] as Record<string, { props: Record<string, unknown> }>)["i1"]!)["props"] = { name: "sofa", plan: { a: 1 }, rotated: 0, id_room: "r1" };
+  const d4 = vm.runInContext(`(${pageEditDigestInPage.toString()})()`, ctx) as string;
+  assert.equal(d4, d3, "служебные поля props (rotated/id_room) не входят в снимок");
 });

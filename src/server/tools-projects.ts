@@ -18,7 +18,7 @@ import {
   type ResolvedRootedPath,
 } from "../paths-root.ts";
 import { PRO_TOOL_GROUPS, assertProToolAllowed } from "./pro.ts";
-import { exportEditorPdf, exportEditorPng, pageEditDigestInPage, PRINTER_SHEET_KEYS, publishExport } from "../export.ts";
+import { digestDiffExcerpt, exportEditorPdf, exportEditorPng, pageEditDigestInPage, PRINTER_SHEET_KEYS, publishExport } from "../export.ts";
 import { modelHash } from "../model/canonical.ts";
 import type { Page } from "playwright-core";
 
@@ -368,7 +368,7 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         const pageAfter = await page.evaluate(pageEditDigestInPage);
         if (pageAfter !== pageBefore) {
           throw new McpError("INTERNAL", "страница редактора изменилась во время экспорта — файл не отдаётся", {
-            details: { check: "page_edit_digest" },
+            details: { check: "page_edit_digest", diff: digestDiffExcerpt(pageBefore, pageAfter) },
           });
         }
         if (modelHash(ws.model) !== before) {
@@ -414,7 +414,7 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         const pageAfter = await page.evaluate(pageEditDigestInPage);
         if (pageAfter !== pageBefore) {
           throw new McpError("INTERNAL", "страница редактора изменилась во время экспорта — файл не отдаётся", {
-            details: { check: "page_edit_digest" },
+            details: { check: "page_edit_digest", diff: digestDiffExcerpt(pageBefore, pageAfter) },
           });
         }
         if (modelHash(ws.model) !== before) {
