@@ -2,9 +2,11 @@
 // частично закрытые №1–4:
 // №1 apply scope=wall затрагивает ВСЕ рёбра с этим pid — гард пустых целей по всем
 //    рёбрам цели до записи, журнал хранит исходные части затронутых рёбер (откат
-//    восстанавливает прежние части, а не только удаляет новые);
+//    восстанавливает прежние части, а не только удаляет новые) — ПЕРЕРАБОТАНО в 459:
+//    вместо учёта ID записей — гард пустой КОМНАТЫ и восстановление по снимку
+//    слотов (tests/unit/459-fix3-plaster.test.ts);
 // №2 результат финальной сверка READONLY (checkFinal) учитывается в коде выхода
-//    обоих скриптов 450;
+//    обоих скриптов 450 (в 459 проба-эксперимент удалена — осталась live-проба);
 // №3 сверка потолочных зон — по расположению полигонов с допуском и выживанию
 //    КАЖДОЙ ожидаемой зоны при split;
 // №4 смешанная короткая форма: разворачивание name не подавляется частью того же
@@ -16,12 +18,7 @@ import { join } from "node:path";
 import type { Model, Point } from "../../src/model/types.ts";
 import { applyPlaster } from "../../src/model/plaster.ts";
 import { finishCompare, liningEntryParts } from "../../src/model/finish.ts";
-import { McpError } from "../../src/errors.ts";
 import { finalExitCode } from "../../scripts/probes/probe-guard.ts";
-import {
-  aliveIdsOf, captureOwn, entriesOf, ownRecordsAlive, restoreOwnByIds, targetEdgeProblems,
-  type LiningKey,
-} from "../../scripts/probes/450-restore-own.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const CORRIDOR = join(ROOT, "tests/fixtures/editor-corridor-3rooms.json");
@@ -47,122 +44,12 @@ function firstWallOf(m: Model): string {
   return pid!;
 }
 
-const bad = (fn: () => unknown, code: string, note: string): void =>
-  assert.throws(fn, (e: unknown) => e instanceof McpError && e.code === code, note);
-
-/** Комната с двумя рёбрами ОДНОЙ стены (pid w1 — рёбра 0 и 1, ревью 456 №1). */
-function twoEdgesOneWallModel(): Model {
-  const edges = [
-    { pid: "w1", p1: { x: 0, y: 0 }, p2: { x: 50, y: 0 } },
-    { pid: "w1", p1: { x: 50, y: 0 }, p2: { x: 100, y: 0 } },
-    { pid: "w2", p1: { x: 100, y: 0 }, p2: { x: 100, y: 100 } },
-    { pid: "w3", p1: { x: 100, y: 100 }, p2: { x: 0, y: 0 } },
-  ];
-  const walls = {
-    w1: { id: "w1", p1: { x: 0, y: 0 }, p2: { x: 100, y: 0 }, depth: 10, material: "brick" },
-    w2: { id: "w2", p1: { x: 100, y: 0 }, p2: { x: 100, y: 100 }, depth: 10, material: "brick" },
-    w3: { id: "w3", p1: { x: 100, y: 100 }, p2: { x: 0, y: 0 }, depth: 10, material: "brick" },
-  };
-  const room = {
-    polygon: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }],
-    edges,
-  };
-  return { walls, rooms2: { r1: room } } as unknown as Model;
-}
-
+/** Часть DecorLineBase для тестов №4. */
 const part = (id: string, type: string, layer: number, x2: number): Record<string, unknown> => ({
   id, type, layer,
   line: { p1: { x: 0, y: 0 }, p2: { x: x2, y: 0 } },
   line_wall: { p1: { x: 0, y: 0 }, p2: { x: x2, y: 0 } },
   distance: x2,
-});
-
-// ---------- №1: все рёбра цели до записи; журнал с исходными частями ----------
-
-test("457 №1: гард пустых целей видит запись на ВТОРОМ ребре той же стены (отказ до записи)", () => {
-  const m = twoEdgesOneWallModel();
-  const room = roomsOf(m)["r1"]!;
-  // чужой слой 1 на втором ребре стены w1
-  room["plasters"] = [
-    { exist: false },
-    { exist: true, parts: { _foreign1: part("_foreign1", "plaster_full", 1, 50) } },
-    { exist: false },
-    { exist: false },
-  ];
-  const problems = targetEdgeProblems(m, "r1", "w1", "plasters", "штукатурка");
-  assert.equal(problems.length, 1, JSON.stringify(problems));
-  assert.ok(problems[0]!.includes("ребре 1"), `проблема называет второе ребро: ${problems[0]}`);
-  assert.ok(problems[0]!.includes("_foreign1"));
-  // чужая запись на ребре ДРУГОЙ стены — не цель w1, гард молчит
-  const m2 = twoEdgesOneWallModel();
-  (roomsOf(m2)["r1"]!["plasters"] as Array<Record<string, unknown>>) = [
-    { exist: false }, { exist: false },
-    { exist: true, parts: { _foreign2: part("_foreign2", "plaster_full", 1, 100) } },
-    { exist: false },
-  ];
-  assert.deepEqual(targetEdgeProblems(m2, "r1", "w1", "plasters", "штукатурка"), [], "ребро w2 — не цель apply по w1");
-  // изоляция на целевом ребре — тоже проблема
-  const m3 = twoEdgesOneWallModel();
-  (roomsOf(m3)["r1"]! as Record<string, unknown>)["isolations"] = [
-    { exist: true, parts: { _foreign3: part("_foreign3", "isolation_cotton", 1, 50) } },
-    { exist: false }, { exist: false }, { exist: false },
-  ];
-  assert.equal(targetEdgeProblems(m3, "r1", "w1", "isolations", "изоляция").length, 1);
-  // чистые цели — пустой список
-  const m4 = twoEdgesOneWallModel();
-  assert.deepEqual(targetEdgeProblems(m4, "r1", "w1", "plasters", "штукатурка"), []);
-});
-
-test("457 №1: журнал хранит исходные части затронутых рёбер — откат восстанавливает прежний слой 1 второго ребра", () => {
-  const m = twoEdgesOneWallModel();
-  const room = roomsOf(m)["r1"]!;
-  const foreign = part("_foreign1", "plaster_full", 1, 50);
-  room["plasters"] = [
-    { exist: false },
-    { exist: true, parts: { _foreign1: foreign } },
-    { exist: false },
-    { exist: false },
-  ];
-  const beforeIds = aliveIdsOf(m, "r1", "plasters");
-  const beforeEntries = entriesOf(m, "r1", "plasters");
-  // apply (в обход гарда — как частичная запись): слой 1 ВЫТЕСНЯЕТ чужую часть
-  // на втором ребре, журнал из одних новых ID её потерял бы
-  const res = applyPlaster(m, "r1", { scope: "wall", wallId: "w1", kind: "plaster_visual" });
-  assert.equal(res.parts, 2, "apply затронул ОБА ребра стены w1");
-  const own = captureOwn(beforeIds, aliveIdsOf(m, "r1", "plasters"), "plasters", beforeEntries);
-  assert.equal(own.length, 2, "журнал: по записи на каждое затронутое ребро");
-  assert.ok(own.every((r) => r.original !== undefined), "у каждой записи журнала есть исходная запись ребра");
-  assert.ok(!own.flatMap((r) => r.ids).includes("_foreign1"), "чужой ID не попал в журнал пробы");
-  // откат: исходные записи восстановлены дословно, своих записей нет
-  const touched = restoreOwnByIds(m, "r1", own);
-  assert.equal(touched, 2, "восстановлены оба затронутых ребра");
-  const after = room["plasters"] as Array<Record<string, unknown>>;
-  assert.deepEqual(after[0], { exist: false }, "первое ребро вернулось к пустой записи");
-  assert.deepEqual(
-    after[1],
-    { exist: true, parts: { _foreign1: foreign } },
-    "второе ребро восстановлено с прежней частью слоя 1 (не только удалением новой)",
-  );
-  assert.ok(!ownRecordsAlive(m, "r1", own), "своих записей после отката нет");
-  // повторный откат холостое
-  assert.equal(restoreOwnByIds(m, "r1", own), 0);
-});
-
-test("457 №1: откат по исходной записи восстанавливает и потолочную зону (exist:false с её polygon)", () => {
-  const m = corridorModel();
-  const rid = firstRoomId(m);
-  const room = roomsOf(m)[rid]!;
-  const zonePoly = (room["polygon"] as Point[]).slice(0, 3);
-  room["plasters_ceilings"] = [{ exist: false, polygon: structuredClone(zonePoly) }];
-  const beforeIds = aliveIdsOf(m, rid, "plasters_ceilings");
-  const beforeEntries = entriesOf(m, rid, "plasters_ceilings");
-  applyPlaster(m, rid, { scope: "room", kind: "plaster_full_ceiling" });
-  const own = captureOwn(beforeIds, aliveIdsOf(m, rid, "plasters_ceilings"), "plasters_ceilings", beforeEntries);
-  assert.equal(own.length, 1);
-  restoreOwnByIds(m, rid, own);
-  const after = room["plasters_ceilings"] as Array<Record<string, unknown>>;
-  assert.equal(after[0]!["exist"], false);
-  assert.deepEqual(after[0]!["polygon"], zonePoly, "исходная пустая зона восстановлена с её polygon");
 });
 
 // ---------- №2: финальная сверка READONLY в коде выхода ----------
@@ -174,8 +61,10 @@ test("457 №2: finalExitCode — расхождение READONLY даёт не�
   assert.equal(finalExitCode(1, true), 1);
 });
 
-test("457 №2: оба скрипта 450 включают результат checkFinal в итоговый код выхода", () => {
-  for (const f of ["450-plaster-isolation-live.ts", "450-experiment-restore.ts"]) {
+test("457 №2: live-проба 450 включает результат checkFinal в итоговый код выхода", () => {
+  // 459: 450-experiment-restore.ts удалена из репо (решение координатора —
+  // упростить пробы); финальная сверка осталась в live-пробе
+  for (const f of ["450-plaster-isolation-live.ts"]) {
     const src = readFileSync(join(ROOT, "scripts", "probes", f), "utf8");
     assert.ok(src.includes("finalChanged = await roGuard.checkFinal"), `${f}: результат checkFinal сохраняется`);
     assert.ok(src.includes("exitCode = finalExitCode(exitCode, finalChanged)"), `${f}: итоговый код через finalExitCode`);

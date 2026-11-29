@@ -3,8 +3,8 @@
 // Формат записей — эталон живого клика tests/fixtures/ui-ref-plaster-visual.json
 // (430d: DecorLineBase.serialize — plasters[i] = {exist, parts}); потолок —
 // PlasterCeiling.serialize (plasters_ceilings[e] = {exist, id, type, pc, polygon}).
-// Эксперимент шага 1 (scripts/probes/450-plaster-save-experiment.ts): запись в
-// рабочей модели MCP переживает normalize редактора и project_save.
+// Эксперимент шага 1 (этап 450, отчёт .orca-reports/450-plaster-isolation.md):
+// запись в рабочей модели MCP переживает normalize редактора и project_save.
 // Покрыто: формат по эталону, PRO-гейт (free/pro), отказы, remove, потери при
 // перепланировке (finishCompare/finishLossHint — как у отделки стен), компактный
 // model_get, умолчание экспорта (листы plaster/isolation).

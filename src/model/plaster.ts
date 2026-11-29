@@ -16,7 +16,7 @@ import { McpError } from "../errors.ts";
 //   plasters_slopes/isolations_slopes (ключ привязан к скату) — инструментом этапа
 //   450 не пишутся, редактор создаёт заглушки {exist:false} сам.
 //
-// Ключевой факт 450 (эксперимент шага 1, scripts/probes/450-plaster-save-experiment.ts):
+// Ключевой факт 450 (эксперимент шага 1, отчёт .orca-reports/450-plaster-isolation.md):
 // запись, написанная прямо в рабочую модель MCP, переживает normalize редактора и
 // project_save (независимый loadModel — запись жива на сервере, reopen её сохраняет):
 // сериализация комнат переносит записи дословно ($PlasterLining.serialize — записи

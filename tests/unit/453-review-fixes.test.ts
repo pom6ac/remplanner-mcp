@@ -1,5 +1,7 @@
 // Этап 453 — исправления находок ревью 452 (.orca-reports/452-review-plaster.md):
-// №1 восстановление проб по журналу ID (чужая часть на соседней стене сохраняется),
+// №1 восстановление проб по журналу ID (чужая часть на соседней стене сохраняется)
+//    — ПЕРЕРАБОТАНО в 459: восстановление по снимку слотов пустой комнаты
+//    (tests/unit/459-fix3-plaster.test.ts), журнал ID удалён,
 // №3 сверка потерь учитывает plasters_ceilings/isolations_ceilings,
 // №4 короткая запись {exist:true, name:"plaster_visual"} видна везде,
 // №5 снятие потолка сохраняет polygon каждой зоны, №6 scope=wall — фильтр
@@ -15,9 +17,6 @@ import {
 import { finishCompare, finishLossHint } from "../../src/model/finish.ts";
 import { compactModel } from "../../src/model/compact.ts";
 import { McpError } from "../../src/errors.ts";
-import {
-  aliveIdsOf, captureOwn, ownRecordsAlive, restoreOwnByIds,
-} from "../../scripts/probes/450-restore-own.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const CORRIDOR = join(ROOT, "tests/fixtures/editor-corridor-3rooms.json");
@@ -58,87 +57,6 @@ const polyNear = (a: unknown, b: Point[]): boolean => {
   return Array.isArray(arr) && arr.length === b.length &&
     arr.every((p, i) => Math.abs(p.x - b[i]!.x) <= 0.01 && Math.abs(p.y - b[i]!.y) <= 0.01);
 };
-
-// ---------- №1: восстановление проб по журналу ID ----------
-
-test("453 №1: restore по журналу ID — чужая часть на соседней стене и чужая потолочная зона сохраняются, повторное восстановление холостое", () => {
-  const m = corridorModel();
-  const rid = firstRoomId(m);
-  const room = roomsOf(m)[rid]!;
-  const edges = room["edges"] as Array<{ pid?: string }>;
-  const wallA = edges[0]!.pid!;
-  const otherIdx = 1;
-  // чужие записи ДО пробы: часть штукатурки (слой 2) и изоляции на соседней стене,
-  // чужая потолочная зона
-  const foreignPart = (id: string, type: string, layer: number): Record<string, unknown> => ({
-    id, type, layer,
-    line: { p1: { x: 0, y: 0 }, p2: { x: 10, y: 0 } },
-    line_wall: { p1: { x: 0, y: 0 }, p2: { x: 10, y: 0 } },
-    distance: 10,
-  });
-  room["plasters"] = [{ exist: false }, { exist: true, parts: { _foreign1: foreignPart("_foreign1", "plaster_full", 2) } }];
-  room["isolations"] = [{ exist: false }, { exist: true, parts: { _foreign2: foreignPart("_foreign2", "isolation_cotton", 1) } }];
-  const foreignZone = { exist: true, id: "_pcforeign", type: "plaster_visual_ceiling", polygon: room["polygon"] };
-  room["plasters_ceilings"] = [structuredClone(foreignZone)];
-
-  const beforePl = aliveIdsOf(m, rid, "plasters");
-  const beforeIs = aliveIdsOf(m, rid, "isolations");
-  assert.ok(beforePl.get(otherIdx)?.includes("_foreign1"), "чужая часть видна в снимке до пробы");
-  // проба: apply только на свою стену
-  applyPlaster(m, rid, { scope: "wall", wallId: wallA, kind: "plaster_visual" });
-  applyIsolation(m, rid, { scope: "wall", wallId: wallA, kind: "isolation_cotton" });
-  const own = [
-    ...captureOwn(beforePl, aliveIdsOf(m, rid, "plasters"), "plasters"),
-    ...captureOwn(beforeIs, aliveIdsOf(m, rid, "isolations"), "isolations"),
-  ];
-  assert.equal(own.length, 2, "журнал: по слоту на контейнер (целевые рёбра)");
-  assert.ok(own.every((r) => r.index === 0), "журнал указывает целевые слоты, не слоты чужих частей");
-  assert.ok(ownRecordsAlive(m, rid, own), "свои записи живы до восстановления");
-  // восстановление по журналу
-  const touched = restoreOwnByIds(m, rid, own);
-  assert.equal(touched, 2);
-  assert.ok(!ownRecordsAlive(m, rid, own), "свои записи сняты по журналу ID");
-  // чужая часть на соседней стене сохранена ДОСЛОВНО (ни слот, ни parts не тронуты)
-  const pl = room["plasters"] as Array<Record<string, unknown>>;
-  const is = room["isolations"] as Array<Record<string, unknown>>;
-  assert.deepEqual(pl[otherIdx], { exist: true, parts: { _foreign1: foreignPart("_foreign1", "plaster_full", 2) } });
-  assert.deepEqual(is[otherIdx]!["parts"], { _foreign2: foreignPart("_foreign2", "isolation_cotton", 1) });
-  // чужая потолочная зона не тронута (её ID нет в журнале)
-  const pc = room["plasters_ceilings"] as Array<Record<string, unknown>>;
-  assert.deepEqual(pc[0], foreignZone);
-  // чужой ID в журнале — слот не трогается
-  assert.equal(restoreOwnByIds(m, rid, [{ key: "plasters_ceilings", index: 0, ids: ["_nope"] }]), 0);
-  // повторное восстановление холостое
-  assert.equal(restoreOwnByIds(m, rid, own), 0, "повторное восстановление холостое");
-});
-
-test("453 №1: restore потолочной зоны — {exist:false} с её собственным polygon; короткая запись снимается по маркеру name", () => {
-  const m = corridorModel();
-  const rid = firstRoomId(m);
-  const room = roomsOf(m)[rid]!;
-  const zonePoly = (room["polygon"] as Point[]).slice(0, 3);
-  room["plasters_ceilings"] = [{ exist: true, id: "_own1", type: "plaster_full_ceiling", polygon: zonePoly }];
-  // короткая запись {exist:true, name} —Alive по маркеру
-  const edges = room["edges"] as Array<{ pid?: string }>;
-  room["plasters"] = [{ exist: true, name: "plaster_visual" }];
-  const beforePc = aliveIdsOf(m, rid, "plasters_ceilings");
-  const beforePl = aliveIdsOf(m, rid, "plasters");
-  assert.ok(beforePc.get(0)?.includes("_own1"));
-  assert.ok(beforePl.get(0)?.[0] === "name:plaster_visual", "короткая запись в снимке по маркеру name");
-  // восстановление по журнал ID (записи инъекции известны заранее — как в пробе)
-  const touched = restoreOwnByIds(m, rid, [
-    { key: "plasters_ceilings", index: 0, ids: ["_own1"] },
-    { key: "plasters", index: 0, ids: ["name:plaster_visual"] },
-  ]);
-  assert.equal(touched, 2);
-  const pc = room["plasters_ceilings"] as Array<Record<string, unknown>>;
-  assert.equal(pc[0]!["exist"], false);
-  assert.deepEqual(pc[0]!["polygon"], zonePoly, "полигон зоны сохранён (PlasterCeiling.delete)");
-  const pl = room["plasters"] as Array<Record<string, unknown>>;
-  assert.deepEqual(pl[0], { exist: false }, "короткая запись снята целиком");
-  // живость по журналу после снятия — false
-  assert.ok(!ownRecordsAlive(m, rid, [{ key: "plasters_ceilings", index: 0, ids: ["_own1"] }]));
-});
 
 // ---------- №3: потери потолочных записей в сверке ----------
 

@@ -2591,7 +2591,7 @@ export function planTools(ctx: ServerContext): Record<string, ToolDefLike> {
     // все PRO — отчёт 430 п.1, единый список PRO_EDITOR_KEYS). Формат записей —
     // DecorLiningBase (plasters/isolations по рёбрам комнаты, plasters_ceilings
     // по зонам потолка); эталон живой записи — tests/fixtures/ui-ref-plaster-visual.json.
-    // Запись переживает project_save (эксперимент шага 1, 450-plaster-save-experiment.ts).
+    // Запись переживает project_save (эксперимент шага 1 этапа 450).
     // Снятие (remove) НЕ гейтится — ластик редактора не помечен is_pro (pro.ts).
     room_plaster_apply: tool(
       "Нанести штукатурку в комнате (лист «Штукатурка»; PRO). kind — ключ инструмента: " +
@@ -2628,9 +2628,11 @@ export function planTools(ctx: ServerContext): Record<string, ToolDefLike> {
     room_plaster_remove: tool(
       "Снять штукатурку (инструмент remove_plaster — ластик листа «Штукатурка»). scope=room — " +
         "со всех рёбер комнаты И с потолка комнаты ОДНОВРЕМЕННО (настенные и потолочная записи " +
-        "снимаются одним вызовом — так работает ластик; снять только потолок этим инструментом нельзя). " +
-        "scope=wall — только со стороны стены wall_id, потолок не трогается. wall_id допустим только " +
-        "при scope=wall (с scope=room — отказ). layer — снять только указанный слой настенных частей.",
+        "снимаются одним вызовом — так работает ластик). scope=wall — только со стороны стены " +
+        "wall_id, потолок не трогается. wall_id допустим только при scope=wall (с scope=room — " +
+        "отказ). Без layer — полное снятие: все настенные слои и потолочная запись (снять только " +
+        "потолок этим инструментом нельзя). С layer — снимается только указанный слой настенных " +
+        "частей, потолочная запись не трогается.",
       {
         room_id: z.string().min(1).describe("метка R<n> из model_get или id комнаты"),
         scope: z.enum(["room", "wall"]).default("room").describe("room — вся комната и потолок, wall — сторона стены wall_id"),
@@ -2684,7 +2686,8 @@ export function planTools(ctx: ServerContext): Record<string, ToolDefLike> {
     room_isolation_remove: tool(
       "Снять изоляцию (инструмент remove_isolation — ластик листа «Изоляция»). scope=room — со всех " +
         "рёбер комнаты; scope=wall — только со стороны стены wall_id. wall_id допустим только при " +
-        "scope=wall (с scope=room — отказ). layer — снять только указанный слой.",
+        "scope=wall (с scope=room — отказ). Без layer — полное снятие всех настенных слоёв; " +
+        "с layer — снимается только указанный слой настенных частей.",
       {
         room_id: z.string().min(1).describe("метка R<n> из model_get или id комнаты"),
         scope: z.enum(["room", "wall"]).default("room").describe("room — вся комната, wall — сторона стены wall_id"),

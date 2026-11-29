@@ -12,7 +12,7 @@
   или потолок, `scope=wall` — сторона стены; `layer` — слой части. Ответ — число созданных/удалённых
   частей. Формат записей — DecorLiningBase редактора (`rooms2[rid].plasters/isolations` по рёбрам,
   `plasters_ceilings` по зонам; эталон живого клика `tests/fixtures/ui-ref-plaster-visual.json`);
-  запись переживает `project_save` (эксперимент шага 1 — probes/450-plaster-save-experiment.ts).
+  запись переживает `project_save` (эксперимент шага 1 этапа 450, отчёт 450-plaster-isolation).
 - **PRO-гейт** (единый реестр `src/server/pro.ts`): все 10 apply-ключей is_pro — на free/в анонимных
   проектах `NOT_AVAILABLE_ON_TARIFF`; снятие (remove) не гейтится (ластик).
 - **Перепланировка:** записи штукатурки/изоляции сверяются как отделка стен (`finishCompare`):
