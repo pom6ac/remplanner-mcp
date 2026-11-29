@@ -11,7 +11,9 @@ const ids = probeWriteEnv();
 const refPath = readonlyRefPath(ids.readonlyId, ids.readonlyPlanId);
 const got = await loadModel(ctx.session(), ids.readonlyId, ids.readonlyPlanId);
 console.log(`readonly GET OK: plan_id=${ids.readonlyPlanId} global_version=${String((got.model as { global_version?: unknown })["global_version"] ?? "?")}`);
-console.log(`sig: ${sig(got.model)}`);
+const { createHash } = await import("node:crypto");
+const sigHash = (m: unknown): string => createHash("sha256").update(sig(m)).digest("hex").slice(0, 16);
+console.log(`sig (sha256, 16): ${sigHash(got.model)}`);
 try {
   const { readFileSync } = await import("node:fs");
   const ref = JSON.parse(readFileSync(refPath, "utf8"));
