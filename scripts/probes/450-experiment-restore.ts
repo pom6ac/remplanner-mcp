@@ -19,7 +19,7 @@ import { gitRepoRoot } from "../../src/repo-root.ts";
 import type { Model } from "../../src/model/types.ts";
 import type { Workspace } from "../../src/workspace.ts";
 import { canon, sig } from "./probe-sig.ts";
-import { assertEditorPlanMatch, probeWriteEnv, readonlyGuard, readonlyRefPath } from "./probe-guard.ts";
+import { assertEditorPlanMatch, finalExitCode, probeWriteEnv, readonlyGuard, readonlyRefPath } from "./probe-guard.ts";
 import { restoreOwnByIds, type OwnRecord } from "./450-restore-own.ts";
 
 const ROOT = gitRepoRoot()!;
@@ -41,6 +41,9 @@ const call = async (name: string, args: Record<string, unknown> = {}): Promise<R
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 let exitCode = 0;
+// результат финальной сверки READONLY (456 №2): учитывается в итоговом коде —
+// process.exit(локальный 0) больше не затирает process.exitCode гарда
+let finalChanged = false;
 const check = (ok: boolean, msg: string): void => { console.log(`${ok ? "PASS" : "FAIL"}: ${msg}`); if (!ok) exitCode = 1; };
 const wsOf = (): Workspace | null =>
   (ctx as unknown as { workspaceOrNull: Workspace | null }).workspaceOrNull ?? null;
@@ -160,9 +163,10 @@ try {
   } catch (re) { console.error("restore (catch) НЕ УДАЛСЯ:", String((re as Error).message).slice(0, 250)); }
 } finally {
   try {
-    if (roGuard !== null) await roGuard.checkFinal("итог");
+    if (roGuard !== null) finalChanged = await roGuard.checkFinal("итог");
   } catch (fe) { console.error("finally НЕ УДАЛСЯ:", String((fe as Error).message).slice(0, 300)); exitCode = 1; }
   await closeBrowser().catch(() => {});
 }
+exitCode = finalExitCode(exitCode, finalChanged);
 console.log("EXIT:", exitCode);
 process.exit(exitCode);

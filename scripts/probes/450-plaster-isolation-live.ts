@@ -29,9 +29,9 @@ import { gitRepoRoot } from "../../src/repo-root.ts";
 import { canon, sig } from "./probe-sig.ts";
 import type { Model } from "../../src/model/types.ts";
 import type { Workspace } from "../../src/workspace.ts";
-import { assertEditorPlanMatch, probeWriteEnv, readonlyGuard, readonlyRefPath } from "./probe-guard.ts";
+import { assertEditorPlanMatch, finalExitCode, probeWriteEnv, readonlyGuard, readonlyRefPath } from "./probe-guard.ts";
 import {
-  aliveIdsOf, captureOwn, ownRecordsAlive, restoreOwnByIds,
+  aliveIdsOf, captureOwn, entriesOf, ownRecordsAlive, restoreOwnByIds, targetEdgeProblems,
   type LiningKey, type OwnRecord,
 } from "./450-restore-own.ts";
 
@@ -66,6 +66,9 @@ if (!/^\d+$/.test(runN)) {
 }
 
 let exitCode = 0;
+// результат финальной сверки READONLY (456 №2): учитывается в итоговом коде —
+// process.exit(локальный 0) больше не затирает process.exitCode гарда
+let finalChanged = false;
 const check = (ok: boolean, msg: string): void => { console.log(`${ok ? "PASS" : "FAIL"}: ${msg}`); if (!ok) exitCode = 1; };
 const wsOf = (): Workspace | null =>
   (ctx as unknown as { workspaceOrNull: Workspace | null }).workspaceOrNull ?? null;
@@ -169,18 +172,20 @@ try {
   const wsRoom = (((ws.model as Model).rooms2 ?? {}) as Record<string, Record<string, unknown>>)[rid];
   if (!wsRoom) throw new Error("комната пробы не найдена в рабочей модели — СТОП");
   const wsEdges = Array.isArray(wsRoom["edges"]) ? wsRoom["edges"] as Array<{ pid?: string }> : [];
-  const wallIdx = wsEdges.findIndex((e) => e.pid === wallA);
-  if (wallIdx === -1) throw new Error("ребро стены apply не найдено в рабочей модели — СТОП");
+  // apply scope=wall затрагивает ВСЕ рёбра с этим pid (ревью 456 №1) — цели
+  // проверяются на каждом, не только на первом (findIndex)
+  const wallIdxs = wsEdges.flatMap((e, i) => (e.pid === wallA ? [i] : []));
+  if (wallIdxs.length === 0) throw new Error("ребро стены apply не найдено в рабочей модели — СТОП");
 
-  // гард пустых целей (452 №1): в бэкапе и в рабочей модели на целях пробы не
-  // должно быть живых записей — иначе apply перезапишет существующее — СТОП
+  // гард пустых целей (452 №1, 456 №1): в бэкапе и в рабочей модели на ВСЕХ
+  // рёбрах стены apply и в потолочных зонах не должно быть живых записей —
+  // иначе apply перезапишет существующее — отказ до первого save
   const assertEmptyTargets = (src: Model, label: string): void => {
-    const pl = aliveIdsOf(src, rid, "plasters");
-    const is = aliveIdsOf(src, rid, "isolations");
+    const problems = [
+      ...targetEdgeProblems(src, rid, wallA, "plasters", "штукатурка"),
+      ...targetEdgeProblems(src, rid, wallA, "isolations", "изоляция"),
+    ];
     const pc = aliveIdsOf(src, rid, "plasters_ceilings");
-    const problems: string[] = [];
-    if (pl.has(wallIdx)) problems.push("штукатурка на целевом ребре");
-    if (is.has(wallIdx)) problems.push("изоляция на целевом ребре");
     if (pc.size > 0) problems.push(`потолочная штукатурка (${pc.size} зон — apply пишет все зоны)`);
     if (problems.length > 0) {
       throw new Error(`${label}: цели пробы не пусты (${problems.join("; ")}) — пустые цели не найдены — СТОП до записи`);
@@ -207,12 +212,14 @@ try {
       });
     });
 
-  // журнал СВОИХ записей: capture до/после каждого apply, пишется в tmp сразу (452 №1)
+  // журнал СВОИХ записей: capture до/после каждого apply, пишется в tmp сразу
+  // (452 №1, 456 №1 — с ИСХОДНЫМИ записями затронутых рёбер: откат восстанавливает
+  // прежние части, а не только удаляет новые)
   const journalPath = join(TMP, `453-captured-${runN}.json`);
-  const captureStep = (key: LiningKey, beforeIds: Map<number, string[]>): void => {
+  const captureStep = (key: LiningKey, beforeIds: Map<number, string[]>, beforeEntries: Map<number, Record<string, unknown>>): void => {
     const w = wsOf();
     if (!w) throw new Error("workspace не открыт при захвате журнала");
-    const step = captureOwn(beforeIds, aliveIdsOf(w.model as Model, rid, key), key);
+    const step = captureOwn(beforeIds, aliveIdsOf(w.model as Model, rid, key), key, beforeEntries);
     own.push(...step);
     writeFileSync(journalPath, JSON.stringify({ slots: own.length, records: own }, null, 1) + "\n");
     console.log(`журнал (${key}): всего слотов с записями пробы ${own.length}`);
@@ -220,9 +227,10 @@ try {
 
   // ---------- 1: plaster_visual (scope=wall) ----------
   const before1 = aliveIdsOf(ws.model as Model, rid, "plasters");
+  const beforeEntries1 = entriesOf(ws.model as Model, rid, "plasters");
   let res = await call("room_plaster_apply", { room_id: rid, kind: "plaster_visual", scope: "wall", wall_id: wallA }) as { parts?: number };
   check((res["parts"] ?? 0) >= 1, `room_plaster_apply plaster_visual (scope=wall): создано частей ${String(res["parts"])}`);
-  captureStep("plasters", before1);
+  captureStep("plasters", before1, beforeEntries1);
   await roGuard.assertUnchanged("save:1");
   let s = await call("project_save", {}) as { verified?: boolean };
   check(s["verified"] === true, `save (plaster_visual): verified=${String(s["verified"])}`);
@@ -234,9 +242,10 @@ try {
 
   // ---------- 2: plaster_full_ceiling (scope=room) ----------
   const before2 = aliveIdsOf(ws.model as Model, rid, "plasters_ceilings");
+  const beforeEntries2 = entriesOf(ws.model as Model, rid, "plasters_ceilings");
   res = await call("room_plaster_apply", { room_id: rid, kind: "plaster_full_ceiling", scope: "room" }) as { parts?: number };
   check((res["parts"] ?? 0) >= 1, `room_plaster_apply plaster_full_ceiling (scope=room): создано ${String(res["parts"])}`);
-  captureStep("plasters_ceilings", before2);
+  captureStep("plasters_ceilings", before2, beforeEntries2);
   await roGuard.assertUnchanged("save:plaster_full_ceiling");
   s = await call("project_save", {}) as { verified?: boolean };
   check(s["verified"] === true, `save (plaster_full_ceiling): verified=${String(s["verified"])}`);
@@ -248,9 +257,10 @@ try {
 
   // ---------- 3: isolation_cotton (scope=wall) ----------
   const before3 = aliveIdsOf(ws.model as Model, rid, "isolations");
+  const beforeEntries3 = entriesOf(ws.model as Model, rid, "isolations");
   res = await call("room_isolation_apply", { room_id: rid, kind: "isolation_cotton", scope: "wall", wall_id: wallA }) as { parts?: number };
   check((res["parts"] ?? 0) >= 1, `room_isolation_apply isolation_cotton (scope=wall): создано частей ${String(res["parts"])}`);
-  captureStep("isolations", before3);
+  captureStep("isolations", before3, beforeEntries3);
   await roGuard.assertUnchanged("save:isolation_cotton");
   s = await call("project_save", {}) as { verified?: boolean };
   check(s["verified"] === true, `save (isolation_cotton): verified=${String(s["verified"])}`);
@@ -326,9 +336,10 @@ try {
   } catch (ce) { console.error("sig (catch) недоступен:", String((ce as Error).message).slice(0, 150)); }
 } finally {
   try {
-    if (roGuard !== null) await roGuard.checkFinal("итог");
+    if (roGuard !== null) finalChanged = await roGuard.checkFinal("итог");
   } catch (fe) { console.error("finally НЕ УДАЛСЯ:", String((fe as Error).message).slice(0, 300)); exitCode = 1; }
   await closeBrowser().catch(() => {});
 }
+exitCode = finalExitCode(exitCode, finalChanged);
 console.log("EXIT:", exitCode);
 process.exit(exitCode);

@@ -1279,7 +1279,12 @@ function roomHasCeilingNiches(room: RoomRec): boolean {
  *  ребру в такую часть и одновременно учитывает имеющиеся parts — компактный вывод,
  *  apply слоя 2, сверка (wallSigs) и remove по слою видят короткую запись так же,
  *  как её видит редактор. Развёрнутая часть получает стабильный служебный id
- *  `_byname_<kind>` (id — подсказка, не данные). */
+ *  `_byname_<kind>` (id — подсказка, не данные).
+ *  Ревью 456 №4: разворачивание только у живой записи (exist:true — у {exist:false,
+ *  name} части нет, иначе apply «оживлял» снятый слой); часть того же типа на
+ *  ДРУГОМ слое разворачиванию не мешает (смешанная форма: name задаёт слой 1, явная
+ *  часть того же типа лежит на слое 2 — слой 1 из name должен материализоваться,
+ *  иначе apply слоя 2 стирал его вместе с полем name). */
 export function liningEntryParts(
   entry: { exist?: unknown; parts?: Record<string, Record<string, unknown>>; name?: unknown } | undefined,
   edge: { p1?: Point; p2?: Point } | undefined,
@@ -1288,8 +1293,9 @@ export function liningEntryParts(
   for (const [k, v] of Object.entries((entry?.parts ?? {}) as Record<string, Record<string, unknown>>)) out[k] = v;
   const name = entry?.name;
   if (
+    entry?.exist === true &&
     typeof name === "string" && name !== "" && edge?.p1 && edge?.p2 &&
-    !Object.values(out).some((p) => p["type"] === name)
+    !Object.values(out).some((p) => p["type"] === name && (typeof p["layer"] === "number" ? p["layer"] : 1) === 1)
   ) {
     const line = { p1: { x: r2(edge.p1.x), y: r2(edge.p1.y) }, p2: { x: r2(edge.p2.x), y: r2(edge.p2.y) } };
     out[`_byname_${name}`] = {
@@ -1964,21 +1970,45 @@ export function finishCompare(
   compareWallContainer("plasters", "plaster", "штукатурка");
   compareWallContainer("isolations", "isolation", "изоляция");
 
-  // 4b. потолочная штукатурка и изоляция (ревью 452 №3): живые зоны
-  //     plasters_ceilings/isolations_ceilings сверяются по типу, геометрии
-  //     (площадь полигона зоны) и принадлежности (каждая ожидаемая зона — среди
-  //     живых зон got, мультимножество). Без этого удаление только plasters_
-  //     ceilings давало пустые problems/warnings/losses. Потеря — правило
+  // 4b. потолочная штукатурка и изоляция (ревью 452 №3, 456 №3): живые зоны
+  //     plasters_ceilings/isolations_ceilings сверяются по типу и РАСПОЛОЖЕНИЮ
+  //     полигона (площадь + центроид с допуском) — замена зоны на другую той же
+  //     площади в другом месте комнаты больше не проходит сверку. При split
+  //     выжить обязана КАЖДАЯ ожидаемая зона (две противоположные половины
+  //     квадрата: выживание одной не скрывает потерю второй). Потеря — правило
   //     plaster/isolation реестра (room_plaster_remove/room_isolation_remove).
-  const ceilingLiningZonesOf = (room: RoomRec, key: "plasters_ceilings" | "isolations_ceilings"): Array<{ type: string; area: number | null }> => {
+  type CeilZoneSig = { type: string; area: number | null; cx: number | null; cy: number | null; poly: Point[] | null };
+  // см: допуск расположения зоны (центроиды совпадающих зон расходятся не больше)
+  const CEILING_CENTROID_TOL = 2;
+  const ceilingLiningZonesOf = (room: RoomRec, key: "plasters_ceilings" | "isolations_ceilings"): CeilZoneSig[] => {
     const arr = Array.isArray(room[key]) ? room[key] as Array<Record<string, unknown>> : [];
-    const out: Array<{ type: string; area: number | null }> = [];
+    const out: CeilZoneSig[] = [];
     for (const rec of arr) {
       if (!rec || rec["exist"] !== true) continue;
       const type = rec["type"];
       if (typeof type !== "string") continue;
       const poly = Array.isArray(rec["polygon"]) ? rec["polygon"] as Point[] : undefined;
-      out.push({ type, area: poly && poly.length >= 3 ? Math.round(polygonArea(poly) * 10) / 10 : null });
+      if (!poly || poly.length < 3) {
+        out.push({ type, area: null, cx: null, cy: null, poly: null });
+        continue;
+      }
+      // центроид полигона (формула шнурков); вырожденный полигон — среднее вершин
+      let a2 = 0, cx = 0, cy = 0;
+      for (let i = 0; i < poly.length; i++) {
+        const p = poly[i]!, q = poly[(i + 1) % poly.length]!;
+        const cross = p.x * q.y - q.x * p.y;
+        a2 += cross;
+        cx += (p.x + q.x) * cross;
+        cy += (p.y + q.y) * cross;
+      }
+      if (Math.abs(a2) > 1e-9) {
+        cx /= 3 * a2;
+        cy /= 3 * a2;
+      } else {
+        cx = poly.reduce((s, p) => s + p.x, 0) / poly.length;
+        cy = poly.reduce((s, p) => s + p.y, 0) / poly.length;
+      }
+      out.push({ type, area: Math.round(polygonArea(poly) * 10) / 10, cx, cy, poly });
     }
     return out;
   };
@@ -1987,10 +2017,14 @@ export function finishCompare(
       const expZones = ceilingLiningZonesOf(room, key);
       if (expZones.length === 0) continue;
       const types = [...new Set(expZones.map((z) => z.type))].join(", ");
-      const sameZone = (w: { type: string; area: number | null }) => (z: { type: string; area: number | null }): boolean => {
+      // совпадение зоны: тот же тип, та же площадь и то же расположение (центроид
+      // с допуском) — ревью 456 №3
+      const sameZone = (w: CeilZoneSig) => (z: CeilZoneSig): boolean => {
         if (z.type !== w.type) return false;
         if (w.area === null || z.area === null) return w.area === z.area; // полигона нет у одной из сторон — геометрия потеряна
-        return Math.abs(z.area - w.area) <= Math.max(1, w.area * 0.001);
+        if (Math.abs(z.area - w.area) > Math.max(1, w.area * 0.001)) return false;
+        if (w.cx === null || w.cy === null || z.cx === null || z.cy === null) return false;
+        return Math.hypot(z.cx - w.cx, z.cy - w.cy) <= CEILING_CENTROID_TOL;
       };
       const gid = exact.get(rid) ?? sameMatch(rid);
       if (!gid) {
@@ -2007,11 +2041,26 @@ export function finishCompare(
           warnings.push(`finish_topology_changed: room ${rid}: ${noun} при merge не сверяется — проверьте model_get после сохранения`);
           continue;
         }
-        // split: запись переживает разрез, если хоть в одной части жива зона того же типа
-        const survived = heir.partKeys.some((k) =>
-          ceilingLiningZonesOf(got[k] ?? {} as RoomRec, key).some((z) => expZones.some((w) => w.type === z.type)));
-        if (!survived) {
-          add(lossKind, `room ${rid}: потеряна ${noun} (${types}) при split`);
+        // split: выжить обязана КАЖДАЯ ожидаемая зона (ревью 456 №3): зона-наследник
+        // того же типа, чей центроид лежит в полигоне ожидаемой зоны (или у его
+        // границы в пределах допуска); у ожидаемой зоны без полигона — достаточно типа
+        const zoneSurvived = (w: CeilZoneSig): boolean =>
+          heir.partKeys.some((k) =>
+            ceilingLiningZonesOf(got[k] ?? {} as RoomRec, key).some((z) => {
+              if (z.type !== w.type) return false;
+              if (w.cx === null || w.cy === null) return true; // у ожидаемой зоны нет полигона — тип достаточен
+              if (z.cx === null || z.cy === null || !z.poly || !w.poly) return false;
+              if (Math.hypot(z.cx - w.cx, z.cy - w.cy) <= CEILING_CENTROID_TOL) return true;
+              if (pointInPolygon({ x: z.cx, y: z.cy }, w.poly)) return true;
+              for (let i = 0; i < w.poly.length; i++) {
+                if (projD({ x: z.cx, y: z.cy }, w.poly[i]!, w.poly[(i + 1) % w.poly.length]!) <= COORD_TOL) return true;
+              }
+              return false;
+            }));
+        for (const w of expZones) {
+          if (!zoneSurvived(w)) {
+            add(lossKind, `room ${rid}: потеряна ${noun} (${w.type}) при split`);
+          }
         }
         continue;
       }

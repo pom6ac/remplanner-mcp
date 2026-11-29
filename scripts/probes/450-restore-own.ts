@@ -30,16 +30,63 @@ export function aliveIdsOf(model: Model, rid: string, key: LiningKey): Map<numbe
   return out;
 }
 
-export type OwnRecord = { key: LiningKey; index: number; ids: string[] };
+export type OwnRecord = { key: LiningKey; index: number; ids: string[]; original?: Record<string, unknown> };
 
 /** Разница живых ID слота до/после записи — журнал СВОИХ записей (index —
- *  информационный; restore ищет ID по всем слотам контейнера). */
-export function captureOwn(before: Map<number, string[]>, after: Map<number, string[]>, key: LiningKey): OwnRecord[] {
+ *  информационный; restore ищет ID по всем слотам контейнера). beforeEntries —
+ *  ИСХОДНЫЕ записи слотов (entriesOf до записи, ревью 456 №1): затронутые рёбра
+ *  запоминаются вместе с прежними частями, откат восстанавливает исходную запись
+ *  целиком, а не только удаляет новые ID. */
+export function captureOwn(
+  before: Map<number, string[]>,
+  after: Map<number, string[]>,
+  key: LiningKey,
+  beforeEntries?: Map<number, Record<string, unknown>>,
+): OwnRecord[] {
   const out: OwnRecord[] = [];
   for (const [index, afterIds] of after) {
     const beforeSet = new Set(before.get(index) ?? []);
     const fresh = afterIds.filter((id) => !beforeSet.has(id));
-    if (fresh.length > 0) out.push({ key, index, ids: fresh });
+    if (fresh.length > 0) {
+      const original = beforeEntries?.get(index);
+      out.push({ key, index, ids: fresh, ...(original !== undefined ? { original: structuredClone(original) } : {}) });
+    }
+  }
+  return out;
+}
+
+/** Исходные записи слотов контейнера комнаты (снимок до записи — ревью 456 №1). */
+export function entriesOf(model: Model, rid: string, key: LiningKey): Map<number, Record<string, unknown>> {
+  const out = new Map<number, Record<string, unknown>>();
+  const room = ((model.rooms2 ?? {}) as Record<string, Record<string, unknown>>)[rid];
+  const arr = room && Array.isArray(room[key]) ? room[key] as Array<Record<string, unknown>> : [];
+  for (let i = 0; i < arr.length; i++) {
+    const rec = arr[i] as Record<string, unknown> | undefined;
+    if (rec) out.set(i, structuredClone(rec));
+  }
+  return out;
+}
+
+/** Гард пустых целей (ревью 456 №1): apply scope=wall затрагивает ВСЕ рёбра
+ *  с этим pid, а не только первое — по каждому целевому ребру с живой записью
+ *  возвращается проблема (отказ до первого save, пока цель не пуста на всех
+ *  рёбрах стены). */
+export function targetEdgeProblems(
+  model: Model,
+  rid: string,
+  wallPid: string,
+  key: "plasters" | "isolations",
+  noun: string,
+): string[] {
+  const room = ((model.rooms2 ?? {}) as Record<string, Record<string, unknown>>)[rid];
+  const edges = room && Array.isArray(room["edges"]) ? room["edges"] as Array<{ pid?: string }> : [];
+  if (edges.length === 0) return [];
+  const alive = aliveIdsOf(model, rid, key);
+  const out: string[] = [];
+  for (let i = 0; i < edges.length; i++) {
+    if (edges[i]!.pid !== wallPid) continue;
+    const ids = alive.get(i) ?? [];
+    if (ids.length > 0) out.push(`${noun} на целевом ребре ${i} стены (${ids.join(", ")})`);
   }
   return out;
 }
@@ -48,7 +95,10 @@ export function captureOwn(before: Map<number, string[]>, after: Map<number, str
  *  других слоёв и чужие записи сохраняются), пустая запись → {exist:false};
  *  потолочная зона — {exist:false, polygon} с ЕЁ СОБСТВЕННЫМ полигоном
  *  (PlasterCeiling.delete бандла, ревью 452 №5). Слот, не содержащий своих ID,
- *  не трогается. Возвращает число контейнеров с правками. */
+ *  не трогается. Если в журнале есть ИСХОДНАЯ запись затронутого слота
+ *  (original из captureOwn, ревью 456 №1), откат восстанавливает её целиком —
+ *  прежние части ребра возвращаются, а не только удаляются новые. Возвращает
+ *  число контейнеров с правками. */
 export function restoreOwnByIds(model: Model, rid: string, own: readonly OwnRecord[]): number {
   const room = ((model.rooms2 ?? {}) as Record<string, Record<string, unknown>>)[rid];
   if (!room) return 0;
@@ -56,6 +106,32 @@ export function restoreOwnByIds(model: Model, rid: string, own: readonly OwnReco
   for (const rec of own) {
     const arr = Array.isArray(room[rec.key]) ? [...(room[rec.key] as Array<Record<string, unknown>>)] : [];
     let changed = false;
+    if (rec.ids.length > 0 && rec.original !== undefined) {
+      // откат по исходной записи (ревью 456 №1): слот со своими ID (или записанный
+      // индекс — информационный fallback) восстанавливается дословно
+      let target = -1;
+      for (let i = 0; i < arr.length; i++) {
+        const slot = arr[i] as Record<string, unknown> | undefined;
+        if (!slot || slot["exist"] !== true) continue;
+        if (CEILING_KEYS.includes(rec.key)) {
+          const zoneId = typeof slot["id"] === "string" ? slot["id"] : undefined;
+          if (zoneId !== undefined && rec.ids.includes(zoneId)) { target = i; break; }
+          continue;
+        }
+        const parts = (slot["parts"] ?? {}) as Record<string, unknown>;
+        if (rec.ids.every((id) => !id.startsWith("name:") && id in parts)) { target = i; break; }
+      }
+      if (target === -1 && Number.isInteger(rec.index) && rec.index >= 0 && rec.index < arr.length) target = rec.index;
+      if (target >= 0 && JSON.stringify(arr[target]) !== JSON.stringify(rec.original)) {
+        arr[target] = structuredClone(rec.original);
+        changed = true;
+      }
+      if (changed) {
+        room[rec.key] = arr;
+        touched++;
+      }
+      continue;
+    }
     for (let i = 0; i < arr.length; i++) {
       const slot = arr[i] as Record<string, unknown> | undefined;
       if (!slot || slot["exist"] !== true) continue;
