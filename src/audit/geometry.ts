@@ -90,6 +90,40 @@ export function polysIntersect(a: Poly, b: Poly): boolean {
 }
 
 /**
+ * Минимальное расстояние между выпуклыми многоугольниками, мм (ревью 477
+ * major №7): пересекающиеся — 0; для непересекающихся — минимум по парам
+ * «вершина одного — ребро другого» (для выпуклых контуров точная величина).
+ * Пустой или вырожденный многоугольник — Infinity (не сравнивается).
+ */
+export function polysDistance(a: Poly, b: Poly): number {
+  if (a.length < 3 || b.length < 3) return Infinity;
+  if (polysIntersect(a, b)) return 0;
+  const pointSeg = (p: Vec, q: Vec, r: Vec): number => {
+    const ex = r.x - q.x;
+    const ey = r.y - q.y;
+    const len2 = ex * ex + ey * ey;
+    if (len2 === 0) return Math.hypot(p.x - q.x, p.y - q.y);
+    const t = Math.max(0, Math.min(1, ((p.x - q.x) * ex + (p.y - q.y) * ey) / len2));
+    return Math.hypot(p.x - (q.x + ex * t), p.y - (q.y + ey * t));
+  };
+  const edge = (poly: Poly, i: number): [Vec, Vec] => [poly[i]!, poly[(i + 1) % poly.length]!];
+  let d = Infinity;
+  for (let i = 0; i < a.length; i++) {
+    for (let j = 0; j < b.length; j++) {
+      const [q, r] = edge(b, j);
+      d = Math.min(d, pointSeg(a[i]!, q, r));
+    }
+  }
+  for (let i = 0; i < b.length; i++) {
+    for (let j = 0; j < a.length; j++) {
+      const [q, r] = edge(a, j);
+      d = Math.min(d, pointSeg(b[i]!, q, r));
+    }
+  }
+  return d;
+}
+
+/**
  * Система стороны side предмета: (lateral, outward) — lateral вдоль грани,
  * outward — наружу от грани. Возвращает функцию «точка плана → (lat, out)»
  * и координату грани по outward, а также полуширину грани по lateral.

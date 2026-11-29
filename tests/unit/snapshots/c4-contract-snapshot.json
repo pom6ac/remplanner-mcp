@@ -847,6 +847,38 @@
    }
   },
   {
+   "name": "coordination_check",
+   "description": "Межлистовая координация (только чтение, офлайн): техника ↔ розетка/вода/слив; мебель ↔ розетки, выключатели, люки; свет ↔ потолочные закладные и высоты; климат (кондиционеры) ↔ дренаж/питание/доступ к сервису; чистовые уровни ↔ перепады через дверные пороги (по survey finish_floor_level). Пересечение на виде сверху — «ручная сверка в разрезе» (unknown, section manual), не доказанная 3D-коллизия. Статусы pass/conflict/unknown/not_applicable; пороги — ТОЛЬКО из профиля (мм): порог не задан — unknown с запросом. Модель не меняет, на сайт не ходит. Нормы и модель статусов — ресурс remplanner://skills/remont-normy/SKILL.md.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "model": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": {},
+      "description": "Сырая модель редактора (см), как в .plan / project_export_plan, или конверт {model: …}"
+     },
+     "profile": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": {},
+      "description": "CoordinationProfile: {id, label?, appliance?: {socket_radius_mm, water_radius_mm, drain_radius_mm}, furniture?: {overlap_margin_mm}, climate?: {socket_radius_mm, drain_radius_mm}, floor_levels?: {max_diff_mm}} — пороги в мм, только явные"
+     },
+     "survey": {
+      "description": "SurveyRecord (как у audit_layout) — нужен только для проверок чистовых уровней (finish_floor_level)",
+      "type": "object",
+      "properties": {},
+      "additionalProperties": {}
+     }
+    },
+    "required": [
+     "model",
+     "profile"
+    ],
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
    "name": "demolish",
    "description": "Пометка демонтажа (лист «Демонтаж», план «до/после») — стена, проём или предмет остаются в модели с флагами, комнаты «после» редактор перестраивает сам. target=wall: без range — стена целиком (demount=1, участки сбрасываются); с range {from: start|end, offset_mm, length_mm} — участок стены (sectors); range не должен пересекать проёмы и другие участки. target=opening: id проёма — пометка demount на проёме (заменённый hasReplacement и проём листа «Перегородок» plan:c не демонтируются). target=item: демонтаж предмета старого фонда — только radiator_old или electric_shield_old (при любом props.plan, как break_radiator/break_electric_shield редактора): props.demount=1; остальные предметы — INVALID_ARGUMENT (обычные предметы, в т.ч. современные радиаторы, удаляются item_delete), несуществующий id — NOT_FOUND. Перегородки (plan:c) и ограждения (balcony/terrace_fence) не демонтируются. Отмена — demolish_cancel. После правок: model_validate → render_plan break_walls → project_save.",
    "inputSchema": {
@@ -6030,6 +6062,56 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 1000000
+     }
+    },
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
+   "name": "variant_compare",
+   "description": "Сравнить две планировки (варианты) проекта БЕЗ записи: обе модели читаются GET, классификация отличий — офлайн: «мебель/перестановка» (items) и «стены/вода/электрика/отопление/свет» (структурные сущности модели). Сопоставление предметов — по типу (имени каталога/сигнатуре) и геометрии с допуском tolerance_mm, не только по id (поведение штатного копирования id не сверялось); неоднозначное сопоставление — в ambiguous («нет данных»). Перестановка ищется в радиусе 10×допуска; дальше — удаление+добавление. Только чтение: модель и сайт не меняются. Создание/копирование вариантов инструментом не поддерживается.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "plan_a": {
+      "type": "string",
+      "pattern": "^\\d+$",
+      "description": "id первой планировки (variant_list)"
+     },
+     "plan_b": {
+      "type": "string",
+      "pattern": "^\\d+$",
+      "description": "id второй планировки"
+     },
+     "object_id": {
+      "description": "id проекта (по умолчанию — открытый проект)",
+      "type": "string",
+      "pattern": "^\\d+$"
+     },
+     "tolerance_mm": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "допуск сопоставления геометрии, мм (технический допуск сопоставления, не норматив)"
+     }
+    },
+    "required": [
+     "plan_a",
+     "plan_b",
+     "tolerance_mm"
+    ],
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
+   "name": "variant_list",
+   "description": "Перечислить планировки (варианты) проекта — ОТДЕЛЬНО от plan_list (листы отображения). Источник: серверная разметка страницы /planner/ (GET, только чтение). Возвращает id, этаж, имя и признак активной планировки. Только чтение: создание/копирование/удаление вариантов инструментом не поддерживается. Если разметка списка не распознана (complete: false), возвращается «нет данных», а не пустой список. На бесплатном тарифе планировка одна (несколько — PRO); у анонимных проектов перечисление может быть недоступно.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "object_id": {
+      "description": "id проекта (по умолчанию — открытый проект)",
+      "type": "string",
+      "pattern": "^\\d+$"
      }
     },
     "$schema": "http://json-schema.org/draft-07/schema#"
