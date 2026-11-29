@@ -31,6 +31,7 @@ import { publishExport, resolveExportPath, type ExportPrepared } from "../../src
 import { EXPORTS_DIR } from "../../src/config.ts";
 import { fsWriteCalls } from "../../src/fs-safe.ts";
 import { freshHome } from "./helpers/fresh-home.ts";
+import { applyOpenatSim, withOpenatSim } from "./helpers/openat-sim.ts";
 import type { CompactModel } from "../../src/model/compact.ts";
 import type { AlbumCheckReport, FileRevisionBase } from "../../src/album/types.ts";
 
@@ -244,6 +245,8 @@ const fixtureModel = (): unknown =>
 test("481 сторож: album_check (есть / нет / повреждён) оставляет exports в точности прежним", async () => {
   const handler = albumTools()["album_check"]!.handler;
   const home = freshHome();
+  // этап 483: rooted-чтение — через имитацию /proc/self/fd (ревью 482 №3)
+  const restoreSim = applyOpenatSim();
   try {
     const before = guardedExports();
     // существующий PDF — успешная проверка
@@ -260,6 +263,7 @@ test("481 сторож: album_check (есть / нет / повреждён) о�
     // снимок совпал: имена, хеши, режимы, dev/ino каталогов
     assertSnapshotKept(before, snapshot(EXPORTS_DIR));
   } finally {
+    restoreSim();
     rmSync(home, { recursive: true, force: true });
   }
 });

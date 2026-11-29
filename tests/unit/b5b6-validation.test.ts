@@ -15,6 +15,7 @@ import { readPlanFile } from "../../src/server/tools-projects.ts";
 import { parseModelImport } from "../../src/model/import-schema.ts";
 import { MODEL_ENTITY_COLLECTIONS } from "../../src/model/collections.ts";
 import { PLANS_DIR } from "../../src/config.ts";
+import { freshHome } from "./helpers/fresh-home.ts";
 import { McpError } from "../../src/errors.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
@@ -417,6 +418,8 @@ test("b5/171: негативный контроль — связь конца с
 
 test("b5: project_import_plan принимает валидный .plan (офлайн)", async () => {
   // 213 plans-root: путь импорта — относительно корня plans
+  // этап 483 (блокер ревью 482): файлы пишутся только в СВОЙ свежий каталог
+  const home = freshHome();
   const rel = join("b5b6", "ok.plan");
   const p = join(PLANS_DIR, rel);
   try {
@@ -433,10 +436,13 @@ test("b5: project_import_plan принимает валидный .plan (офл�
     }
   } finally {
     rmSync(join(PLANS_DIR, "b5b6"), { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   }
 });
 
 test("b5: project_import_plan с walls-строкой — INVALID_ARGUMENT, путь без содержимого файла", async () => {
+  // этап 483 (блокер ревью 482): файлы пишутся только в СВОЙ свежий каталог
+  const home = freshHome();
   const rel = join("b5b6", "bad.plan");
   const p = join(PLANS_DIR, rel);
   try {
@@ -456,6 +462,7 @@ test("b5: project_import_plan с walls-строкой — INVALID_ARGUMENT, пу
     }
   } finally {
     rmSync(join(PLANS_DIR, "b5b6"), { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   }
 });
 
@@ -465,6 +472,8 @@ test("b5: project_import_plan с walls-строкой — INVALID_ARGUMENT, пу
 // import отклонял собственный экспорт MCP на rigels.<id>.p1.link.
 test("b5/171: round-trip ригеля у стены: rigel_add → export → import (офлайн)", async () => {
   // 213 plans-root: путь export/import — относительно корня plans
+  // этап 483 (блокер ревью 482): файлы пишутся только в СВОЙ свежий каталог
+  const home = freshHome();
   const rel = join("b5b6", "rigel.plan");
   const p = join(PLANS_DIR, rel);
   try {
@@ -490,6 +499,7 @@ test("b5/171: round-trip ригеля у стены: rigel_add → export → im
     }
   } finally {
     rmSync(join(PLANS_DIR, "b5b6"), { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   }
 });
 
@@ -498,6 +508,8 @@ test("b5/171: round-trip ригеля у стены: rigel_add → export → im
 // отклонять собственный экспорт.
 test("b5/171: round-trip ограждения террасы: terrace_add → terrace_fence_add → export → import (офлайн)", async () => {
   // 213 plans-root: путь export/import — относительно корня plans
+  // этап 483 (блокер ревью 482): файлы пишутся только в СВОЙ свежий каталог
+  const home = freshHome();
   const rel = join("b5b6", "fence.plan");
   const p = join(PLANS_DIR, rel);
   try {
@@ -522,5 +534,6 @@ test("b5/171: round-trip ограждения террасы: terrace_add → te
     }
   } finally {
     rmSync(join(PLANS_DIR, "b5b6"), { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   }
 });

@@ -38,7 +38,8 @@ const O_DIRECTORY = (constants as { O_DIRECTORY?: number }).O_DIRECTORY ?? 0;
 /**
  * Точки инъекции для тестов (этап 481: баланс дескрипторов и отказы между
  * шагами на изолированном слое файловых операций — ревью 479 №3). Продовый код
- * поле не трогает; по умолчанию — системные функции.
+ * поле не трогает; по умолчанию — системные функции. statSync используется
+ * проверкой /proc/self/fd (этап 483: тесты имитируют Linux-обход на macOS).
  */
 export const albumFileCalls = {
   openSync,
@@ -46,6 +47,7 @@ export const albumFileCalls = {
   lstatSync,
   fstatSync,
   readSync,
+  statSync,
 };
 
 export type AlbumFile = {
@@ -61,10 +63,15 @@ export type AlbumReadOptions = {
 /** Есть ли /proc/self/fd — открытие путей относительно дескриптора каталога. */
 function procFdAvailable(): boolean {
   try {
-    return statSync("/proc/self/fd").isDirectory();
+    return albumFileCalls.statSync("/proc/self/fd").isDirectory();
   } catch {
     return false;
   }
+}
+
+/** Доступен ли доверенный обход каталогов от дескриптора (для тестов и сообщений). */
+export function openatAvailable(): boolean {
+  return procFdAvailable();
 }
 
 type Identity = { dev: number; ino: number };
@@ -103,6 +110,15 @@ export function readAlbumFile(p: string, display?: string, opts: AlbumReadOption
   }
 
   const useOpenat = opts.rootDir !== undefined && procFdAvailable();
+  if (opts.rootDir !== undefined && !useOpenat) {
+    // ревью 482 №3: на платформе без openat-эквивалента rooted-чтение не даёт
+    // подтверждения принадлежности исходному дереву (подмена предка между
+    // независимыми обращениями по имени не различается) — отказ, а не чтение
+    throw new McpError(
+      "INVALID_ARGUMENT",
+      `платформа не даёт доверенного обхода каталогов от дескриптора — чтение пути с закреплённым корнем отклонено (fail-closed): ${shown}`,
+    );
+  }
   // повторный обход хвоста пути непосредственно перед открытием (обе ветки):
   // окно между resolveRootedPath и чтением закрывается — подмена компонента на
   // symlink видна здесь

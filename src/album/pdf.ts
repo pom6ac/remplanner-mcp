@@ -115,6 +115,17 @@ function textRoom(b: ParseBudget, extra: number): void {
   }
 }
 
+/**
+ * Проверка ТЕКУЩЕГО накопителя показа текста ДО наращивания (ревью 482 №1):
+ * рост одной строки Tj или TJ-массива ограничен лимитом потока — большой
+ * аккумулятор не материализуется до отказа.
+ */
+function showRoom(b: ParseBudget, used: number, extra: number): void {
+  if (used + extra > b.limits.maxStreamBytes) {
+    budgetFail(`объём одного показа текста превысит лимит ${b.limits.maxStreamBytes} байт`);
+  }
+}
+
 /** Проверка дедлайна на границе шага разбора (ревью 474 №1: прерываемый дедлайн). */
 function tick(b: ParseBudget): void {
   if (Date.now() >= b.deadline) budgetFail(`не уложился в дедлайн разбора ${b.limits.deadlineMs} мс`);
@@ -164,21 +175,35 @@ type FontInfo = {
   codeBytes: 1 | 2;
   /** Поток ToUnicode не декодирован — текст этим шрифтом неизвестен. */
   cmapFailed: boolean;
+  /**
+   * Кодовое пространство из begincodespacerange (этап 483, ревью 482 №4):
+   * диапазоны в порядке объявления; null — кодовое пространство не объявлено
+   * (ширина кода — codeBytes). СМЕШАННОЕ пространство (однобайтовые и
+   * двухбайтовые диапазоны) разбирается ПОКОДОВО, а не одной шириной на шрифт:
+   * два однобайтовых кода больше не склеиваются в существующий двухбайтовый
+   * ключ, код вне всех диапазонов — неопределённость.
+   */
+  ranges: Array<{ lo: number; hi: number; bytes: number }> | null;
 };
 
 function emptyFont(base: string, codeBytes: 1 | 2 = 1, cmapFailed = false): FontInfo {
-  return { base, cmap: null, codeBytes, cmapFailed };
+  return { base, cmap: null, codeBytes, cmapFailed, ranges: null };
 }
 
 /**
- * Разобрать ToUnicode CMap. Ширина кода берётся из кодового ПРОСТРАНСТВА
- * (begincodespacerange, ревью 479 №4), затем из hex-размера КЛЮЧЕЙ: подмножество
- * шрифта с кодами 0001… даёт 4 hex-цифры → двухбайтовый код (ревью 474 №4).
+ * Разобрать ToUnicode CMap. Кодовое ПРОСТРАНСТВО (begincodespacerange,
+ * ревью 479 №4) даёт диапазоны для покодовой ширины (ревью 482 №4), затем
+ * hex-размер КЛЮЧЕЙ: подмножество шрифта с кодами 0001… даёт 4 hex-цифры →
+ * двухбайтовый код (ревью 474 №4).
  * Лимит записей — СУММАРНЫЙ по документу (ревью 479 №1: карта-получатели
  * не материализуется до проверки, повторные карты одного шрифта считаются),
  * границы диапазонов проверяются.
  */
-function parseCmap(text: string, b: ParseBudget): { map: Map<number, string>; codeBytes: 1 | 2 } {
+function parseCmap(text: string, b: ParseBudget): {
+  map: Map<number, string>;
+  codeBytes: 1 | 2;
+  ranges: Array<{ lo: number; hi: number; bytes: number }> | null;
+} {
   const map = new Map<number, string>();
   const utf16 = (hex: string): string => {
     let out = "";
@@ -187,10 +212,17 @@ function parseCmap(text: string, b: ParseBudget): { map: Map<number, string>; co
     return out;
   };
   // кодовое пространство (ревью 479 №4): фактическая ширина кода из диапазонов
-  let codespaceBytes: 1 | 2 = 1;
+  const ranges: Array<{ lo: number; hi: number; bytes: number }> = [];
   for (const m of text.matchAll(/begincodespacerange([\s\S]*?)endcodespacerange/g)) {
-    for (const p of m[1]!.matchAll(/<([0-9A-Fa-f]+)>/g)) {
-      if (p[1]!.replace(/[^0-9A-Fa-f]/g, "").length > 2) codespaceBytes = 2;
+    for (const p of m[1]!.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
+      const loHex = p[1]!.replace(/[^0-9A-Fa-f]/g, "");
+      const hiHex = p[2]!.replace(/[^0-9A-Fa-f]/g, "");
+      const lo = safeInt(parseInt(loHex, 16));
+      const hi = safeInt(parseInt(hiHex, 16));
+      if (lo === null || hi === null || hi < lo) continue;
+      // ширина диапазона — по hex-размеру; >2 байта не декодируем (неопределённость)
+      const bytes = Math.max(1, Math.min(2, Math.ceil(loHex.length / 2)));
+      ranges.push({ lo, hi, bytes: hiHex.length > 4 ? 3 : bytes });
     }
   }
   const put = (code: number, dst: string): void => {
@@ -233,9 +265,10 @@ function parseCmap(text: string, b: ParseBudget): { map: Map<number, string>; co
       }
     }
   }
-  // фактический codespace приоритетнее эвристики по hex-размеру ключей
-  const codeBytes: 1 | 2 = codespaceBytes === 2 || maxKeyHex > 2 ? 2 : 1;
-  return { map, codeBytes };
+  // фактический codespace приоритетнее эвристики по hex-размеру ключей;
+  // ширина по умолчанию (без диапазонов) — из hex-размера ключей
+  const codeBytes: 1 | 2 = ranges.some((r) => r.bytes === 2) || maxKeyHex > 2 ? 2 : 1;
+  return { map, codeBytes, ranges: ranges.length > 0 ? ranges : null };
 }
 
 /** Сбалансированный блок << … >> от позиции start (индекс "/"). Возвращает конец ">>". */
@@ -290,8 +323,8 @@ function fontInfo(num: number, objs: Map<number, PdfObj>, cache: Map<number, Fon
     const data = streamBuf(src, b);
     if (!data.ok) return emptyFont(base, codeBytes, true);
     try {
-      const { map, codeBytes: width } = parseCmap(data.data.toString("latin1"), b);
-      return { base, cmap: map, codeBytes: Math.max(codeBytes, width) as 1 | 2, cmapFailed: false };
+      const { map, codeBytes: width, ranges } = parseCmap(data.data.toString("latin1"), b);
+      return { base, cmap: map, codeBytes: Math.max(codeBytes, width) as 1 | 2, cmapFailed: false, ranges };
     } catch (e) {
       if (e instanceof McpError) throw e;
       return emptyFont(base, codeBytes, true);
@@ -309,7 +342,10 @@ type StreamData = { data: Buffer; ok: true } | { data: null; ok: false; error: s
  * Учитывается КАЖДЫЙ обработанный поток — вход и результат — ДО выделений
  * (ревью 479 №1). Неподдерживаемый фильтр (включая массивы фильтров) —
  * неизвестный результат (ok=false), сырые байты текстом НЕ читаются;
- * ошибка декодирования — тоже неизвестный результат. */
+ * ошибка декодирования — тоже неизвестный результат. Ревизия 483 (ревью 482 №1):
+ * лимит потока maxStreamBytes проверяется и на пути БЕЗ фильтра, а распаковка
+ * ограничена не только лимитом потока, но и ОСТАТКОМ суммарного бюджета —
+ * доступный объём проверяется до выделения, а не после. */
 function streamBuf(obj: PdfObj, b: ParseBudget): StreamData {
   const buf = obj.stream ?? Buffer.alloc(0);
   // /Filter может быть именем или МАССИВОМ имён (ревью 479 №1: массив фильтров
@@ -326,13 +362,23 @@ function streamBuf(obj: PdfObj, b: ParseBudget): StreamData {
     };
   }
   if (names.length === 0) {
-    // поток без фильтра тоже учитывается в бюджете до передачи дальше
+    // поток без фильтра тоже учитывается в бюджете ДО передачи дальше, и лимит
+    // ОДНОГО потока действует на него так же, как на сжатый (ревью 482 №1)
+    if (buf.length > b.limits.maxStreamBytes) {
+      budgetFail(`объём потока превысил лимит ${b.limits.maxStreamBytes} байт`);
+    }
     addStream(b, buf.length);
     return { data: buf, ok: true };
   }
   // вход сжатого потока — в бюджет до распаковки (объём работы до выделений)
   addStream(b, buf.length);
-  const cap = b.limits.maxStreamBytes;
+  // остаток суммарного бюджета — до выделения результата распаковки (ревью 482 №1):
+  // zlib ограничивается минимумом из лимита потока и доступного объёма документа
+  const remaining = b.limits.maxTotalStreamBytes - b.totalStreamBytes;
+  const cap = Math.min(b.limits.maxStreamBytes, remaining);
+  if (cap <= 0) {
+    budgetFail(`суммарный объём обработанных потоков превысит лимит ${b.limits.maxTotalStreamBytes} байт`);
+  }
   const inflate = (fn: typeof inflateSync): Buffer | null => {
     try {
       return fn(buf, { maxOutputLength: cap });
@@ -457,7 +503,12 @@ const CONTENT_TOK =
   /\/(\w+)\s+[-\d.]+\s+Tf\b|\(((?:[^()\\]|\\.)*)\)\s*(Tj|')\b|<([0-9A-Fa-f\s]*)>\s*Tj\b|\[([\s\S]*?)\]\s*TJ\b/g;
 
 /**
- * Декодирование байтов показа текста. Ширина кода — codeBytes шрифта (из
+ * Декодирование байтов показа текста. Ширина каждого кода определяется
+ * ПОКОДОВО из кодового пространства (ревью 482 №4): в смешанном codespace
+ * однобайтовый и двухбайтовый коды соседствуют — фиксированная ширина на шрифт
+ * склеивала бы однобайтовые коды в существующий двухбайтовый ключ. Код, чей
+ * старший байт не входит ни в один диапазон, — неопределённость. Без
+ * объявленного кодового пространства ширина — codeBytes шрифта (из
  * кодового пространства ToUnicode / Identity-H / Encoding), а не максимальный
  * числовой ключ (ревью 474 №4). Неуверенность — явная (ревью 479 №4): код вне
  * CMap (В ТОМ ЧИСЛЕ печатный ASCII — карта может быть неполной, её полноту
@@ -480,18 +531,43 @@ function decodeBytes(bytes: number[], font: FontInfo | null, b: ParseBudget): { 
   }
   let out = "";
   let uncertain = false;
-  const step = font.codeBytes;
-  for (let i = 0; i < bytes.length; i += step) {
-    if (step === 2 && i + 1 >= bytes.length) {
+  const ranges = font.ranges;
+  let i = 0;
+  while (i < bytes.length) {
+    // ширина очередного кода: диапазон кодового пространства, покрывающий
+    // старший байт; без диапазонов — фиксированная ширина шрифта
+    let width: number;
+    if (ranges !== null && ranges.length > 0) {
+      const b0 = bytes[i]!;
+      const hit = ranges.find((r) => {
+        const loB = r.bytes === 2 ? (r.lo >> 8) & 0xff : r.lo;
+        const hiB = r.bytes === 2 ? (r.hi >> 8) & 0xff : r.hi;
+        return b0 >= loB && b0 <= hiB;
+      });
+      if (hit === undefined || hit.bytes > 2) {
+        // старший байт вне кодового пространства (или ширина > 2 байт) —
+        // неопределённость (ревью 482 №4)
+        textRoom(b, 1);
+        out += "\uFFFD";
+        uncertain = true;
+        i++;
+        continue;
+      }
+      width = hit.bytes;
+    } else {
+      width = font.codeBytes;
+    }
+    if (width === 2 && i + 1 >= bytes.length) {
       // нечётный хвост двухбайтовой последовательности
       uncertain = true;
       break;
     }
-    const code = step === 2 ? (bytes[i]! << 8) | bytes[i + 1]! : bytes[i]!;
+    const code = width === 2 ? (bytes[i]! << 8) | bytes[i + 1]! : bytes[i]!;
     const mapped = font.cmap.get(code);
     if (mapped !== undefined) {
       textRoom(b, mapped.length);
       out += mapped;
+      i += width;
       continue;
     }
     // код вне карты — неопределённость без ASCII-фолбэка (ревью 479 №4:
@@ -499,6 +575,7 @@ function decodeBytes(bytes: number[], font: FontInfo | null, b: ParseBudget): { 
     textRoom(b, 1);
     out += "\uFFFD";
     uncertain = true;
+    i += width;
   }
   return { text: out, uncertain };
 }
@@ -624,13 +701,15 @@ export function extractPdfText(input: Buffer, limits: PdfParseLimits = {}): PdfT
           // (ревью 474 №4: hex-показ внутри массива больше не пропускается).
           // Байты добавляются БЕЗ spread с проверкой бюджета (ревью 479 №1/№4:
           // гигантский массив не упирается в лимит аргументов JS и не
-          // материализуется до проверки).
+          // материализуется до проверки). Ревизия 483 (ревью 482 №1): рост
+          // ТЕКУЩЕГО накопителя ограничен до каждого наращивания — большой
+          // показ не материализуется до отказа.
           const arrBytes: number[] = [];
           let sawString = false;
           for (const el of t[5]!.matchAll(/\(((?:[^()\\]|\\.)*)\)|<([0-9A-Fa-f\s]*)>/g)) {
             sawString = true;
             const part = el[1] !== undefined ? literalBytes(el[1]) : hexBytes(el[2]!);
-            textRoom(b, part.length);
+            showRoom(b, arrBytes.length, part.length);
             for (const byte of part) arrBytes.push(byte);
           }
           if (!sawString) continue;
@@ -643,6 +722,8 @@ export function extractPdfText(input: Buffer, limits: PdfParseLimits = {}): PdfT
           continue;
         }
         if (bytes.length === 0) continue;
+        // одиночный показ — тот же лимит аккумулятора до декодирования (ревью 482 №1)
+        showRoom(b, 0, bytes.length);
         const dec = decodeBytes(bytes, current, b);
         if (dec.text !== "") {
           addText(b, dec.text.length);
@@ -664,45 +745,112 @@ export function extractPdfText(input: Buffer, limits: PdfParseLimits = {}): PdfT
 
 // ---------- жёсткий дедлайн: прерываемый исполнитель (этап 481, ревью 479 №1) ----------
 
+/** Минимальный интерфейс исполнителя, нужный вызывающему коду (для инъекции тестов). */
+export type PdfWorkerLike = {
+  once(event: string, listener: (...args: unknown[]) => void): unknown;
+  terminate(): Promise<number>;
+};
+
+/** Лимиты heap исполнителя: разбор не может расходовать память основного процесса без границ. */
+const PDF_WORKER_RESOURCE_LIMITS = { maxOldGenerationSizeMb: 512, maxYoungGenerationSizeMb: 64 } as const;
+
+/** Точки инъекции тестов (этап 483, ревью 482 — исполнитель PDF): подмена
+ * создания воркера — преждевременный exit, внешнее прерывание, отказ запуска
+ * проверяются на изолированном слое. Продовый код поле не трогает. options
+ * передаёт resourceLimits явно — тесты проверяют ограничение памяти разбора. */
+export const pdfWorkerHooks: {
+  createWorker: (
+    task: { buf: Buffer; limits: PdfParseLimits },
+    options: { resourceLimits: { maxOldGenerationSizeMb: number; maxYoungGenerationSizeMb: number } },
+  ) => PdfWorkerLike;
+} = {
+  createWorker: (task, options) =>
+    new Worker(new URL("./pdf-worker.ts", import.meta.url), {
+      workerData: task,
+      ...options,
+    }) as unknown as PdfWorkerLike,
+};
+
+/**
+ * Число одновременно работающих исполнителей (этап 483, ревью 482): новый
+ * исполнитель не запускается, пока предыдущий не завершён ПОДТВЕРЖДЁННО
+ * (terminate дождался); очередь ожидания — FIFO. Сужается в тестах.
+ */
+export const pdfExecLimits = { maxConcurrent: 2 };
+const execQueue: Array<() => void> = [];
+let activeWorkers = 0;
+
+async function acquireWorkerSlot(): Promise<void> {
+  if (activeWorkers < pdfExecLimits.maxConcurrent) {
+    activeWorkers++;
+    return;
+  }
+  await new Promise<void>((wake) => execQueue.push(wake));
+  activeWorkers++;
+}
+
+function releaseWorkerSlot(): void {
+  activeWorkers--;
+  execQueue.shift()?.();
+}
+
 /**
  * Разобрать PDF в отдельном потоке с ЖЁСТКИМ дедлайном: разбор содержит
  * синхронные inflate, поиск токена и внутренние циклы, которые не проверяют
  * таймер изнутри, поэтому при истечении дедлайна воркер завершается
- * (terminate) — вызывающий поток не блокируется дольше лимита. Синхронный
- * extractPdfText остаётся быстрым путём с мягким tick()-дедлайном и для
- * окружений без worker_threads (отказ воркера — откат на синхронный разбор).
+ * (terminate, с ожиданием подтверждения) — вызывающий поток не блокируется
+ * дольше лимита. Ревизия 483 (ревью 482, «Исполнитель PDF»):
+ *  - невозможность запуска — отказ (не откат на синхронный разбор основного
+ *    потока с мягким дедлайном);
+ *  - преждевременный exit воркера без сообщения — отказ до внешнего дедлайна;
+ *  - одновременные исполнители ограничены (pdfExecLimits.maxConcurrent), слот
+ *    освобождается только после подтверждённого terminate;
+ *  - память разбора ограничена resourceLimits воркера.
  */
 export async function extractPdfTextInterruptible(buf: Buffer, limits: PdfParseLimits = {}): Promise<PdfText> {
   const deadlineMs = limits.deadlineMs ?? DEFAULT_LIMITS.deadlineMs;
-  let worker: Worker;
+  await acquireWorkerSlot();
   try {
-    worker = new Worker(new URL("./pdf-worker.ts", import.meta.url), {
-      workerData: { buf, limits: { ...limits, deadlineMs } },
-    });
-  } catch {
-    // worker_threads недоступны — мягкий дедлайн лучше отсутствия разбора
-    return extractPdfText(buf, limits);
-  }
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    const result = await new Promise<{ ok: true; pdf: PdfText } | { ok: false; errorMessage: string }>(
-      (resolve, reject) => {
-        // внешний жёсткий лимит с запасом: воркер обычно успевает сообщить
-        // отказ по своему мягкому дедлайну; застрявший в inflate — завершается здесь
-        timer = setTimeout(
-          () => reject(new McpError("TIMEOUT", `разбор PDF превысил жёсткий дедлайн ${Math.round(deadlineMs / 100) / 10} с — исполнитель прерван`)),
-          deadlineMs + 500,
-        );
-        worker.once("message", resolve);
-        worker.once("error", reject);
-      },
-    );
-    if (!result.ok) {
-      throw new McpError("INVALID_ARGUMENT", result.errorMessage);
+    let worker: PdfWorkerLike;
+    try {
+      worker = pdfWorkerHooks.createWorker(
+        { buf, limits: { ...limits, deadlineMs } },
+        { resourceLimits: { ...PDF_WORKER_RESOURCE_LIMITS } },
+      );
+    } catch (e) {
+      throw new McpError(
+        "INTERNAL",
+        `не удалось запустить исполнитель разбора PDF (worker_threads): ${(e as Error)?.message ?? String(e)}`,
+      );
     }
-    return result.pdf;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const result = await new Promise<{ ok: true; pdf: PdfText } | { ok: false; errorMessage: string }>(
+        (resolve, reject) => {
+          // внешний жёсткий лимит с запасом: воркер обычно успевает сообщить
+          // отказ по своему мягкому дедлайну; застрявший в inflate — завершается здесь
+          timer = setTimeout(
+            () => reject(new McpError("TIMEOUT", `разбор PDF превысил жёсткий дедлайн ${Math.round(deadlineMs / 100) / 10} с — исполнитель прерван`)),
+            deadlineMs + 500,
+          );
+          worker.once("message", (msg: unknown) => resolve(msg as { ok: true; pdf: PdfText } | { ok: false; errorMessage: string }));
+          worker.once("error", (err: unknown) => reject(err instanceof Error ? err : new Error(String(err))));
+          // exit без сообщения — не ждать внешнего дедлайна: отказ сразу
+          worker.once("exit", (code: unknown) =>
+            reject(new McpError("INTERNAL", `исполнитель разбора PDF завершился преждевременно (код выхода ${String(code)}), файл не разобран`)),
+          );
+        },
+      );
+      if (!result.ok) {
+        throw new McpError("INVALID_ARGUMENT", result.errorMessage);
+      }
+      return result.pdf;
+    } finally {
+      clearTimeout(timer);
+      // слот не освобождается, пока исполнитель не завершён подтверждённо
+      await worker.terminate();
+    }
   } finally {
-    clearTimeout(timer);
-    void worker.terminate();
+    releaseWorkerSlot();
   }
 }

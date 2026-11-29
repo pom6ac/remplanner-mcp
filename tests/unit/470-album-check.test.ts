@@ -4,13 +4,15 @@
 // нечитаемый файл; штамп/легенда/размеры; пользовательский лист; ревизия файла.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { extractPdfText } from "../../src/album/pdf.ts";
 import { checkAlbum } from "../../src/album/check.ts";
 import { readAlbumFile } from "../../src/album/file.ts";
 import { albumTools } from "../../src/server/tools-album.ts";
 import { EXPORTS_DIR } from "../../src/config.ts";
+import { freshHome } from "./helpers/fresh-home.ts";
+import { applyOpenatSim } from "./helpers/openat-sim.ts";
 import type { CompactModel } from "../../src/model/compact.ts";
 import type { AlbumCheckReport } from "../../src/album/types.ts";
 
@@ -256,40 +258,55 @@ test("470: ревизия файла — страницы, версия PDF; т�
 });
 
 test("470 (MCP): album_check читает файл из exports, отвергает выход за корень", async () => {
-  mkdirSync(EXPORTS_DIR, { recursive: true, mode: 0o700 });
-  const buf = buildAlbum(fullAlbumPages());
-  writeFileSync(join(EXPORTS_DIR, "album-check-test.pdf"), buf);
-  const model = JSON.parse(readFileSync(join(import.meta.dirname, "..", "fixtures", "audit-synthetic-kitchen-bath.json"), "utf8"));
-  const handler = albumTools()["album_check"]!.handler;
+  // этап 483: свой свежий HOME; rooted-чтение — через имитацию /proc/self/fd
+  // (на платформе без openat-readAlbumFile отказывает fail-closed, ревью 482 №3)
+  const home = freshHome();
+  const restoreSim = applyOpenatSim();
+  try {
+    mkdirSync(EXPORTS_DIR, { recursive: true, mode: 0o700 });
+    const buf = buildAlbum(fullAlbumPages());
+    writeFileSync(join(EXPORTS_DIR, "album-check-test.pdf"), buf);
+    const model = JSON.parse(readFileSync(join(import.meta.dirname, "..", "fixtures", "audit-synthetic-kitchen-bath.json"), "utf8"));
+    const handler = albumTools()["album_check"]!.handler;
 
-  const okResult = await handler({ path: "album-check-test.pdf", model });
-  assert.ok(!okResult.isError);
-  const report = JSON.parse((okResult.content![0] as { text: string }).text) as AlbumCheckReport;
-  assert.equal(report.file.pages, 4);
-  assert.equal(report.file.size_bytes, buf.length);
-  assert.equal(report.file.sha256.length, 64);
-  assert.ok(!Number.isNaN(Date.parse(report.file.modified_at)));
-  // проверяемый лист по фикстуре: водоснабжение нужно (труба канализации) и есть
-  assert.equal(sheet(report, "water").status, "pass");
-  assert.equal(sheet(report, "furniture").status, "pass");
+    const okResult = await handler({ path: "album-check-test.pdf", model });
+    assert.ok(!okResult.isError);
+    const report = JSON.parse((okResult.content![0] as { text: string }).text) as AlbumCheckReport;
+    assert.equal(report.file.pages, 4);
+    assert.equal(report.file.size_bytes, buf.length);
+    assert.equal(report.file.sha256.length, 64);
+    assert.ok(!Number.isNaN(Date.parse(report.file.modified_at)));
+    // проверяемый лист по фикстуре: водоснабжение нужно (труба канализации) и есть
+    assert.equal(sheet(report, "water").status, "pass");
+    assert.equal(sheet(report, "furniture").status, "pass");
 
-  const outside = await handler({ path: "../secret.pdf", model });
-  assert.ok(outside.isError);
-  assert.match((outside.content![0] as { text: string }).text, /выходит за корень exports/);
+    const outside = await handler({ path: "../secret.pdf", model });
+    assert.ok(outside.isError);
+    assert.match((outside.content![0] as { text: string }).text, /выходит за корень exports/);
 
-  // нечитаемый файл внутри корня — понятная ошибка, не INTERNAL
-  writeFileSync(join(EXPORTS_DIR, "album-check-broken.pdf"), Buffer.from("%PDF-1.4\nбитый"));
-  const broken = await handler({ path: "album-check-broken.pdf", model });
-  assert.ok(broken.isError);
-  assert.match((broken.content![0] as { text: string }).text, /страницы не найдены/);
+    // нечитаемый файл внутри корня — понятная ошибка, не INTERNAL
+    writeFileSync(join(EXPORTS_DIR, "album-check-broken.pdf"), Buffer.from("%PDF-1.4\nбитый"));
+    const broken = await handler({ path: "album-check-broken.pdf", model });
+    assert.ok(broken.isError);
+    assert.match((broken.content![0] as { text: string }).text, /страницы не найдены/);
+  } finally {
+    restoreSim();
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("470: readAlbumFile — sha256 стабилен между чтениями", () => {
-  mkdirSync(EXPORTS_DIR, { recursive: true, mode: 0o700 });
-  const p = join(EXPORTS_DIR, "album-check-hash.pdf");
-  writeFileSync(p, buildAlbum(fullAlbumPages()));
-  const a = readAlbumFile(p);
-  const b = readAlbumFile(p);
-  assert.equal(a.revision.sha256, b.revision.sha256);
-  assert.equal(a.revision.size_bytes, b.revision.size_bytes);
+  // этап 483: чтение — в собственном свежем HOME, очистке подлежит только он
+  const home = freshHome();
+  try {
+    mkdirSync(EXPORTS_DIR, { recursive: true, mode: 0o700 });
+    const p = join(EXPORTS_DIR, "album-check-hash.pdf");
+    writeFileSync(p, buildAlbum(fullAlbumPages()));
+    const a = readAlbumFile(p);
+    const b = readAlbumFile(p);
+    assert.equal(a.revision.sha256, b.revision.sha256);
+    assert.equal(a.revision.size_bytes, b.revision.size_bytes);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

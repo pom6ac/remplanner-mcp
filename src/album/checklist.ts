@@ -18,24 +18,31 @@ const RE = {
   radiator: /radiator/,
   fixture: /toilet|bidet|bathtub|_bath\b|bath$|shower|sink|washbasin|washing_machine|dishwasher|urinal/,
   waterpoint: /waterspot|water_column|drainage_column|ceiling_water|water_filter|water_heater|manifold|collector/,
-  electricPoint: /socket|switch|thermostat|thermo_socket|dimmer/,
-  lamp: /lamp|chandelier|sconce|spotlight|_spot\b|pendant|candelabra|ceiling_light|wall_light|led_lamp/,
   // «vent» убран (ревью 474 №8): вентиляционные приборы — отдельная группа,
   // подстрока vent приписывала ventilation_hole листу «Кондиционеры»
-  climate: /conditioner|air_curtain|breather|recuperator|_fan\b|fan$/,
+  climate: /conditioner(?!_cage)|air_curtain|breather|recuperator|_fan\b|fan$/,
   // приборы вентиляции по имени каталога (ventilation_hole и вентиляционные решётки)
   ventilation: /ventilation/,
   shield: /shield/,
   security: /security|alarm|camera|leak_sensor|motion_sensor|_gsm\b/,
   gas: /gas_/,
+  electricPoint: /socket|switch|thermostat|thermo_socket|dimmer/,
+  // трек-светильники track_single/track_double/track_triple — освещение
+  // (эталон UI ui-ref-light-track_single.json: plan {light: 10}; ревью 482 №8)
+  lamp: /lamp|chandelier|sconce|spotlight|_spot\b|pendant|candelabra|ceiling_light|wall_light|led_lamp|track/,
+  // предметы без собственного листа: показываются только на «Исходном плане»
+  // (эталон UI ui-ref-comm-conditioner_cage.json: plan {a: 1}; ревью 482 №8)
+  planOnly: /conditioner_cage/,
   // мебель/техника каталога — известные имена; неизвестные имена НЕ мебель
   // (ревью 474 №8), они дают unknown, а не счётчик мебели по умолчанию.
   // Ревью 479 №8: тепловая завеса air_curtain — прибор климата (лист
   // «Кондиционеры», эталон UI tests/fixtures/ui-ref-climate-air_curtain.json:
   // plan содержит только conditioners), а не мебель по подстроке curtain —
-  // явное исключение (?<!air_) для приборов климата
+  // явное исключение (?<!air_) для приборов климата.
+  // Ревью 482 №8: «rack» больше не ловит track_* (подстрока внутри «track») —
+  // негативный взгляд назад (?<!t)rack
   furniture:
-    /table|chair|stool|sofa|couch|armchair|bed_|_bed\b|wardrobe|cabinet|dresser|sideboard|shelf|shelving|rack|desk|refrigerator|fridge|freezer|oven|stove|cooktop|hood|dishwasher|washing_machine|dryer|microwave|fireplace|carpet|(?<!air_)curtain|blinds|mirror|ladder|stair/,
+    /table|chair|stool|sofa|couch|armchair|bed_|_bed\b|wardrobe|cabinet|dresser|sideboard|shelf|(?<!t)rack|shelving|desk|refrigerator|fridge|freezer|oven|stove|cooktop|hood|dishwasher|washing_machine|dryer|microwave|fireplace|carpet|(?<!air_)curtain|blinds|mirror|ladder|stair/,
 } as const;
 
 const DEMOUNTABLE = /radiator_old|electric_shield_old|water$|water_column_/;

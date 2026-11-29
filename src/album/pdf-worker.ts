@@ -13,8 +13,12 @@ type WorkerResult =
 
 const task = workerData as WorkerTask;
 try {
-  // structured clone отдаёт Uint8Array — парсеру нужен Buffer (latin1-чтение)
-  const pdf = extractPdfText(Buffer.from(task.buf), task.limits);
+  // structured clone отдаёт Uint8Array-копию входа (одна неизбежная копия);
+  // вторую копию Buffer.from(u8) больше не создаём (ревью 482, «Исполнитель
+  // PDF»): парсеру нужен Buffer-вид над тем же ArrayBuffer (latin1-чтение)
+  const u8 = task.buf as unknown as Uint8Array;
+  const view = Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
+  const pdf = extractPdfText(view, task.limits);
   parentPort!.postMessage({ ok: true, pdf } satisfies WorkerResult);
 } catch (e) {
   parentPort!.postMessage({

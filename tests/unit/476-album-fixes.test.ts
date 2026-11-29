@@ -14,6 +14,7 @@ import { albumTools } from "../../src/server/tools-album.ts";
 import { resolveRootedPath } from "../../src/paths-root.ts";
 import { EXPORTS_DIR } from "../../src/config.ts";
 import { freshHome } from "./helpers/fresh-home.ts";
+import { withOpenatSim, applyOpenatSim } from "./helpers/openat-sim.ts";
 import type { CompactModel } from "../../src/model/compact.ts";
 import type { AlbumCheckReport } from "../../src/album/types.ts";
 
@@ -223,7 +224,9 @@ test("476 №1: суммарный бюджет потоков — два сжа
     "latin1",
   );
   const buf = Buffer.concat([...parts, tail]);
-  assert.throws(() => extractPdfText(buf, { maxTotalStreamBytes: 1000 }), /суммарный объём обработанных потоков/);
+  // этап 483: второй поток упирается в ОСТАТОК суммарного бюджета до выделения
+  // (лимит потока не исчерпан) — отказ по лимиту распаковки, а не чтение сырых байт
+  assert.throws(() => extractPdfText(buf, { maxTotalStreamBytes: 1000 }), /распакованный поток превышает лимит/);
 });
 
 test("476 №1: лимит объёма декодированного текста и лимит записей CMap", () => {
@@ -342,12 +345,14 @@ test("476 №6: страница без текста — отсутствие л
 
 // ---------------------------------------------------------------- №7: контекст признаков
 
-test("476 №7: одиночное число (год «2026») — не pass по размерам", () => {
+test("476 №7: одиночное число (год «2026») и пара голых чисел — не pass по размерам", () => {
   const rep = check(buildAlbum([{ shows: ["Лист 1", "Исходный план", "2026"] }]));
   assert.equal(attr(rep, (a) => a.page === 1 && a.check === "Размерные подписи на плане").status, "unknown");
-  // две числовые подписи или высотная отметка — pass
+  // ревью 482 №7: два голых трёхзначных числа (номера изделий, строки оглавления)
+  // — свидетельства размерной линии не дают, unknown
   const rep2 = check(buildAlbum([{ shows: ["Лист 1", "Исходный план", "310", "270"] }]));
-  assert.equal(attr(rep2, (a) => a.page === 1 && a.check === "Размерные подписи на плане").status, "pass");
+  assert.equal(attr(rep2, (a) => a.page === 1 && a.check === "Размерные подписи на плане").status, "unknown");
+  // явная размерная отметка — pass
   const rep3 = check(buildAlbum([{ shows: ["Лист 1", "Исходный план", "H=270"] }]));
   assert.equal(attr(rep3, (a) => a.page === 1 && a.check === "Размерные подписи на плане").status, "pass");
 });
@@ -406,6 +411,8 @@ test("476 №2: album_check не создаёт exports и не меняет п�
   // этап 481: свой временный HOME — изначально отсутствующий exports, никакой
   // рекурсивной очистки общего корня
   const home = freshHome();
+  // этап 483: rooted-чтение — через имитацию /proc/self/fd (ревью 482 №3)
+  const restoreSim = applyOpenatSim();
   try {
     // каталога exports нет — чтение отсутствующего файла даёт ошибку и НЕ создаёт каталог
     const miss = await handler({ path: "нет-файла.pdf", model: fixtureModel() });
@@ -420,6 +427,7 @@ test("476 №2: album_check не создаёт exports и не меняет п�
     assert.ok(!res.isError);
     assert.equal(statSync(EXPORTS_DIR).mode & 0o777, 0o705, "chmod существующего каталога");
   } finally {
+    restoreSim();
     rmSync(home, { recursive: true, force: true });
   }
 });
@@ -445,16 +453,17 @@ test("476 №3: подмена родительского каталога на 
     renameSync(sub, subReal);
     symlinkSync(outside, sub);
     try {
+      // этап 483: rooted-чтение — через имитацию /proc/self/fd (ревью 482 №3)
       assert.throws(
-        () => readAlbumFile(target, resolved.relative, { rootDir: resolved.realRoot }),
+        () => withOpenatSim(() => readAlbumFile(target, resolved.relative, { rootDir: resolved.realRoot })),
         /символическ/,
       );
     } finally {
       rmSync(sub);
       renameSync(subReal, sub);
     }
-    // штатное чтение после восстановления работает
-    const ok = readAlbumFile(target, resolved.relative, { rootDir: resolved.realRoot });
+    // штатное чтение после восстановления работает (закреплённый обход от fd)
+    const ok = withOpenatSim(() => readAlbumFile(target, resolved.relative, { rootDir: resolved.realRoot }));
     assert.equal(ok.revision.sha256.length, 64);
     rmSync(outside, { recursive: true });
   } finally {
