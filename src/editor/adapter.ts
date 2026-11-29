@@ -89,8 +89,42 @@ export type EditorHandle = {
   renderPng(options?: RenderOptions): Promise<Buffer>;
   /** Раскладка развёрток комнаты настоящим кодом редактора (этап 406). */
   prsLayout(model: Record<string, unknown>, roomId: string): Promise<PrsLayoutRaw>;
+  /** Мастер «Построить узлы/трубы водоснабжения» (этап 486); у старых моков отсутствует. */
+  waterAutoBuild?(opts: { nodes: boolean; pipes: boolean }): Promise<WaterAutoBuildRaw>;
+  /** Мастер «Построить автоматически» электрощитка (этап 486); у старых моков отсутствует. */
+  shieldAutoBuild?(opts: ShieldAutoBuildOpts): Promise<ShieldAutoBuildRaw>;
   compatInfo(): Promise<CompatInfo>;
   close(): Promise<void>;
+};
+
+/** Аргументы мастера щитка для страницы (этап 486): DOM-настройки диалога — явные. */
+export type ShieldAutoBuildOpts = {
+  shield_item_id: string;
+  voltage: boolean;
+  socket: boolean;
+  counter: boolean;
+  phase: string;
+  type_build: "uzo" | "diff";
+};
+
+/** Сырой ответ страницы мастера воды (этап 486): только id и ключи l10n. */
+export type WaterAutoBuildRaw = {
+  built: boolean;
+  error: string | null;
+  warnings: string[];
+  created_items: string[];
+  removed_items: string[];
+  created_pipes: string[];
+  copy: Record<string, unknown>;
+};
+
+/** Сырой ответ страницы мастера щитка (этап 486). */
+export type ShieldAutoBuildRaw = {
+  found: boolean;
+  built: boolean;
+  error: string | null;
+  shield_key: string | null;
+  copy: Record<string, unknown>;
 };
 
 /** Опции открытия редактора. */
@@ -548,13 +582,49 @@ export function buildHandle(
       }
       return res;
     },
+    async waterAutoBuild(opts: { nodes: boolean; pipes: boolean }): Promise<WaterAutoBuildRaw> {
+      failIfUnsafe();
+      await page.evaluate(PAGE.clearFog);
+      await page.evaluate((arg) => {
+        (window as unknown as { __remplanner_arg?: unknown }).__remplanner_arg = arg;
+      }, opts);
+      const res = (await page.evaluate(PAGE.waterAutoBuild)) as WaterAutoBuildRaw;
+      failIfUnsafe();
+      if (res.error) {
+        throw new McpError("SITE_ERROR", `мастер водоснабжения не сработал (${res.error}) — модель страницы не изменена или частично изменена, повторите`, {
+          hint: "при повторении сверьте бандл (build_santeh_nodes/build_santeh_pipes, проба 430 п.4)",
+        });
+      }
+      return res;
+    },
+    async shieldAutoBuild(opts: ShieldAutoBuildOpts): Promise<ShieldAutoBuildRaw> {
+      failIfUnsafe();
+      // shield_item_id — только как данные (window-аргумент); формат ключа проверен здесь (fail-closed)
+      if (!/^[\w-]+$/.test(opts.shield_item_id)) {
+        throw new McpError("INVALID_ARGUMENT", "id предмета-щитка не формата редактора");
+      }
+      await page.evaluate(PAGE.clearFog);
+      await page.evaluate((arg) => {
+        (window as unknown as { __remplanner_arg?: unknown }).__remplanner_arg = arg;
+      }, opts);
+      const res = (await page.evaluate(PAGE.shieldAutoBuild)) as ShieldAutoBuildRaw;
+      failIfUnsafe();
+      if (res.error === "shield_not_found") {
+        throw new McpError("NOT_FOUND", `в редакторе нет записи щитка для предмета ${opts.shield_item_id} после синхронизации — создайте предмет-щиток и запись конструктора (shield_rail_add) и повторите`);
+      }
+      if (!res.found || res.error !== null) {
+        throw new McpError("SITE_ERROR", `мастер щитка не сработал (${res.error ?? "no_shield_builder"}) — страница могла быть изменена, повторите`, {
+          hint: "при повторении сверьте бандл ($ShieldBuilder.build, проба 430 п.4); щиток деструктивен — проверьте модель (model_get) перед повтором",
+        });
+      }
+      return res;
+    },
     async compatInfo(): Promise<CompatInfo> {
       failIfUnsafe();
       const info = await readCompat(page);
       handle.compat = info;
       return info;
-    },
-    async close(): Promise<void> {
+    },    async close(): Promise<void> {
       await context.close().catch(() => {});
     },
   };

@@ -172,10 +172,12 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
   // Тарифный гейт PRO (этап 328, единый реестр src/server/pro.ts): экспорт
   // чертежей PDF/PNG — PRO (coverage §3, проба 430d). Анонимный проект равен
   // бесплатному тарифу (design §4), неизвестный тариф — бесплатный.
-  const exportProGroup = PRO_TOOL_GROUPS.find((g) => g.tools.includes("project_export_pdf"));
   const proGate = async (tool: string): Promise<void> => {
-    if (!exportProGroup) throw new McpError("INTERNAL", `инструмент ${tool} отсутствует в реестре PRO (src/server/pro.ts)`);
-    await assertProToolAllowed(ctx, ctx.workspaceOrNull?.project ?? null, tool, exportProGroup.label);
+    // этап 486: группа ищется по имени инструмента (мастера автопостроения —
+    // свои группы реестра pro.ts), для экспорта поведение прежнее
+    const group = PRO_TOOL_GROUPS.find((g) => g.tools.includes(tool));
+    if (!group) throw new McpError("INTERNAL", `инструмент ${tool} отсутствует в реестре PRO (src/server/pro.ts)`);
+    await assertProToolAllowed(ctx, ctx.workspaceOrNull?.project ?? null, tool, group.label);
   };
 
   return {
@@ -465,6 +467,88 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
             path: res.path, relative_path: res.relative, bytes: res.bytes,
             sheets: res.sheets, png: res.png, suggested_filename: res.suggested_filename,
           });
+        });
+      },
+    ),
+
+    // ---------- мастера «Построить автоматически» (этап 486; PRO — реестр pro.ts) ----------
+    //
+    // Мастер вызывается настоящим кодом редактора в странице (page.evaluate) после
+    // синхронизации рабочей модели (prepareEditor, как перед экспортом); результат —
+    // copy('server') страницы — забирается в рабочую модель MCP и сохраняется штатным
+    // project_save с верификацией. Ответ — дифф до/после без сырых текстов сайта.
+
+    water_auto_build: tool(
+      "Построить узлы и трубы воды автоматически (мастера редактора «Построить узлы»/«Построить трубы»). PRO-инструмент: на тарифе без PRO он недоступен (тарифный гейт). " +
+        "Мастер расставляет точки воды (водорозетки) от установленной сантехники (смесители, мойки, ванны) и строит трубы " +
+        "water_pipe/water_hot_pipe/drainage_pipe и коллекторы waterspot_collector от стояков (water, water_column_*, " +
+        "drainage_column, ceiling_water). nodes: false — только трубы; pipes: false — только узлы (по умолчанию оба). " +
+        "Мастер строит по ВСЕМУ проекту; room_ids — фильтр результата: созданное вне перечисленных комнат удаляется " +
+        "(труба между комнатами остаётся, если она обслуживает скоуп). " +
+        "Редактор открывается сам и синхронизируется с текущей моделью (как перед render_plan). Результат попадает в рабочую модель: " +
+        "проверьте (model_get) и сохраните штатным project_save. " +
+        "Ответ — дифф: created_nodes/created_collectors (id, имя, комната), created_pipes (id, тип, длина, число подключений), " +
+        "removed_out_of_scope, warnings — ключи предупреждений мастера (auto_build_*_no_pillars и т.п.).",
+      {
+        nodes: z.boolean().optional().describe("строить узлы/водорозетки от сантехники (по умолчанию true)"),
+        pipes: z.boolean().optional().describe("строить трубы и коллекторы от стояков (по умолчанию true)"),
+        room_ids: z.array(z.string().min(1)).optional().describe(
+          "ключи комнат (model_get R-метки → site_id): созданное вне этих комнат удаляется (по умолчанию — весь проект)",
+        ),
+      },
+      async (a) => {
+        const ws = ctx.workspace();
+        await proGate("water_auto_build");
+        // блокировка уровня обработчика, как у экспорта (443 №2): подготовка
+        // редактора, работа мастера и забор копии — под одним замком
+        return withExportLock(ws, async () => {
+          const res = await ws.waterAutoBuild({
+            nodes: a["nodes"] as boolean | undefined,
+            pipes: a["pipes"] as boolean | undefined,
+            room_ids: a["room_ids"] as string[] | undefined,
+          });
+          return ok(res);
+        });
+      },
+    ),
+
+    shield_auto_build: tool(
+      "Собрать электрощиток автоматически (мастер редактора «Построить автоматически» на листе «Электрощиток»). PRO-инструмент (старшие тарифы): на тарифе без PRO он недоступен (тарифный гейт). " +
+        "ВНИМАНИЕ: мастер ДЕСТРУКТИВЕН — он стирает текущие рейки, модули, ввод и провода указанного щитка и заполняет заново " +
+        "по умолчаниям редактора и модели (кухня/санузлы/тёплый пол/комнаты/техника). Если щиток не пуст — отказ WILL_DELETE " +
+        "с перечнем того, что будет стёрто; запись поверх — только confirm_overwrite: true. " +
+        "shield_id — id записи щитка (model.shields) или id предмета-щитка (items). Настройки диалога задаются явно: " +
+        "voltage/socket/counter (служебные модули, по умолчанию включены), type_build: uzo|diff (по умолчанию uzo), phase (по умолчанию 1 — единственная фаза, FAQ). " +
+        "Редактор открывается сам и синхронизируется с текущей моделью (как перед render_plan). Результат попадает в рабочую модель: " +
+        "проверьте (model_get) и сохраните штатным project_save. " +
+        "ОГРАНИЧЕНИЕ ОТВЕТСТВЕННОСТИ: результат — ЧЕРНОВИК. Подбор автоматов/УЗО мастером не заменяет расчёт " +
+        "электропроектировщика (скил remont-normy): номиналы и группы нужно проверить по реальной нагрузке и нормам. " +
+        "Ответ — дифф: erased (что стёрто), created/removed модулей по типам, состав щитка после.",
+      {
+        shield_id: z.string().min(1).describe("id записи щитка (model.shields) или id предмета-щитка (items)"),
+        confirm_overwrite: z.boolean().optional().describe(
+          "подтверждение стирания непустого щитка (без него непустой щиток — отказ WILL_DELETE)",
+        ),
+        voltage: z.boolean().optional().describe("модуль контроля напряжения (по умолчанию как в диалоге редактора — включён)"),
+        socket: z.boolean().optional().describe("модуль розетки щитка (по умолчанию как в диалоге редактора — включён)"),
+        counter: z.boolean().optional().describe("модуль счётчика (по умолчанию как в диалоге редактора — включён)"),
+        type_build: z.enum(["uzo", "diff"]).optional().describe("построение с УЗО по группам (uzo, по умолчанию) или дифавтоматами (diff)"),
+        phase: z.string().max(8).optional().describe("фаза: 1 (по умолчанию, FAQ — только однофазная схема)"),
+      },
+      async (a) => {
+        const ws = ctx.workspace();
+        await proGate("shield_auto_build");
+        return withExportLock(ws, async () => {
+          const res = await ws.shieldAutoBuild({
+            shield_id: a["shield_id"] as string,
+            confirm_overwrite: a["confirm_overwrite"] as boolean | undefined,
+            voltage: a["voltage"] as boolean | undefined,
+            socket: a["socket"] as boolean | undefined,
+            counter: a["counter"] as boolean | undefined,
+            type_build: a["type_build"] as "uzo" | "diff" | undefined,
+            phase: a["phase"] as string | undefined,
+          });
+          return ok(res);
         });
       },
     ),

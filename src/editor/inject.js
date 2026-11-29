@@ -283,6 +283,168 @@ export const PAGE = {
     }
   })()`,
 
+  /**
+   * Мастер «Построить узлы/трубы водоснабжения» (этап 486): те же глобальные
+   * функции редактора, что у кнопок #build_node_santeh_button / #build_pipe_santeh_button
+   * (бандл 769: window.no_local_save=true, для труб — window.do_build_santeh_pipes=true,
+   * после построения — project.localSave()). Вызывается ПОСЛЕ подготовки редактора
+   * (prepareEditor: restore+draw рабочей модели MCP), поэтому свой restore не делает.
+   * Аргумент — window.__remplanner_arg = {nodes, pipes} (умолчание — оба true,
+   * как чекбоксы диалога «узлы и трубы»). Перехват warning.show: вместо текстов
+   * сайта в ответ идут КЛЮЧИ l10n (обратный поиск по объекту l10n) — сырой текст
+   * предупреждений и исключений сайта наружу не идёт. Возврат: created_items /
+   * removed_items / created_pipes — массивы id (детали берёт хост из копии модели),
+   * warnings — ключи l10n, error — имя/код исключения (без текста).
+   */
+  waterAutoBuild: `(() => new Promise((resolve) => {
+    const w = window;
+    const arg = w.__remplanner_arg || {};
+    const res = { built: false, error: null, warnings: [], created_items: [], removed_items: [], created_pipes: [] };
+    const keysOf = (o) => { const out = []; for (const k in (o || {})) out.push(k); return out; };
+    const itemsBefore = new Set(keysOf(w.ITEMS));
+    const pipesBefore = new Set(keysOf(w.PIPES));
+    const warnings = [];
+    const nativeWarning = w.warning;
+    let nativeShow = null;
+    if (nativeWarning && typeof nativeWarning.show === 'function') {
+      nativeShow = nativeWarning.show;
+      nativeWarning.show = function () {
+        try {
+          const text = arguments[1];
+          let key = null;
+          if (typeof text === 'string' && w.l10n) { for (const k in w.l10n) { if (w.l10n[k] === text) { key = k; break; } } }
+          warnings.push(key ? String(key) : 'auto_build_warning');
+        } catch (e) { /* журнал предупреждений не критичен */ }
+        try { return nativeShow.apply(nativeWarning, arguments); } catch (e) { return undefined; }
+      };
+    }
+    const nodes = arg.nodes !== false;
+    const pipes = arg.pipes !== false;
+    try {
+      w.no_local_save = true;
+      if (pipes) w.do_build_santeh_pipes = true;
+      if (nodes && typeof w.build_santeh_nodes === 'function') w.build_santeh_nodes();
+      if (pipes && typeof w.build_santeh_pipes === 'function') w.build_santeh_pipes();
+      res.built = true;
+    } catch (e) {
+      res.error = String((e && (e.name || e.code)) || 'error').slice(0, 200);
+    } finally {
+      w.no_local_save = false;
+      w.do_build_santeh_pipes = false;
+      if (nativeShow) { try { nativeWarning.show = nativeShow; } catch (e) { /* не критично */ } }
+      try { w.project.localSave(); } catch (e) { /* не критично */ }
+    }
+    res.warnings = warnings;
+    for (const k of keysOf(w.ITEMS)) if (!itemsBefore.has(k)) res.created_items.push(k);
+    for (const k of itemsBefore) if (!w.ITEMS || !w.ITEMS[k]) res.removed_items.push(k);
+    for (const k of keysOf(w.PIPES)) if (!pipesBefore.has(k)) res.created_pipes.push(k);
+    // copy('server') после localSave может отставать от живых словарей — опрос
+    // до совпадения счётчиков (как в restoreDrawCopy, ≤ 8 с)
+    let tries = 0;
+    const poll = () => {
+      tries++;
+      let copy = null;
+      try { copy = JSON.parse(JSON.stringify(w.project.copy('server'))); } catch (e) { copy = null; }
+      const liveItems = keysOf(w.ITEMS).length;
+      const livePipes = keysOf(w.PIPES).length;
+      const copyItems = copy ? keysOf(copy.items).length : -1;
+      const copyPipes = copy ? keysOf(copy.pipes).length : -1;
+      if ((copyItems === liveItems && copyPipes === livePipes) || tries >= 20) {
+        res.copy = copy || {};
+        resolve(res);
+        return;
+      }
+      setTimeout(poll, 400);
+    };
+    poll();
+  }))()`,
+
+  /**
+   * Мастер «Построить автоматически» электрощитка (этап 486): $ShieldBuilder.build()
+   * (кнопка #build_electric_shield_button, бандл 769) — ДЕСТРУКТИВЕН: SHIELDS[id.shield].clear()
+   * стирает рейки/модули/ввод/провода текущего щитка. Гард will_delete — на стороне хоста
+   * (по рабочей модели, до вызова страницы). DOM-настройки диалога (checkboxes
+   * shield_module_voltage/socket/counter, селекты #electric_shield_phase/#electric_shield_type_build),
+   * которые init_settings() читает jQuery-селекторами, задаются ЯВНЫМИ параметрами:
+   * существующие элементы диалога обновляются, при отсутствии (модал не открыт) —
+   * создаются скрытыми с запрошенным значением. Аргумент — window.__remplanner_arg =
+   * {shield_item_id, voltage, socket, counter, phase, type_build}; щиток ищется по
+   * shield_id предмета (как isElectricShield) или по id записи. Возврат — copy('server')
+   * после построения (опрос до стабильности, ≤ 5 попыток); error — имя/код исключения.
+   */
+  shieldAutoBuild: `(() => new Promise((resolve) => {
+    const w = window;
+    const arg = w.__remplanner_arg || {};
+    const res = { found: false, built: false, error: null, shield_key: null };
+    if (!w.SHIELDS || !w.$ShieldBuilder || typeof w.$ShieldBuilder.build !== 'function') {
+      res.error = 'no_shield_builder';
+      resolve(res);
+      return;
+    }
+    const itemId = arg.shield_item_id;
+    let key = null;
+    for (const k in w.SHIELDS) {
+      const s = w.SHIELDS[k];
+      if (s && (s.shield_id === itemId || s.id === itemId)) { key = k; break; }
+    }
+    if (key === null) { res.error = 'shield_not_found'; resolve(res); return; }
+    res.found = true;
+    res.shield_key = String(key);
+    const ensureCheckbox = (val, checked) => {
+      let el = document.querySelector('input[value="' + val + '"]');
+      if (!el) {
+        el = document.createElement('input');
+        el.type = 'checkbox';
+        el.setAttribute('value', val);
+        el.style.display = 'none';
+        document.body.appendChild(el);
+      }
+      el.checked = checked === true;
+    };
+    ensureCheckbox('shield_module_voltage', arg.voltage === true);
+    ensureCheckbox('shield_module_socket', arg.socket === true);
+    ensureCheckbox('shield_module_counter', arg.counter === true);
+    const ensureSelect = (id, val) => {
+      let el = document.getElementById(id);
+      if (!el) {
+        el = document.createElement('select');
+        el.id = id;
+        el.style.display = 'none';
+        document.body.appendChild(el);
+      }
+      if (typeof val === 'string') { try { el.value = val; } catch (e) { /* значение вне опций — умолчание редактора */ } }
+    };
+    ensureSelect('electric_shield_phase', typeof arg.phase === 'string' ? arg.phase : '1');
+    ensureSelect('electric_shield_type_build', typeof arg.type_build === 'string' ? arg.type_build : 'uzo');
+    const prevShield = w.id && typeof w.id === 'object' ? w.id.shield : undefined;
+    try {
+      if (w.id && typeof w.id === 'object') w.id.shield = key;
+      w.$ShieldBuilder.build();
+      res.built = true;
+    } catch (e) {
+      res.error = String((e && (e.name || e.code)) || 'error').slice(0, 200);
+    } finally {
+      if (w.id && typeof w.id === 'object') w.id.shield = prevShield;
+      try { w.project.localSave(); } catch (e) { /* не критично */ }
+    }
+    let tries = 0;
+    let prev = null;
+    const poll = () => {
+      tries++;
+      let copy = null;
+      try { copy = JSON.parse(JSON.stringify(w.project.copy('server'))); } catch (e) { copy = null; }
+      const json = JSON.stringify(copy && copy.shields ? copy.shields : null);
+      if ((prev !== null && json === prev) || tries >= 5) {
+        res.copy = copy || {};
+        resolve(res);
+        return;
+      }
+      prev = json;
+      setTimeout(poll, 300);
+    };
+    poll();
+  }))()`,
+
   /** Текущие id проекта на странице (data-атрибуты body) — сверка перед save. */
   currentIds: `(() => {
     const b = document.body;

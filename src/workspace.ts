@@ -12,6 +12,23 @@ import { modelCounts, modelIsContentEmpty, modelHash, toModel, type ModelCounts 
 import { assertModelSafeForEditor, findUnsafeEditorStrings, type UnsafeStringHit } from "./model/strings.ts";
 import { runSave, type SaveHost, type SaveOutcome } from "./save/orchestration.ts";
 import { isPageDirty } from "./export.ts";
+// Этап 486: мастера автопостроения (вода, щиток) — чистые функции и типы результатов.
+import {
+  SHIELD_DIALOG_DEFAULTS,
+  assertRoomsExist,
+  resolveShieldTarget,
+  shieldContent,
+  shieldContentSummary,
+  shieldIsEmpty,
+  shieldModuleIds,
+  waterCreatedEntries,
+  waterOutOfScope,
+  type ShieldAutoBuildResult,
+  type WaterAutoBuildResult,
+} from "./wizards.ts";
+import { deleteItem } from "./model/items.ts";
+import { deletePipe } from "./model/pipes.ts";
+import { replaceEntityCollections } from "./model/collections.ts";
 
 // Канонические помощники переехали в src/model/canonical.ts, тип SaveOutcome —
 // в src/save/orchestration.ts (C2); реэкспорт — чтобы импорты из workspace.ts
@@ -107,6 +124,10 @@ export type EditorLike = {
   renderPng(options?: RenderOptions): Promise<Buffer>;
   /** Раскладка развёрток комнаты (этап 406); у старых моков может отсутствовать. */
   prsLayout?(model: Record<string, unknown>, roomId: string): Promise<PrsLayoutRaw>;
+  /** Мастер воды (этап 486); у старых моков отсутствует. */
+  waterAutoBuild?(opts: { nodes: boolean; pipes: boolean }): Promise<import("./editor/adapter.ts").WaterAutoBuildRaw>;
+  /** Мастер щитка (этап 486); у старых моков отсутствует. */
+  shieldAutoBuild?(opts: import("./editor/adapter.ts").ShieldAutoBuildOpts): Promise<import("./editor/adapter.ts").ShieldAutoBuildRaw>;
   compatInfo(): Promise<CompatInfo>;
   close(): Promise<void>;
 };
@@ -1088,6 +1109,202 @@ export class Workspace {
         room: label, site_id: id, created: true, lines: prsLayoutLines(m, id),
         message: "раскладка развёрток создана редактором; теперь доступен prs_set; на сайт — project_save",
       };
+    });
+  }
+
+  /**
+   * Забор результата мастера в рабочую модель (этап 486): модель страницы после
+   * мастера (copy('server')) заменяет коллекции рабочей копии. Санity-гард:
+   * стены (осевые отрезки), колонны, ригели и комнаты мастер менять не должен —
+   * расхождение означает, что страница была не в состоянии рабочей модели,
+   * и замену рабочей копии мы не делаем.
+   */
+  private takeWizardModel(wizardCopy: Record<string, unknown>, what: string): Model {
+    const base = this.modelInternal!;
+    const baseWalls = wallAxisSegments(base.walls);
+    const nextWalls = wallAxisSegments((wizardCopy["walls"] ?? {}) as never);
+    const mismatch: string[] = [];
+    if (!wallAxisSetsEqual(nextWalls, baseWalls)) {
+      mismatch.push(`стены: осевые отрезки ${baseWalls.length} → ${nextWalls.length}`);
+    }
+    const idSet = (v: unknown): Set<string> => new Set(Object.keys((v ?? {}) as object));
+    for (const coll of ["pillars", "rigels"] as const) {
+      const a = idSet((base as unknown as Record<string, unknown>)[coll]);
+      const b = idSet(wizardCopy[coll]);
+      for (const id of a) if (!b.has(id)) mismatch.push(`${coll}: потерян ${id}`);
+      for (const id of b) if (!a.has(id)) mismatch.push(`${coll}: новый ${id}`);
+    }
+    const baseRooms = ((base as unknown as Record<string, unknown>)["rooms2"] ?? (base as unknown as Record<string, unknown>)["rooms1"]) as Record<string, unknown> | undefined;
+    const nextRooms = (wizardCopy["rooms2"] ?? wizardCopy["rooms1"]) as Record<string, unknown> | undefined;
+    if (Object.keys(baseRooms ?? {}).length !== Object.keys(nextRooms ?? {}).length) {
+      mismatch.push(`комнаты: ${Object.keys(baseRooms ?? {}).length} → ${Object.keys(nextRooms ?? {}).length}`);
+    }
+    if (mismatch.length > 0) {
+      throw new McpError("INTERNAL", `${what}: модель страницы расходится с рабочей копией (${mismatch.join("; ")}) — результат мастера не принят`, {
+        hint: "повторите операцию; при повторении сверьте модель (model_get) и не сохраняйте проект",
+      });
+    }
+    const next = toModel(structuredClone(wizardCopy));
+    return next;
+  }
+
+  /**
+   * Мастер «Построить узлы/трубы водоснабжения» (этап 486): prepareEditor (синхронизация
+   * рабочей модели со страницей, как перед экспортом) → build_santeh_nodes/build_santeh_pipes
+   * в странице → копия страницы забирается в рабочую модель → дифф. room_ids — фильтр
+   * результата: созданное вне перечисленных комнат удаляется (мастер строит по всему
+   * проекту). На сайт не пишет — сохранение штатным project_save.
+   */
+  async waterAutoBuild(args: { nodes?: boolean; pipes?: boolean; room_ids?: string[] }): Promise<WaterAutoBuildResult> {
+    if (!this.project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
+    const nodes = args.nodes ?? true;
+    const pipes = args.pipes ?? true;
+    if (!nodes && !pipes) {
+      throw new McpError("INVALID_ARGUMENT", "мастер не выбран: nodes=false и pipes=false — укажите хотя бы одного true");
+    }
+    const roomIds = args.room_ids ?? [];
+    // валидация аргументов — до любых обращений к редактору/офлайн-проверке
+    assertRoomsExist(this.modelInternal!, roomIds);
+    if (this.offline) {
+      throw new McpError("INVALID_ARGUMENT", "мастера автопостроения выполняет редактор — в офлайн-режиме они недоступны");
+    }
+    const base = this.modelInternal!;
+    const editor = await this.ensureEditor();
+    if (typeof editor.waterAutoBuild !== "function") {
+      throw new McpError("EDITOR_INCOMPATIBLE", "адаптер редактора не поддерживает мастера водоснабжения");
+    }
+    // синхронизация страницы с рабочей моделью (счётчики и оси стен — как перед экспортом)
+    await this.prepareEditor();
+    if (this.modelInternal !== base) {
+      throw new McpError("INTERNAL", "рабочая модель изменилась во время подготовки редактора — повторите");
+    }
+    const raw = await editor.waterAutoBuild({ nodes, pipes });
+    if (this.modelInternal !== base) {
+      throw new McpError("INTERNAL", "рабочая модель изменилась во время работы мастера — повторите");
+    }
+    return this.apply("water_auto_build", (m) => {
+      const next = this.takeWizardModel(raw.copy, "мастер водоснабжения");
+      replaceEntityCollections(m, next);
+      const created = waterCreatedEntries(m, raw.created_items, raw.created_pipes);
+      const removedOutOfScope = { items: 0, pipes: 0 };
+      const scopeWarnings: string[] = [];
+      if (roomIds.length > 0) {
+        const out = waterOutOfScope(m, created, raw.created_pipes, roomIds);
+        // удаление вне скоупа: сначала предметы (узлы/коллекторы — каскад труб как
+        // в редакторе), затем оставшиеся трубы вне скоупа
+        for (const iid of out.item_ids) {
+          if ((m.items ?? {})[iid]) {
+            deleteItem(m, iid);
+            removedOutOfScope.items++;
+          }
+        }
+        for (const pid of out.pipe_ids) {
+          if ((m.pipes ?? {})[pid]) {
+            deletePipe(m, pid);
+            removedOutOfScope.pipes++;
+          }
+        }
+        if (removedOutOfScope.items > 0 || removedOutOfScope.pipes > 0) {
+          scopeWarnings.push(`water_auto_build_scope: мастер строит по всему проекту — созданное вне перечисленных комнат удалено (предметы: ${removedOutOfScope.items}, трубы: ${removedOutOfScope.pipes})`);
+        }
+      }
+      const warnings = [...raw.warnings, ...scopeWarnings];
+      return {
+        built: { nodes, pipes },
+        created_nodes: created.nodes,
+        created_collectors: created.collectors,
+        created_pipes: created.pipes,
+        removed_out_of_scope: removedOutOfScope,
+        warnings,
+        message:
+          "узлы/трубы воды построены редактором (результат — черновик: мастер не заменяет проектирование водоснабжения); " +
+          "на сайт — project_save",
+      } satisfies WaterAutoBuildResult;
+    });
+  }
+
+  /**
+   * Мастер «Построить автоматически» электрощитка (этап 486): prepareEditor →
+   * $ShieldBuilder.build() в странице → копия страницы в рабочую модель → дифф
+   * по группам модулей. ДЕСТРУКТИВЕН: непустой щиток стирается — без
+   * confirm_overwrite отказ WILL_DELETE с перечнем того, что будет стёрто.
+   */
+  async shieldAutoBuild(args: {
+    shield_id: string;
+    confirm_overwrite?: boolean;
+    voltage?: boolean;
+    socket?: boolean;
+    counter?: boolean;
+    type_build?: "uzo" | "diff";
+    phase?: string;
+  }): Promise<ShieldAutoBuildResult> {
+    if (!this.project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
+    // цель и гард деструктивности — по рабочей модели, до редактора/офлайн-проверки
+    const target = resolveShieldTarget(this.modelInternal!, args.shield_id);
+    const before = shieldContent(target.shield);
+    if (!shieldIsEmpty(before) && args.confirm_overwrite !== true) {
+      throw new McpError(
+        "WILL_DELETE",
+        `щиток ${args.shield_id} не пуст — мастер ($ShieldBuilder.build) СТИРАЕТ текущие рейки/модули/ввод/провода: ${shieldContentSummary(before)}`,
+        {
+          hint: "проверьте содержимое (model_get) и повторите с confirm_overwrite: true — либо откажитесь",
+          details: { shield_id: args.shield_id, will_delete: before },
+        },
+      );
+    }
+    if (this.offline) {
+      throw new McpError("INVALID_ARGUMENT", "мастера автопостроения выполняет редактор — в офлайн-режиме они недоступны");
+    }
+    const base = this.modelInternal!;
+    const editor = await this.ensureEditor();
+    if (typeof editor.shieldAutoBuild !== "function") {
+      throw new McpError("EDITOR_INCOMPATIBLE", "адаптер редактора не поддерживает мастер щитка");
+    }
+    // синхронизация страницы с рабочей моделью (запись щитка по умолчанию создаётся
+    // редактором при restore, как SHIELDS.restore)
+    await this.prepareEditor();
+    if (this.modelInternal !== base) {
+      throw new McpError("INTERNAL", "рабочая модель изменилась во время подготовки редактора — повторите");
+    }
+    const d = SHIELD_DIALOG_DEFAULTS;
+    const raw = await editor.shieldAutoBuild({
+      shield_item_id: target.item_id,
+      voltage: args.voltage ?? d.voltage,
+      socket: args.socket ?? d.socket,
+      counter: args.counter ?? d.counter,
+      phase: args.phase ?? d.phase,
+      type_build: args.type_build ?? d.type_build,
+    });
+    if (this.modelInternal !== base) {
+      throw new McpError("INTERNAL", "рабочая модель изменилась во время работы мастера — повторите");
+    }
+    return this.apply("shield_auto_build", (m) => {
+      const next = this.takeWizardModel(raw.copy, "мастер щитка");
+      replaceEntityCollections(m, next);
+      const shieldNow = resolveShieldTarget(m, target.item_id);
+      const after = shieldContent(shieldNow.shield);
+      const idsBefore = shieldModuleIds(target.shield);
+      const idsAfter = shieldModuleIds(shieldNow.shield);
+      let createdModules = 0;
+      for (const id of idsAfter) if (!idsBefore.has(id)) createdModules++;
+      let removedModules = 0;
+      for (const id of idsBefore) if (!idsAfter.has(id)) removedModules++;
+      return {
+        shield_id: args.shield_id,
+        item_id: shieldNow.item_id,
+        erased: shieldIsEmpty(before) ? null : before,
+        created_modules_total: createdModules,
+        removed_modules_total: removedModules,
+        modules_by_type_after: after.modules_by_type,
+        inputs: after.inputs,
+        wires: after.wires,
+        buses: after.buses,
+        collectors: after.collectors,
+        warnings: [] as string[],
+        message:
+          "модули щитка собраны мастером (результат — ЧЕРНОВИК: подбор автоматов/УЗО мастером не заменяет расчёт " +
+          "электропроектировщика — скил remont-normy, граница ответственности); на сайт — project_save",
+      } satisfies ShieldAutoBuildResult;
     });
   }
 
