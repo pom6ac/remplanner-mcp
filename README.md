@@ -109,6 +109,43 @@ tool_timeout_sec = 120
 до `render_plan`). Полезные переменные окружения: `REMPLANNER_HEADED=1` (видимый браузер),
 `REMPLANNER_ANON=1` (работать только анонимно), `REMPLANNER_BROWSER=<путь>` (свой Chrome).
 
+## Скил проектирования
+
+Вместе с сервером поставляется скил **«Нормы и практика проектирования квартиры»**
+(`skills/remont-normy/`): справочник норм РФ для эскиза ремонта — перепланировка и её законность,
+мебель и кухня, вода и канализация, электрика, отопление, отделка, чек-лист проверки проекта.
+MCP-инструменты рисуют план, но нормы не проверяют (`model_validate` — только целостность модели);
+грамотную раскладку агент делает по этому скилу. В SKILL.md есть раздел «Как применять с
+remplanner MCP»: какой инструмент за какой шаг отвечает.
+
+### Получение через MCP resources
+
+Сервер отдаёт скил как ресурсы (`listResources`/`readResources`), клиент-независимо:
+
+```text
+remplanner://skills/remont-normy/SKILL.md
+remplanner://skills/remont-normy/references/legal.md      # и plumbing, kitchen,
+remplanner://skills/remont-normy/references/electrics.md  # heating, finishing
+```
+
+`mimeType: text/markdown`. Чтение разрешено только из каталога `skills/` репо — пути вне его
+(traversal) сервер отвергает. Есть и промпт `remont-project` (аргумент `goal` — что проектируем):
+он подсказывает агенту прочитать скил и порядок проектирования. В `instructions` сервера —
+напоминание прочитать SKILL.md перед проектом квартиры.
+
+### Подключение каталогом (без MCP)
+
+Скил в формате Agent Skills (`SKILL.md` + `references/`), поэтому его можно отдать агенту и как
+каталог:
+
+- **Claude Code:** `ln -s <путь-к-репозиторию>/skills/remont-normy ~/.claude/skills/remont-normy`.
+- **OpenCode:** `ln -s <путь-к-репозиторию>/skills/remont-normy ~/.config/opencode/skills/remont-normy`
+  (или в проектный `.opencode/skills/`). OpenCode читает и `~/.claude/skills` как совместимый
+  источник — одна symlink закрывает оба клиента.
+- **Codex:** свежие версии Codex CLI поддерживают Agent Skills в `~/.codex/skills/`; страница
+  документации при подготовке README была недоступна для проверки — сверьте путь по своей версии
+  (`codex --help`, docs.openai.com/codex). Ненадёжный вариант — `ln -s <repo>/skills/remont-normy ~/.codex/skills/remont-normy`.
+
 ## Ограничения MVP
 
 - **Одна сессия на аккаунт.** Вход из MCP выбивает открытую вкладку сайта и наоборот. Пока агент
