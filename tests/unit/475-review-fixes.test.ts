@@ -371,10 +371,10 @@ test("475 доп. major 3: СТОП-расхождение — ровно оди
   let jsonGets = 0;
   let rawGets = 0;
   const out = await runReadonlyCheck({
-    env: { objectId: "7886243", planId: "42", expectSaveId: "7" },
+    env: { objectId: "1234568", planId: "42", expectSaveId: "7" },
     getJson: async () => {
       jsonGets++;
-      return { object_id: "7886243", plan_id: "43", save_id: "8", data: "{}" };
+      return { object_id: "1234568", plan_id: "43", save_id: "8", data: "{}" };
     },
     getRaw: async () => {
       rawGets++;
@@ -396,10 +396,10 @@ test("475 доп. major 3: совпадение plan_id и save_id — два GE
   let rawGets = 0;
   const page = `<html><body data-plan_id="42"><div id="planner_subobjects"><a class="planner_subobjects_listing_item" data-plan_id="42">План</a></div></body></html>`;
   const out = await runReadonlyCheck({
-    env: { objectId: "7886243", planId: "42", expectSaveId: "7" },
+    env: { objectId: "1234568", planId: "42", expectSaveId: "7" },
     getJson: async () => {
       jsonGets++;
-      return { object_id: "7886243", plan_id: "42", save_id: "7", data: "{}" };
+      return { object_id: "1234568", plan_id: "42", save_id: "7", data: "{}" };
     },
     getRaw: async () => {
       rawGets++;
