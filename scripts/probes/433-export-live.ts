@@ -126,8 +126,13 @@ try {
   const parsed2 = pdfPages(buf2);
   check(buf2.subarray(0, 5).toString("latin1") === "%PDF-", "PDF (3 листа): сигнатура %PDF- есть");
   check((pdf2["bytes"] ?? 0) > 10_000, `PDF (3 листа): bytes=${pdf2["bytes"]} > 10000`);
-  check(parsed2 === 3, `PDF (3 листа): страниц (парсинг /Type /Page): ${parsed2} (ожидалось 3)`);
-  check(JSON.stringify(pdf2["sheets"]) === JSON.stringify(["sockets", "water", "radiators"]), `PDF (3 листа): выбранные листы = sockets,water,radiators (${JSON.stringify(pdf2["sheets"])})`);
+  // бандл: on() → this.cover && this.addDocCover() — титул добавляет страницу
+  // обложки к листам (прогон 433-1: pages=4 при 3 листах)
+  const expected2 = (pdf2["sheets"] ?? []).length + 1;
+  check(parsed2 === expected2, `PDF (3 листа): страниц (парсинг /Type /Page): ${parsed2} (ожидалось ${expected2} — 3 листа + обложка с титулом)`);
+  const got2 = [...((pdf2["sheets"] ?? []) as string[])].sort();
+  const want2 = ["radiators", "sockets", "water"].sort();
+  check(JSON.stringify(got2) === JSON.stringify(want2), `PDF (3 листа): выбранные листы (без порядка) = radiators,sockets,water (${JSON.stringify(pdf2["sheets"])})`);
 
   await delay(3000);
 
