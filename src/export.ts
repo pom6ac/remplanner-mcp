@@ -15,14 +15,36 @@ import { switchSheetInPage } from "./editor/adapter.ts";
 //
 // PDF: клиентский рендер страниц (SVG→jsPDF) + ВРЕМЕННАЯ запись на сервер
 // (чанки POST /setup/api/planner/pdf_file_api/, затем GET pdf_download —
-// endpoint временный, после скачивания файл на сервере не остаётся).
-// PNG: полностью клиентский ($Printer.png()), на сервер не пишет.
+// endpoint временный; файл отправляется на сервер сайта, срок его хранения
+// на сервере НЕИЗВЕСТЕН — ревью 436 minor 9). PNG: полностью клиентский
+// ($Printer.png()), на сервер не пишет.
 //
 // $Printer.on() (бандл 769) СБРАСЫВАЕТ print у всех планов и заполняет из
-// checkedPages (getPlans_Checked); выбор «всего» — allPlans=1, checkedPages=[0]
-// (getPlans_Current — редактор сам помечает непустые листы). Поэтому проверка
-// аргументов до evaluate, а пустой список листов — отказ до редактора
-// (провал 430c: 0 страниц → 0 запросов → download не приходит).
+// checkedPages (getPlans_Checked) или сам (getPlans_Current); выбор «всего» —
+// allPlans=1, checkedPages=[0]. on() запускает рендер страниц асинхронно
+// (setTimeout), поэтому on() вызывается РОВНО ОДИН раз за операцию, после
+// окончательного выбора листов, а подписка на download стоит ДО on()
+// (ревью 436 №1: двойной on() = два цикла рендера и два download).
+//
+// Ревью 436 (исправления):
+// №1 — умолчание листов: редакторская эвристика (getPlans_Current) дополняется
+//      профильными сущностями рабочей модели MCP (старый фонд radiator_old /
+//      water / water_column_* с props.plan={a}), итоговые НОМЕРА передаются
+//      явно (allPlans=0, checkedPages=[номера]);
+// №3 — и умолчательное имя, и явный путь проходят resolveRootedPath; каталог
+//      назначения создаётся только ПОСЛЕ повторной проверки границы (в
+//      publishExport);
+// №4 — настройки $Printer снимаются до операции и восстанавливаются после,
+//      для нового PDF все параметры задаются явно (умолчания конструктора);
+// №5 — флаг projections согласован с выбором/наличием данных;
+// №6 — переключение листа PNG по СТАРЫМ именам навигации (getOldPlanName:
+//      a→init, water→waterplan, …) со сверкой активного листа;
+// №7 — эксклюзивный доступ к странице (мьютекс на страницу) + эпоха: download
+//      после таймаута не может попасть в другой вызов;
+// №10 — PNG принимается только полный (IHDR с положительными размерами + IEND),
+//      ответ называет фактический активный лист;
+// №11 — гард пустого проекта (стены/колонны) — только у PDF ($Printer.png()
+//      такого гарда в бандле не имеет).
 
 /**
  * Ключи листов $Printer.plans бандла 429 (769), сверены с бандлом на этапе 433:
@@ -66,12 +88,17 @@ export type ExportPdfArgs = {
   out_path?: string;
   /** Таймаут ожидания download (мс); по умолчанию 6 минут (проба 430d). */
   timeoutMs?: number;
+  /** Окно изоляции после таймаута (мс): опоздавший download потребляется
+   *  и отменяется, чтобы не попасть в следующий вызов (№7). */
+  isolateMs?: number;
 };
 
 export type ExportPngArgs = {
   sheet?: string;
   out_path?: string;
   timeoutMs?: number;
+  /** См. ExportPdfArgs.isolateMs. */
+  isolateMs?: number;
 };
 
 export type ExportFileResult = {
@@ -87,6 +114,17 @@ export type ExportFileResult = {
   /** PNG: размеры из IHDR (для PDF — отсутствует). */
   png?: { width: number | null; height: number | null };
   /** Имя файла, предложенное браузером (download.suggestedFilename). */
+  suggested_filename: string;
+};
+
+/** Промежуточный результат экспорта: файл ещё НЕ записан (ревью 436 minor 8 —
+ *  публикация после всех проверок, единая точка publishExport). */
+export type ExportPrepared = {
+  dest: { absolute: string; relative: string; realRoot: string };
+  buffer: Buffer;
+  pages: number | null;
+  sheets: string[];
+  png?: { width: number | null; height: number | null };
   suggested_filename: string;
 };
 
@@ -113,13 +151,15 @@ export function pdfPageCount(buf: Buffer): number | null {
   }
 }
 
-/** Сигнатура PNG и размеры из IHDR (без зависимостей). */
-export function pngInfo(buf: Buffer): { magic: boolean; width: number | null; height: number | null } {
+/** Сигнатура PNG, размеры из IHDR и завершающий IEND (без зависимостей). */
+export function pngInfo(buf: Buffer): { magic: boolean; complete: boolean; width: number | null; height: number | null } {
   const magic = buf.length > 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
-  if (!magic || buf.length < 24) return { magic, width: null, height: null };
+  // полный файл заканчивается чанком IEND (ревью 436 minor 10: усечённый PNG — не успех)
+  const complete = magic && buf.length >= 33 && buf.subarray(buf.length - 8, buf.length - 4).toString("latin1") === "IEND";
+  if (!magic || buf.length < 24) return { magic, complete, width: null, height: null };
   // IHDR: 8 байт подпись + 4 длина + 4 "IHDR", затем width/height big-endian
-  if (buf.subarray(12, 16).toString("latin1") !== "IHDR") return { magic, width: null, height: null };
-  return { magic, width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  if (buf.subarray(12, 16).toString("latin1") !== "IHDR") return { magic, complete, width: null, height: null };
+  return { magic, complete, width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
 }
 
 /**
@@ -127,27 +167,119 @@ export function pngInfo(buf: Buffer): { magic: boolean; width: number | null; he
  * (~/.remplanner-mcp/exports, рядом с plans/renders; та же политика B3/B4,
  * src/paths-root.ts); по умолчанию <object_id>-<дата>.<ext> в корне exports.
  * Расширение должно совпадать с форматом; .., ~/…, symlink — отказ.
+ *
+ * Ревью 436 №3: и умолчательное имя, и явный путь проходят через
+ * resolveRootedPath — проверка границы (symlink корня, .., realpath) до любых
+ * mkdir/chmod; realpath корня учитывает symlink каталога состояния (216 №11).
  */
 export function resolveExportPath(input: string | undefined, ext: "pdf" | "png", objectId: string): { absolute: string; relative: string; realRoot: string } {
   if (input === undefined || input.trim() === "") {
-    ensurePrivateDir(EXPORTS_DIR);
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    return { absolute: join(EXPORTS_DIR, `${sanitize(objectId)}-${stamp}.${ext}`), relative: `${sanitize(objectId)}-${stamp}.${ext}`, realRoot: EXPORTS_DIR };
+    // имя по умолчанию — через ту же проверку границы, что и явный путь
+    return resolveRootedPath(`${sanitize(objectId)}-${stamp}.${ext}`, EXPORTS_DIR, { ext: `.${ext}`, label: "exports" });
   }
-  // resolveRootedPath сам создаёт корень (0700) и проверяет symlink/.. (как plans)
-  const resolved = resolveRootedPath(input, EXPORTS_DIR, { ext: `.${ext}`, label: "exports" });
-  return { absolute: resolved.absolute, relative: resolved.relative, realRoot: resolved.realRoot };
+  // resolveRootedPath сам проверяет symlink/.. (как plans)
+  return resolveRootedPath(input, EXPORTS_DIR, { ext: `.${ext}`, label: "exports" });
 }
 
-type PrinterSetup = {
-  hasPrinter: boolean;
-  hasProject: boolean;
-  isEmpty: boolean;
-};
+// ---------- ревью 436 №1: профильные сущности рабочей модели ----------
 
-/** Предполёт: $Printer есть, проект не пуст (бандл: on() при пустом проекте
- *  только показывает warning — download не будет, отказываемся сразу). */
-async function printerPreflight(page: Page): Promise<void> {
+/** Предметы воды старого фонда (бандл: класс Pipe, waterspots; отображаются на
+ *  листе water по специальным правилам независимо от props.plan). */
+const WATER_OLD_FUND_ITEMS: readonly string[] = [
+  "water",
+  "ceiling_water",
+  "water_column_cold",
+  "water_column_hot",
+  "drainage_column",
+];
+
+/**
+ * Ревью 436 №1: листы, которые редакторская эвристика (getPlans_Current)
+ * НЕ помечает, хотя профильное оборудование на них рисуется (правила
+ * отображения предметов в бандле, isAvailable/getDisplayStyle):
+ * - недемонтированный radiator_old рисуется на radiators (и a/c/projections),
+ *   но ITEMS-правило getPlans_Current смотрит только props.plan/plan_parent —
+ *   у предметов старого фонда там только «a»;
+ * - water/water_column_cold/hot, ceiling_water, drainage_column рисуются на water.
+ * Явный выбор sheets не дополняется (пользователь перечислил листы сам).
+ */
+export function extraSheetsForOldFund(model: Record<string, unknown> | undefined | null): string[] {
+  if (!model || typeof model !== "object") return [];
+  const items = model["items"] as Record<string, { props?: { name?: string; demount?: number } }> | undefined;
+  if (!items || typeof items !== "object") return [];
+  const out = new Set<string>();
+  for (const item of Object.values(items)) {
+    const name = item?.props?.name;
+    if (!name) continue;
+    if (name === "radiator_old") {
+      // демонтированный радиатор рисуется только на листе демонтажа (b) —
+      // его штатная эвристика уже включает по props.demount
+      if (item.props?.demount !== 1) out.add("radiators");
+    } else if (WATER_OLD_FUND_ITEMS.includes(name)) {
+      out.add("water");
+    }
+  }
+  return [...out];
+}
+
+/** Развёртки есть, если хоть у одной комнаты заполнена раскладка edges_prs
+ *  (ROOMS2[id].edges_prs — ревью 436 №5 «наличие данных при умолчании»). */
+function hasProjectionsData(model: Record<string, unknown> | undefined | null): boolean {
+  if (!model || typeof model !== "object") return false;
+  const rooms2 = model["rooms2"] as Record<string, { edges_prs?: unknown[] }> | undefined;
+  if (!rooms2 || typeof rooms2 !== "object") return false;
+  return Object.values(rooms2).some((r) => Array.isArray(r?.edges_prs) && r.edges_prs.length > 0);
+}
+
+// ---------- ревью 436 №7: эксклюзивный доступ к странице ----------
+
+/**
+ * Мьютекс на страницу (ревью 436 №7): обёртка server/toolkit.ts не сериализует
+ * вызовы, два одновременных экспорта на одной странице делили бы один download.
+ * Операция получает эксклюзивный доступ: следующая ждёт завершения (включая
+ * таймаут и восстановление настроек). Эпоха растёт при каждом СТАРТЕ операции —
+ * предикат waitForEvent привязывает download к своей операции: позднее событие
+ * после таймаута не попадает в повторный вызов (изоляция незавершённой
+ * операции до повторного использования страницы).
+ */
+const pageOps = new WeakMap<object, { last: Promise<void>; epoch: number }>();
+
+async function exclusivePage<T>(page: Page, op: (epoch: number) => Promise<T>): Promise<T> {
+  const st = pageOps.get(page) ?? { last: Promise.resolve(), epoch: 0 };
+  pageOps.set(page, st);
+  const prev = st.last;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  st.last = gate;
+  await prev.catch(() => {});
+  const epoch = ++st.epoch;
+  try {
+    return await op(epoch);
+  } finally {
+    release();
+  }
+}
+
+// ---------- ревью 436 №4: снимок/восстановление настроек $Printer ----------
+
+/** Поля $Printer, которые трогают обработчик PDF и $Printer.png() (класс
+ *  Printer, бандл 769; сохранённые настройки пользователя живут на странице
+ *  между вызовами — save_print_settings). */
+const PRINTER_STATE_FIELDS = [
+  "orientation", "address", "author", "cover", "coverTitle", "coverTitleFontSize", "year", "titles",
+  "hideLegends", "allPlans", "checkedPages", "projections", "splitCables", "printEmptyPage",
+  "commonScale", "scaleByTerritories", "scaleByComments", "scaleByRulers", "scaleByOuterItems",
+  "scaleByFigures", "scaleByPictures", "fontScale", "fontSize", "dx", "dy", "drawingParams",
+] as const;
+
+type PrinterSetup = { hasPrinter: boolean; hasProject: boolean; isEmpty: boolean };
+
+/** Предполёт: $Printer есть и проект открыт (модель страницы отвечает). Гард
+ *  пустого проекта — отдельно, только для PDF (ревью 436 minor 11: у
+ *  $Printer.png() такого гарда в бандле нет, PNG листа с предметом без стен
+ *  и колонн — корректный экспорт). */
+async function printerPreflight(page: Page, kind: "pdf" | "png"): Promise<void> {
   const state = await page.evaluate((): PrinterSetup => {
     const w = window as unknown as {
       $Printer?: unknown;
@@ -169,8 +301,8 @@ async function printerPreflight(page: Page): Promise<void> {
       hint: "прогоните npm run test:contract и сверьте бандл (проба 430d, отчёт 430 п.2)",
     });
   }
-  if (state.isEmpty) {
-    throw new McpError("INVALID_ARGUMENT", "проект пуст (нет стен и колонн) — редактор не строит PDF/PNG", {
+  if (kind === "pdf" && state.isEmpty) {
+    throw new McpError("INVALID_ARGUMENT", "проект пуст (нет стен и колонн) — редактор не строит PDF ($Printer.on() показывает warning без download)", {
       hint: "добавьте стены (wall_add/room_add_rect) и повторите экспорт",
     });
   }
@@ -191,7 +323,10 @@ async function pdfNetStats(page: Page): Promise<{ pdf_file_api: number; pdf_down
   }
 }
 
-/** $Printer.off() — вернуть редактор из режима печати при неудаче экспорта. */
+/** $Printer.off() — вернуть редактор из режима печати (бандл: off() вызывает
+ *  $Project.setPlanName(cache.plan), снимает printMode, рисует заново).
+ *  Только для PDF: png() сам возвращает viewbox/слои и off() не вызывает,
+ *  cache.plan после png() не установлен. */
 async function printerOff(page: Page): Promise<void> {
   await page.evaluate(() => {
     const P = (window as unknown as { $Printer?: { off?: () => void } }).$Printer;
@@ -199,13 +334,118 @@ async function printerOff(page: Page): Promise<void> {
   }).catch(() => {});
 }
 
+/** Снимок настроек $Printer (до операции) — JSON-сериализуемые поля. */
+async function snapshotPrinter(page: Page): Promise<Record<string, unknown> | null> {
+  return page.evaluate((fields: string[]) => {
+    const P = (window as unknown as { $Printer?: Record<string, unknown> }).$Printer;
+    if (!P) return null;
+    const snap: Record<string, unknown> = {};
+    for (const f of fields) {
+      const v = P[f];
+      try { snap[f] = v === undefined ? undefined : JSON.parse(JSON.stringify(v)); } catch { snap[f] = undefined; }
+    }
+    return snap;
+  }, [...PRINTER_STATE_FIELDS]).catch(() => null);
+}
+
+/** Восстановление настроек $Printer после операции (ревью 436 №4: png() ставит
+ *  hideLegends=1 и масштабирование, PDF — ориентацию/обложку; без
+ *  восстановления настройки протекают в следующий заказ). */
+async function restorePrinter(page: Page, snap: Record<string, unknown> | null): Promise<void> {
+  if (snap === null) return;
+  await page.evaluate((arg: { fields: string[]; snap: Record<string, unknown> }) => {
+    const P = (window as unknown as { $Printer?: Record<string, unknown> }).$Printer;
+    if (!P) return;
+    for (const f of arg.fields) {
+      try { P[f] = arg.snap[f]; } catch { /* поле только для чтения — не критично */ }
+    }
+  }, { fields: [...PRINTER_STATE_FIELDS], snap }).catch(() => {});
+}
+
+/** Активный лист страницы (глобальная переменная plan бандла — в «новых»
+ *  именах: a, water, plaster, …). */
+async function activePlan(page: Page): Promise<string | null> {
+  return page.evaluate(() => {
+    const p = (window as unknown as { plan?: unknown }).plan;
+    return p === undefined ? null : String(p);
+  }).catch(() => null);
+}
+
 /**
- * Экспорт PDF-альбома через $Printer (page.evaluate; механика 430d):
- * настройка планов (allPlans/checkedPages), опций (orientation/cover/author/
- * hideLegends), $Printer.on(), ожидание события download (saveAs редактора),
- * сохранение в каталог exports (0700/0600, атомарная запись — fs-safe).
+ * №7: изоляция незавершённой операции после таймаута. off() сбрасывает поля,
+ * но не отменяет запланированные таймеры/XHR/callback с saveAs бандла; опоздавший
+ * download потребляется в окне isolateMs и отменяется — в следующий вызов
+ * (подписанный позже) он попасть не может. Событие позже окна остаётся
+ * непотреблённым (ограничение корреляции download у Playwright — в отчёте 437).
  */
-export async function exportEditorPdf(page: Page, args: ExportPdfArgs, objectId: string): Promise<ExportFileResult> {
+async function isolateLateDownload(page: Page, ms: number): Promise<void> {
+  if (ms <= 0) return;
+  const late = await page.waitForEvent("download", { timeout: ms }).catch(() => null);
+  if (late !== null) await late.cancel().catch(() => {});
+}
+
+/** Ожидание активного листа после переключения (change_group выполняется по
+ *  клику; план и слои переключает штатный код редактора). */
+async function waitActivePlan(page: Page, expected: string, ms: number): Promise<string | null> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const cur = await activePlan(page);
+    if (cur === expected) return cur;
+    if (Date.now() > deadline) return cur;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+}
+
+// ---------- ревью 436 minor 8: снимок редактируемых данных страницы ----------
+
+/**
+ * Ревью 436 minor 8: канонический снимок редактируемых данных СТРАНИЦЫ вокруг
+ * печати (счётчики коллекций редактора, координаты/план/демонтаж стен, props
+ * предметов). Вызывается обработчиком до запуска экспорта и после получения
+ * download; расхождение — страница менялась во время операции, файл не
+ * публикуется. Текущий лист (window.plan) в снимок не входит: его переключает
+ * сама операция PNG. Граница снимка: скалярные поля перечисленных коллекций;
+ * изменения служебных кэшей (рамки развёрток pc) не отслеживаются.
+ */
+export function pageEditDigestInPage(): string {
+  const w = window as unknown as Record<string, unknown>;
+  const j = (x: unknown): string => { try { return JSON.stringify(x) ?? ""; } catch { return "?"; } };
+  const mapLike = (v: unknown): Record<string, Record<string, unknown>> =>
+    v && typeof v === "object" ? (v as Record<string, Record<string, unknown>>) : {};
+  const countLike = (v: unknown): number => {
+    if (!v || typeof v !== "object") return -1;
+    const o = v as { length?: unknown };
+    return typeof o.length === "function" ? (o.length as () => number)() : Object.keys(v as object).length;
+  };
+  // стены: координаты/глубина/план/демонтаж без ссылок link (циклические)
+  const walls = Object.values(mapLike(w["WALLS"])).map((x) => {
+    const p1 = x["p1"] as { x?: number; y?: number } | undefined;
+    const p2 = x["p2"] as { x?: number; y?: number } | undefined;
+    return [x["id"], p1?.x, p1?.y, p2?.x, p2?.y, x["depth"], x["plan"], x["demount"], Object.keys((x["sectors"] ?? {}) as object).length].join(",");
+  }).sort().join("|");
+  // предметы: props целиком (каталог, позиции, план, демонтаж)
+  const items = Object.values(mapLike(w["ITEMS"])).map((x) => [x["id"], j(x["props"])].join(":")).sort().join("|");
+  const counts: string[] = [];
+  for (const k of ["PILLARS", "RIGELS", "ROOMS2", "COMMENTS", "FREE_LINES", "THICK_LINES", "FREE_FIGURES", "PICTURES", "RULERS", "PIPES", "PIPES_HEAT", "PIPES_GAS", "CABLES", "CABLES_SOCKET", "SHIELDS", "PIPES_VENTILATION", "PIPES_CONDITIONER", "CABLES_CONDITIONER", "WARM_FLOORS", "CABLES_WARM_FLOOR", "PIPES_WARM_FLOOR", "ZONE_DELIMITERS", "LEVEL_HOLES"]) {
+    counts.push(`${k}=${countLike(w[k])}`);
+  }
+  return JSON.stringify({ walls, items, counts: counts.join(",") });
+}
+
+// ---------- экспорт PDF ----------
+
+/**
+ * Экспорт PDF-альбома через $Printer (page.evaluate; механика 430d).
+ * Файл НЕ пишется — возвращается ExportPrepared; публикация на диске —
+ * publishExport после проверок модели/страницы (ревью 436 minor 8).
+ * opts.model — рабочая модель MCP для дополнения умолчания листов (№1).
+ */
+export async function exportEditorPdf(
+  page: Page,
+  args: ExportPdfArgs,
+  objectId: string,
+  opts: { model?: Record<string, unknown> } = {},
+): Promise<ExportPrepared> {
   // 1. Аргументы — до редактора.
   const sheets = args.sheets;
   if (sheets !== undefined && sheets.length === 0) {
@@ -231,162 +471,255 @@ export async function exportEditorPdf(page: Page, args: ExportPdfArgs, objectId:
   const title = args.cover?.title !== undefined ? assertSafeEditorString(args.cover.title, "cover.title") : undefined;
   const author = args.cover?.author !== undefined ? assertSafeEditorString(args.cover.author, "cover.author") : undefined;
   const dest = resolveExportPath(args.out_path, "pdf", objectId);
-
-  // 2. Редактор готов? (редактор открывает ensureEditor — здесь только preflight)
-  await printerPreflight(page);
   const timeoutMs = args.timeoutMs ?? PDF_DOWNLOAD_TIMEOUT_MS;
 
-  // 3→4. Сначала подписка на download (событие не теряется), затем настройка
-  //      $Printer и запуск on(); выбор листов читается из plansFinal (on()
-  //      сбрасывает print и заполняет заново — бандл 430d).
-  const dlPromise: Promise<Download | null> = page.waitForEvent("download", { timeout: timeoutMs }).catch(() => null);
-  let setup: { checkedPages: unknown; selected: string[] };
-  try {
-    setup = await page.evaluate((a: { requested: string[] | null; orientation: "p" | "l"; title: string | null; author: string | null; legends: boolean | null }) => {
-      const P = (window as unknown as { $Printer: Record<string, unknown> & { plans: { n: number; sys: string; print: boolean }[]; on: () => void } }).$Printer;
-      P.orientation = a.orientation;
-      if (a.author !== null) P.author = a.author;
-      if (a.title !== null) {
-        P.coverTitle = a.title;
-        // титул рисуется только на обложке (addDocCover при this.cover) —
-        // без выбора шаблона в диалоге ставим первый (бандл: pdf_cover_1.svg)
-        if (!P.cover) P.cover = "pdf_cover_1.svg";
-      }
-      if (a.legends !== null) P.hideLegends = a.legends ? 0 : 1;
-      P.allPlans = a.requested === null ? 1 : 0;
-      if (a.requested === null) {
-        P.checkedPages = [0];
-      } else {
-        const numbers: number[] = [];
-        for (const key of a.requested) {
-          const plan = P.plans.find((p) => p.sys === key);
-          if (plan) numbers.push(plan.n);
+  // 2→5. Эксклюзивный доступ к странице на всю операцию (№7).
+  return exclusivePage(page, async (epoch) => {
+    // preflight: PDF держит гард пустого проекта (minor 11)
+    await printerPreflight(page, "pdf");
+
+    // №4: снимок настроек до любых изменений; восстановление — в finally
+    const snap = await snapshotPrinter(page);
+    // подписка на download ДО on() (событие не теряется); предикат эпохи
+    // изолирует поздние события после таймаута (№7)
+    const dlPromise: Promise<Download | null> = page.waitForEvent("download", {
+      timeout: timeoutMs,
+      predicate: () => pageOps.get(page)?.epoch === epoch,
+    }).catch(() => null);
+    try {
+      // №1/№4/№5: один evaluate — явные умолчания, выбор листов, флаг
+      // развёрток, затем единственный on() (он запускает цикл рендера)
+      const setup = await page.evaluate((a: {
+        requested: string[] | null;
+        extra: string[];
+        projections: number;
+        orientation: "p" | "l";
+        title: string | null;
+        author: string | null;
+        legends: boolean | null;
+      }) => {
+        const P = (window as unknown as {
+          $Printer: Record<string, unknown> & {
+            plans: { n: number; sys: string; print: boolean; is_custom_plan?: boolean }[];
+            on: () => void;
+            getPlans_Current?: () => void;
+          };
+        }).$Printer;
+        // №4: явные умолчания (конструктор Printer) — настройки предыдущего
+        // заказа и сохранённые настройки пользователя не протекают
+        const defaults: Record<string, unknown> = {
+          orientation: "p", address: "", author: "", cover: "", coverTitle: "", coverTitleFontSize: 72,
+          titles: {}, hideLegends: 0, projections: 0, splitCables: false, printEmptyPage: 0,
+          commonScale: 0, scaleByTerritories: 0, scaleByComments: 0, scaleByRulers: 0,
+          scaleByOuterItems: 0, scaleByFigures: 0, scaleByPictures: 0, fontScale: "auto",
+          fontSize: "auto", dx: 0, dy: 0,
+        };
+        for (const k of Object.keys(defaults)) P[k] = defaults[k];
+        P.orientation = a.orientation;
+        P.author = a.author ?? "";
+        if (a.title !== null || a.author !== null) {
+          // обложка рисуется только при this.cover (addDocCover); пустой титул
+          // подставляется бандлом (l10n «Альбом чертежей»)
+          P.cover = "pdf_cover_1.svg";
+          P.coverTitle = a.title ?? "";
         }
-        P.checkedPages = numbers;
+        if (a.legends !== null) P.hideLegends = a.legends ? 0 : 1;
+        P.projections = a.projections;
+        if (a.requested === null) {
+          // №1: эвристика редактора по текущей модели страницы (вызов метода
+          // напрямую — без on(), чтобы не запускать рендер)
+          P.plans.forEach((p) => { p.print = false; });
+          if (typeof P.getPlans_Current === "function") P.getPlans_Current();
+          const editorPicked = P.plans.filter((p) => p.print).map((p) => p.sys);
+          const union = [...new Set([...editorPicked, ...a.extra])];
+          const numbers: number[] = [];
+          for (const key of union) {
+            const plan = P.plans.find((p) => p.sys === key);
+            if (plan && !numbers.includes(plan.n)) numbers.push(plan.n);
+          }
+          // №1: итоговые номера передаются явно (allPlans=0)
+          P.allPlans = 0;
+          P.checkedPages = numbers;
+        } else {
+          const numbers: number[] = [];
+          for (const key of a.requested) {
+            const plan = P.plans.find((p) => p.sys === key);
+            if (plan) numbers.push(plan.n);
+          }
+          P.allPlans = 0;
+          P.checkedPages = numbers;
+        }
+        P.on();
+        const selected = (P.plansFinal as { sys: string; print: boolean }[] | undefined ?? [])
+          .filter((p) => p.print)
+          .map((p) => p.sys);
+        return { checkedPages: P.checkedPages, selected, projections: P.projections };
+      }, {
+        requested,
+        extra: requested === null ? extraSheetsForOldFund(opts.model) : [],
+        projections: requested === null
+          ? (hasProjectionsData(opts.model) ? 1 : 0) // №5: наличие данных при умолчании
+          : (requested.includes("projections") ? 1 : 0), // №5: явный выбор
+        orientation: args.orientation ?? "p",
+        title: title ?? null,
+        author: author ?? null,
+        legends: args.legends ?? null,
+      });
+
+      const download = await dlPromise;
+      if (download === null) {
+        const net = await pdfNetStats(page);
+        await isolateLateDownload(page, args.isolateMs ?? 15_000);
+        throw new McpError("TIMEOUT", `редактор не отдал PDF за ${Math.round(timeoutMs / 1000)} с (download не получен)`, {
+          hint: "повторите; при повторении проверьте, что проект открыт (project_open) и страница редактора активна; " +
+            "прогон 430c показал: 0 запросов pdf_file_api = выбор листов не сработал",
+          details: { checked_pages: setup.checkedPages, sheets: setup.selected, net, timeout_ms: timeoutMs },
+        });
       }
-      P.on();
-      const selected = (P.plansFinal as { sys: string; print: boolean }[] | undefined ?? [])
-        .filter((p) => p.print)
-        .map((p) => p.sys);
-      return { checkedPages: P.checkedPages, selected };
-    }, { requested, orientation: args.orientation ?? "p", title: title ?? null, author: author ?? null, legends: args.legends ?? null });
-  } catch (e) {
-    await printerOff(page);
-    throw new McpError("SITE_ERROR", `запуск экспорта не удался: ${String((e as Error).message).slice(0, 200)}`);
-  }
 
-  // 4. Ожидание download (saveAs редактора после pdf_download/merge).
-  const download = await dlPromise;
-  if (download === null) {
-    await printerOff(page);
-    const net = await pdfNetStats(page);
-    throw new McpError("TIMEOUT", `редактор не отдал PDF за ${Math.round(timeoutMs / 1000)} с (download не получен)`, {
-      hint: "повторите; при повторении проверьте, что проект открыт (project_open) и страница редактора активна; " +
-        "прогон 430c показал: 0 запросов pdf_file_api = выбор листов не сработал",
-      details: { checked_pages: setup.checkedPages, sheets: setup.selected, net, timeout_ms: timeoutMs },
-    });
-  }
-
-  // 5. Запись в каталог exports (B3/B4: 0700/0600, атомарно, без symlink).
-  let buf: Buffer;
-  try {
-    const tmp = await download.path();
-    buf = readFileSync(tmp);
-  } catch (e) {
-    throw new McpError("SITE_ERROR", `файл download не читается: ${String((e as Error).message).slice(0, 200)}`);
-  }
-  if (!pdfMagic(buf)) {
-    throw new McpError("SITE_ERROR", "полученный файл не похож на PDF (сигнатура %PDF- отсутствует)", {
-      details: { bytes: buf.length, suggested_filename: download.suggestedFilename() },
-    });
-  }
-  ensurePrivateDir(dirname(dest.absolute));
-  try {
-    // ревью 214 №3 (TOCTOU): повторная проверка корня до mkdir/chmod и записи
-    assertRootedDirStillInside(dest, "exports");
-    // подкаталоги внутри корня exports создаются (0700)
-    ensurePrivateDir(dirname(dest.absolute));
-    assertRootedDirStillInside(dest, "exports");
-    writePrivateFile(dest.absolute, buf);
-  } catch (e) {
-    if (e instanceof McpError) throw e;
-    throw planFileError(e, dest.relative, "export");
-  }
-  const pages = pdfPageCount(buf);
-  return {
-    path: dest.absolute,
-    relative: dest.relative,
-    bytes: buf.length,
-    pages,
-    sheets: setup.selected.length > 0 ? setup.selected : (requested ?? []),
-    suggested_filename: download.suggestedFilename(),
-  };
+      let buf: Buffer;
+      try {
+        const tmp = await download.path();
+        buf = readFileSync(tmp);
+      } catch (e) {
+        throw new McpError("SITE_ERROR", `файл download не читается: ${String((e as Error).message).slice(0, 200)}`);
+      }
+      if (!pdfMagic(buf)) {
+        throw new McpError("SITE_ERROR", "полученный файл не похож на PDF (сигнатура %PDF- отсутствует)", {
+          details: { bytes: buf.length, suggested_filename: download.suggestedFilename() },
+        });
+      }
+      return {
+        dest,
+        buffer: buf,
+        pages: pdfPageCount(buf),
+        sheets: setup.selected.length > 0 ? setup.selected : (requested ?? []),
+        suggested_filename: download.suggestedFilename(),
+      };
+    } finally {
+      // №4/№7: возврат редактора из режима печати и восстановление настроек —
+      // при любом исходе (успех, отказ, таймаут)
+      await printerOff(page);
+      await restorePrinter(page, snap);
+    }
+  });
 }
 
+// ---------- экспорт PNG ----------
+
 /**
- * Экспорт PNG листа через $Printer.png() (клиентский, на сервер не пишет):
- * переключение листа (как render_plan), png(), ожидание download, запись в
- * каталог exports.
+ * Экспорт PNG листа через $Printer.png() (клиентский, на сервер не пишет).
+ * Файл НЕ пишется — publishExport после проверок (minor 8).
  */
-export async function exportEditorPng(page: Page, args: ExportPngArgs, objectId: string): Promise<ExportFileResult> {
+export async function exportEditorPng(page: Page, args: ExportPngArgs, objectId: string): Promise<ExportPrepared> {
   const dest = resolveExportPath(args.out_path, "png", objectId);
-  await printerPreflight(page);
   const timeoutMs = args.timeoutMs ?? PNG_TIMEOUT_MS;
 
-  // лист: переключение до png() — редактор рисует текущий план
-  let sheetKey: string | null = null;
-  if (args.sheet !== undefined) {
-    if (!PRINTER_SHEET_KEYS.includes(args.sheet)) {
-      throw new McpError("INVALID_ARGUMENT", `неизвестный лист: ${args.sheet}`, {
-        hint: "ключи — из $Printer.plans бандла; полный список в details.valid_sheets",
-        details: { valid_sheets: PRINTER_SHEET_KEYS },
-      });
-    }
-    const done = await page.evaluate(switchSheetInPage, args.sheet).catch(() => null);
-    if (done === null) {
-      throw new McpError("INVALID_ARGUMENT", `лист плана «${args.sheet}» не найден в навигации редактора`);
-    }
-    sheetKey = args.sheet;
-  }
+  return exclusivePage(page, async (epoch) => {
+    // preflight БЕЗ гарда пустого проекта (minor 11: png() его не имеет)
+    await printerPreflight(page, "png");
 
-  const dlPromise: Promise<Download | null> = page.waitForEvent("download", { timeout: timeoutMs }).catch(() => null);
-  try {
-    await page.evaluate(() => {
-      const P = (window as unknown as { $Printer?: { png?: () => void } }).$Printer;
-      P?.png?.();
-    });
-  } catch (e) {
-    await printerOff(page);
-    throw new McpError("SITE_ERROR", `запуск экспорта PNG не удался: ${String((e as Error).message).slice(0, 200)}`);
-  }
-  const download = await dlPromise;
-  if (download === null) {
-    await printerOff(page);
-    throw new McpError("TIMEOUT", `редактор не отдал PNG за ${Math.round(timeoutMs / 1000)} с (download не получен)`, {
-      hint: "повторите; проверьте, что страница редактора активна и не показывает модальное окно",
-      details: { sheet: sheetKey, timeout_ms: timeoutMs },
-    });
-  }
+    const snap = await snapshotPrinter(page);
+    // подписка до запуска png(); предикат эпохи (№7)
+    const dlPromise: Promise<Download | null> = page.waitForEvent("download", {
+      timeout: timeoutMs,
+      predicate: () => pageOps.get(page)?.epoch === epoch,
+    }).catch(() => null);
+    try {
+      // лист: переключение до png() — редактор рисует текущий план.
+      // №6: навигация страницы использует СТАРЫЕ имена листов (switchSheetInPage
+      // учитывает getOldPlanName бандла).
+      let sheetKey: string | null = null;
+      if (args.sheet !== undefined) {
+        if (!PRINTER_SHEET_KEYS.includes(args.sheet)) {
+          throw new McpError("INVALID_ARGUMENT", `неизвестный лист: ${args.sheet}`, {
+            hint: "ключи — из $Printer.plans бандла; полный список в details.valid_sheets",
+            details: { valid_sheets: PRINTER_SHEET_KEYS },
+          });
+        }
+        const done = await page.evaluate(switchSheetInPage, args.sheet).catch(() => null);
+        if (done === null) {
+          throw new McpError("INVALID_ARGUMENT", `лист плана «${args.sheet}» не найден в навигации редактора`);
+        }
+        // №6: сверка активного листа после штатного переключения
+        const cur = await waitActivePlan(page, args.sheet, 5000);
+        if (cur !== args.sheet) {
+          throw new McpError("SITE_ERROR", `редактор не переключился на лист «${args.sheet}» (активный: ${cur ?? "неизвестен"})`, {
+            hint: "повторите; при повторении сверьте бандл (getOldPlanName) и навигацию страницы",
+          });
+        }
+        sheetKey = args.sheet;
+      } else {
+        // minor 10: без sheet отвечаем фактическим активным листом
+        sheetKey = await activePlan(page);
+      }
 
-  let buf: Buffer;
+      try {
+        await page.evaluate(() => {
+          const P = (window as unknown as { $Printer?: { png?: () => void } }).$Printer;
+          P?.png?.();
+        });
+      } catch (e) {
+        throw new McpError("SITE_ERROR", `запуск экспорта PNG не удался: ${String((e as Error).message).slice(0, 200)}`);
+      }
+      const download = await dlPromise;
+      if (download === null) {
+        await isolateLateDownload(page, args.isolateMs ?? 15_000);
+        throw new McpError("TIMEOUT", `редактор не отдал PNG за ${Math.round(timeoutMs / 1000)} с (download не получен)`, {
+          hint: "повторите; проверьте, что страница редактора активна и не показывает модальное окно",
+          details: { sheet: sheetKey, timeout_ms: timeoutMs },
+        });
+      }
+
+      let buf: Buffer;
+      try {
+        const tmp = await download.path();
+        buf = readFileSync(tmp);
+      } catch (e) {
+        throw new McpError("SITE_ERROR", `файл download не читается: ${String((e as Error).message).slice(0, 200)}`);
+      }
+      // minor 10: усечённый PNG — отказ (сигнатура + IHDR + размеры + IEND)
+      const info = pngInfo(buf);
+      if (!info.magic || info.width === null || info.width <= 0 || info.height === null || info.height <= 0 || !info.complete) {
+        throw new McpError("SITE_ERROR", "полученный файл не похож на целый PNG (сигнатура/IHDR/размеры/IEND)", {
+          details: { bytes: buf.length, suggested_filename: download.suggestedFilename() },
+        });
+      }
+      return {
+        dest,
+        buffer: buf,
+        pages: null,
+        sheets: sheetKey !== null ? [sheetKey] : [],
+        png: { width: info.width, height: info.height },
+        suggested_filename: download.suggestedFilename(),
+      };
+    } finally {
+      // №4: png() сам возвращает viewbox/слои, но hideLegends/scaleBy*/fontScale
+      // остаётся изменённым — восстанавливаем настройки (off() не зовём:
+      // cache.plan не установлен, setPlanName(undefined) сломал бы лист)
+      await restorePrinter(page, snap);
+    }
+  });
+}
+
+// ---------- единая публикация результата (minor 8) ----------
+
+/**
+ * Единая точка записи файла экспорта (ревью 436 minor 8 и «Что упростить»):
+ * повторная проверка корня ДО первого изменения файловой системы (№3 — никаких
+ * mkdir/chmod до проверки границы), затем mkdir подкаталога (0700), повторная
+ * проверка и атомарная запись (0600, B3/B4). Вызывается обработчиком ПОСЛЕ
+ * проверок модели (sig рабочей копии) и страницы (pageEditDigest).
+ */
+export function publishExport(prepared: ExportPrepared): ExportFileResult {
+  const dest = prepared.dest;
   try {
-    const tmp = await download.path();
-    buf = readFileSync(tmp);
-  } catch (e) {
-    throw new McpError("SITE_ERROR", `файл download не читается: ${String((e as Error).message).slice(0, 200)}`);
-  }
-  const info = pngInfo(buf);
-  if (!info.magic) {
-    throw new McpError("SITE_ERROR", "полученный файл не похож на PNG (сигнатура \\x89PNG отсутствует)", {
-      details: { bytes: buf.length, suggested_filename: download.suggestedFilename() },
-    });
-  }
-  ensurePrivateDir(dirname(dest.absolute));
-  try {
+    // ревью 214 №3 (TOCTOU): повторная проверка корня до mkdir/chmod и записи;
+    // ревью 436 №3: проверка идёт ПЕРЕД созданием каталога назначения
     assertRootedDirStillInside(dest, "exports");
     ensurePrivateDir(dirname(dest.absolute));
     assertRootedDirStillInside(dest, "exports");
-    writePrivateFile(dest.absolute, buf);
+    writePrivateFile(dest.absolute, prepared.buffer);
   } catch (e) {
     if (e instanceof McpError) throw e;
     throw planFileError(e, dest.relative, "export");
@@ -394,10 +727,10 @@ export async function exportEditorPng(page: Page, args: ExportPngArgs, objectId:
   return {
     path: dest.absolute,
     relative: dest.relative,
-    bytes: buf.length,
-    pages: null,
-    sheets: sheetKey !== null ? [sheetKey] : [],
-    png: { width: info.width, height: info.height },
-    suggested_filename: download.suggestedFilename(),
+    bytes: prepared.buffer.length,
+    pages: prepared.pages,
+    sheets: prepared.sheets,
+    ...(prepared.png !== undefined ? { png: prepared.png } : {}),
+    suggested_filename: prepared.suggested_filename,
   };
 }

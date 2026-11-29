@@ -782,22 +782,55 @@ export async function renderPlan(page: Page, options: RenderOptions): Promise<Bu
 }
 
 /**
+ * Соответствие имён листов $Printer (новые имена) и навигации страницы (старые
+ * имена, атрибут data-plan): $Project.getOldPlanName бандла 429 —
+ * {a:"init",b:"break_walls",c:"create_walls",water:"waterplan",
+ * plaster:"shtukaturka",floor_cap:"styazhka"}, прочие имена совпадают.
+ */
+export const OLD_PLAN_NAMES: Readonly<Record<string, string>> = Object.freeze({
+  a: "init",
+  b: "break_walls",
+  c: "create_walls",
+  water: "waterplan",
+  plaster: "shtukaturka",
+  floor_cap: "styazhka",
+});
+
+/**
  * Тело переключения листа — единственная реализация (ревью v0.1.1 №6), исполняется
- * через page.evaluate. Клик по навигации (.groups_navi_item.plan_<имя>) — путь
- * пользователя: он включает видимость слоёв листа (живая проба 17: после
- * $Project.setPlanName("furniture") предметы остаются display:none, после клика
- * по навигации — рисуются). setPlanName — запасной путь, когда навигации нет.
+ * через page.evaluate. Клик по навигации (.groups_navi_item, атрибут data-plan со
+ * СТАРЫМ именем листа) — путь пользователя: он включает видимость слоёв листа
+ * (живая проба 17: после $Project.setPlanName("furniture") предметы остаются
+ * display:none, после клика по навигации — рисуются). setPlanName — запасной путь,
+ * когда навигации нет (ревью 436 №6: для ключей $Printer класс по новому имени
+ * не находится — сначала data-plan/класс по старому имени).
+ *
+ * ВАЖНО: функция сериализуется в страницу БЕЗ модульной области видимости —
+ * все константы (соответствие имён) объявлены внутри тела.
  */
 export function switchSheetInPage(name: string): "click" | "setPlanName" | null {
+  // Соответствие новых имён листов $Printer старым именам навигации
+  // ($Project.getOldPlanName бандла 429; прочие имена совпадают).
+  const oldNames: Record<string, string> = {
+    a: "init",
+    b: "break_walls",
+    c: "create_walls",
+    water: "waterplan",
+    plaster: "shtukaturka",
+    floor_cap: "styazhka",
+  };
   // B6 (аудит 65): имя листа не конкатенируется в CSS-селектор — перебираем
-  // элементы навигации и сравниваем ТОКЕН classList точно (classList.contains
-  // сопоставляет целый токен). Значение вида "x, #unrelated" не может добавить
-  // ветку селектора или выбрать чужой элемент; схема листа (SHEET_NAME_PATTERN)
-  // дополнительно отсекает такие значения на границе инструментов.
-  const wanted = `plan_${name}`;
+  // элементы навигации и сравниваем ТОКЕН classList и data-plan точно
+  // (classList.contains сопоставляет целый токен). Значение вида "x, #unrelated"
+  // не может добавить ветку селектора или выбрать чужой элемент; схема листа
+  // (SHEET_NAME_PATTERN) дополнительно отсекает такие значения на границе
+  // инструментов.
+  const old = oldNames[name] ?? name;
+  const wanted = `plan_${old}`;
   const items = document.querySelectorAll(".groups_navi_item");
   for (const el of items) {
-    if (el.classList.contains(wanted)) {
+    const dp = (el as HTMLElement).dataset ? (el as HTMLElement).dataset["plan"] : undefined;
+    if (dp === old || el.classList.contains(wanted)) {
       (el as HTMLElement).click();
       return "click";
     }

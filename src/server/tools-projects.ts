@@ -18,7 +18,7 @@ import {
   type ResolvedRootedPath,
 } from "../paths-root.ts";
 import { PRO_TOOL_GROUPS, assertProToolAllowed } from "./pro.ts";
-import { exportEditorPdf, exportEditorPng, PRINTER_SHEET_KEYS } from "../export.ts";
+import { exportEditorPdf, exportEditorPng, pageEditDigestInPage, PRINTER_SHEET_KEYS, publishExport } from "../export.ts";
 import { modelHash } from "../model/canonical.ts";
 import type { Page } from "playwright-core";
 
@@ -311,7 +311,8 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
     // PDF: клиентский $Printer.on() (механика пробы 430d, отчёт 430 п.2) — рендер
     // страниц SVG→jsPDF + ВРЕМЕННАЯ запись на сервер: чанки POST
     // /setup/api/planner/pdf_file_api/, затем GET pdf_download (endpoint
-    // временный; после скачивания файл на сервере не остаётся). PNG — клиентский
+    // временный; файл отправляется на сервер сайта, срок хранения НЕИЗВЕСТЕН —
+// ревью 436 minor 9). PNG — клиентский
     // $Printer.png(), на сервер не пишет. Оба — PRO (coverage §3): на тарифе
     // без PRO инструмент закрыт тарифным гейтом (код — только в pro.ts). Экспорт не меняет модель: sig до/после.
 
@@ -319,15 +320,17 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
       "Экспортировать PDF-альбом чертежей открытого проекта (для бригады). PRO-инструмент: на тарифе без PRO он недоступен (тарифный гейт). " +
         "Листы — ключи $Printer.plans редактора (a, b, c, rooms, radiators, furniture, santeh, water, sockets, light, " +
         "light_connections, warm_floor, conditioners, shield, security, ventilation, cables, floor, walls, ceiling, " +
-        "hydroisolation, isolation, plaster, floor_cap, projections); без sheets — ВСЕ НЕПУСТЫЕ листы (редактор сам " +
-        "помечает непустые). orientation: p (книжная, по умолчанию) | l (альбомная, A3). cover: {title, author} — титул " +
-        "обложки и автор (строки проверяются белым списком опасных строк — редактор вставляет их без экранирования). " +
+        "hydroisolation, isolation, plaster, floor_cap, projections); без sheets — ВСЕ НЕПУСТЫЕ листы (эвристика редактора " +
+        "дополняется профильными сущностями рабочей модели — старый фонд radiator_old/вода виден даже с props.plan={a}). " +
+        "orientation: p (книжная, по умолчанию) | l (альбомная, A3). cover: {title, author} — титул " +
+        "обложки и автор (строки проверяются белым списком опасных строк — редактор вставляет их без экранирования); " +
+        "титул или автор добавляют страницу обложки (без cover обложки нет). " +
         "legends: false — убрать легенды листов (по умолчанию как в редакторе). " +
-        "ВНИМАНИЕ: PDF рендерится клиентски, но сайт ВРЕМЕННО записывает файл на сервер (POST pdf_file_api, GET " +
-        "pdf_download) — endpoint временный, после скачивания файл на сервере не остаётся. " +
+        "ВНИМАНИЕ: PDF рендерится клиентски, но файл ОТПРАВЛЯЕТСЯ НА СЕРВЕР сайта (POST pdf_file_api, GET " +
+        "pdf_download) — endpoint временный, СРОК ХРАНЕНИЯ файла на сервере НЕИЗВЕСТЕН. " +
         "out_path — путь (.pdf) относительно каталога exports (~/.remplanner-mcp/exports, рядом с plans/renders); " +
         "абсолютный — только внутри exports; .., ~/… и symlink запрещены; по умолчанию <object_id>-<дата>.pdf в exports. " +
-        "Редактор открывается сам (если не открыт). Экспорт не сохраняет и не меняет модель. " +
+        "Редактор открывается сам и синхронизируется с текущей моделью (как перед render_plan). Экспорт не сохраняет и не меняет модель. " +
         "Ответ: {path, relative_path, bytes, pages, sheets, suggested_filename}. Таймаут download — до 6 минут: PDF " +
         "из всех листов может собираться несколько минут.",
       {
@@ -347,19 +350,32 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
       async (a) => {
         const ws = ctx.workspace();
         await proGate("project_export_pdf");
-        // экспорт не должен менять модель (sig до/после)
+        // экспорт не должен менять рабочую модель (ревизия рабочей копии — minor 8)
         const before = modelHash(ws.model);
-        const editor = await ws.ensureEditor();
-        const res = await exportEditorPdf(editorPage(editor), {
+        // №2: та же подготовка/сверка рендера, что перед render_plan, но без
+        // записи на сайт — иначе экспорт выгружает устаревшую копию страницы
+        const editor = (await ws.prepareEditor()).editor;
+        const page = editorPage(editor);
+        // minor 8: канонический снимок редактируемых данных СТРАНИЦЫ вокруг печати
+        const pageBefore = await page.evaluate(pageEditDigestInPage);
+        const prepared = await exportEditorPdf(page, {
           sheets: a["sheets"] as string[] | undefined,
           orientation: a["orientation"] as "p" | "l" | undefined,
           cover: a["cover"] as { title?: string; author?: string } | undefined,
           legends: a["legends"] as boolean | undefined,
           out_path: a["out_path"] as string | undefined,
-        }, ws.project!.objectId);
+        }, ws.project!.objectId, { model: ws.model });
+        const pageAfter = await page.evaluate(pageEditDigestInPage);
+        if (pageAfter !== pageBefore) {
+          throw new McpError("INTERNAL", "страница редактора изменилась во время экспорта — файл не отдаётся", {
+            details: { check: "page_edit_digest" },
+          });
+        }
         if (modelHash(ws.model) !== before) {
           throw new McpError("INTERNAL", "экспорт изменил рабочую модель (sig до/после расходится) — файл не отдаётся");
         }
+        // minor 8: файл публикуется ЕДИНСТВЕННОЙ точкой после всех проверок
+        const res = publishExport(prepared);
         return ok({
           path: res.path, relative_path: res.relative, bytes: res.bytes, pages: res.pages,
           sheets: res.sheets, suggested_filename: res.suggested_filename,
@@ -369,10 +385,11 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
 
     project_export_png: tool(
       "Экспортировать PNG одного листа чертежа (клиентский $Printer.png(), на сервер не пишет). PRO-инструмент: на тарифе без PRO он недоступен (тарифный гейт). " +
-        "sheet — ключ листа $Printer.plans (a, b, c, rooms, radiators, … — см. project_export_pdf); без sheet — текущий лист редактора. " +
+        "sheet — ключ листа $Printer.plans (a, b, c, rooms, radiators, … — см. project_export_pdf); без sheet — текущий лист редактора " +
+        "(в ответе sheets — фактический активный лист). " +
         "out_path — путь (.png) относительно каталога exports (~/.remplanner-mcp/exports); абсолютный — только внутри exports; " +
         ".., ~/… и symlink запрещены; по умолчанию <object_id>-<дата>.png в exports. " +
-        "Редактор открывается сам (если не открыт). Экспорт не сохраняет и не меняет модель. " +
+        "Редактор открывается сам и синхронизируется с текущей моделью (как перед render_plan). Экспорт не сохраняет и не меняет модель. " +
         "Ответ: {path, relative_path, bytes, sheets, png: {width, height}, suggested_filename}.",
       {
         sheet: z.enum(PRINTER_SHEET_KEYS as [string, ...string[]]).optional()
@@ -386,14 +403,24 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         const ws = ctx.workspace();
         await proGate("project_export_png");
         const before = modelHash(ws.model);
-        const editor = await ws.ensureEditor();
-        const res = await exportEditorPng(editorPage(editor), {
+        // №2: та же подготовка/сверка рендера, что перед render_plan
+        const editor = (await ws.prepareEditor()).editor;
+        const page = editorPage(editor);
+        const pageBefore = await page.evaluate(pageEditDigestInPage);
+        const prepared = await exportEditorPng(page, {
           sheet: a["sheet"] as string | undefined,
           out_path: a["out_path"] as string | undefined,
         }, ws.project!.objectId);
+        const pageAfter = await page.evaluate(pageEditDigestInPage);
+        if (pageAfter !== pageBefore) {
+          throw new McpError("INTERNAL", "страница редактора изменилась во время экспорта — файл не отдаётся", {
+            details: { check: "page_edit_digest" },
+          });
+        }
         if (modelHash(ws.model) !== before) {
           throw new McpError("INTERNAL", "экспорт изменил рабочую модель (sig до/после расходится) — файл не отдаётся");
         }
+        const res = publishExport(prepared);
         return ok({
           path: res.path, relative_path: res.relative, bytes: res.bytes,
           sheets: res.sheets, png: res.png, suggested_filename: res.suggested_filename,

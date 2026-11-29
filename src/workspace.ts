@@ -942,13 +942,14 @@ export class Workspace {
   }
 
   /**
-   * Рендер плана (дефект 1, отчёт 11): перед скриншотом в редактор синхронизируется
-   * ВСЯ каноническая модель workspace (стены, проёмы, предметы) — тот же
-   * restore→draw→copy, что перед сохранением. Если счётчики объектов, которые
-   * видит редактор, расходятся с моделью — RENDER_OUT_OF_SYNC, картинка не отдаётся.
-   * В ответе — ревизия: хэш модели и счётчики объектов.
+   * Ревью 436 №2: подготовка редактора перед операцией, которая должна видеть
+   * ТЕКУЩУЮ модель (рендер, экспорт PDF/PNG) — та же подготовка/сверка, что в
+   * renderPlan (счётчики, осевые отрезки стен), но без снимка и без записи на
+   * сайт. ensureEditor только открывает/возвращает страницу: после локальных
+   * правок (apply без save) страница отстаёт от рабочей модели — без этой
+   * сверки экспорт выгружает устаревшую рабочую копию.
    */
-  async renderPlan(options: RenderOptions & { dir?: string } = {}): Promise<RenderedPlan> {
+  async prepareEditor(): Promise<{ editor: EditorLike; seen: Record<string, number> }> {
     const editor = await this.ensureEditor();
     const expected = modelCounts(this.modelInternal!);
     const prepared = structuredClone(this.modelInternal!);
@@ -991,11 +992,24 @@ export class Workspace {
       if (seen[pub] !== expected[pub]) mismatch.push(`${pub}: в модели ${expected[pub]}, в редакторе ${seen[pub]}`);
     }
     if (mismatch.length > 0) {
-      throw new McpError("RENDER_OUT_OF_SYNC", `редактор показывает не текущую модель (${mismatch.join(", ")}) — картинка не отдаётся`, {
-        hint: "повторите render_plan; при повторении сверитесь с model_get и model_validate",
+      throw new McpError("RENDER_OUT_OF_SYNC", `редактор показывает не текущую модель (${mismatch.join(", ")}) — операция не выполняется`, {
+        hint: "повторите операцию; при повторении сверьтесь с model_get и model_validate",
         details: { workspace: expected, editor: seen },
       });
     }
+    return { editor, seen };
+  }
+
+  /**
+   * Рендер плана (дефект 1, отчёт 11): перед скриншотом в редактор синхронизируется
+   * ВСЯ каноническая модель workspace (стены, проёмы, предметы) — тот же
+   * restore→draw→copy, что перед сохранением. Если счётчики объектов, которые
+   * видит редактор, расходятся с моделью — RENDER_OUT_OF_SYNC, картинка не отдаётся.
+   * В ответе — ревизия: хэш модели и счётчики объектов.
+   */
+  async renderPlan(options: RenderOptions & { dir?: string } = {}): Promise<RenderedPlan> {
+    const { editor, seen } = await this.prepareEditor();
+    const expected = modelCounts(this.modelInternal!);
     const res = await renderPlanToFile(editor, {
       ...options,
       itemIds: itemIdsForSheet(this.modelInternal!, options.sheet ?? "init"),
@@ -1012,7 +1026,6 @@ export class Workspace {
     };
     return { ...res, revision };
   }
-
   /**
    * Раскладка развёрток комнаты (этап 406, room_prs_layout): oid линий
    * развёрток назначает настоящий код редактора (ROOMS2[id].createEdgesPrs()
