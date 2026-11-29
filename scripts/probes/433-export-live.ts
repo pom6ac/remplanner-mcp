@@ -1,14 +1,22 @@
-// 433: живая проба экспорта чертежей (project_export_pdf / project_export_png)
-// на dev-объекте (PRO-аккаунт, тариф pro; механика $Printer — проба 430d).
-//   Сценарий (≤ 3 прогонов):
-//     1) PDF всех листов (без sheets — все непустые, путь по умолчанию exports);
-//     2) PDF из 3 листов (sockets, water, radiators), orientation=l, cover.title/author;
-//     3) PNG листа a ($Printer.png — клиентский).
+// 437: живая проба экспорта после исправлений по ревью 436 (обновление пробы 433).
+//   Сценарии (≤ 3 прогонов, лог .orca-reports/tmp/437-<k>.log):
+//     №1) PDF всех листов БЕЗ sheets: листы по умолчанию включают профильные листы
+//         старого фонда (radiators, water — предметы с props.plan={a}); страницы == листам;
+//     №2) wall_move → СРАЗУ project_export_png без render_plan → модель СТРАНИЦЫ
+//         отражает перенос (координаты стены в window.WALLS); undo → повторный
+//         экспорт → координаты вернулись; (проверка по модели страницы, не по картинке);
+//     №4) PDF с cover.title (sheets=[a]) → страниц = листов+1; PDF без cover → страниц
+//         = листам (обложка не протекает); PNG → $Printer.hideLegends восстановлен 0;
+//         PDF с cover.author без title → страниц = листов+1 (обложка создаётся);
+//     №6) PNG листа water → window.plan === "water", активный пункт навигации
+//         data-plan="waterplan" (старые имена); PNG листа a → window.plan === "a",
+//         data-plan="init".
+//   render_plan до экспортов НЕ вызывается (в 433 он маскировал находку №2).
 //   Проверки файлов БЕЗ открытия PDF/PNG: сигнатура %PDF-, число страниц парсингом
 //   /Type /Page, PNG — сигнатура \x89PNG + размеры из IHDR; bytes>0.
-//   Экспорт не должен менять модель: canon-дифф модели сервера до/после и vs
-//   бэкап-430; допуск — только заглушки скатов *_slopes {exist:false} (решение
-//   координатора 430). Записей в модель нет: project_save НЕ вызывается.
+//   Экспорт не должен менять модель на сервере: canon-дифф до/после и vs бэкап-430;
+//   допуск — только заглушки скатов *_slopes {exist:false} (решение координатора 430).
+//   Записей в модель нет: project_save НЕ вызывается (правки №2 только undo-откат).
 //   READONLY-гард контрольного проекта; ID — только из env.
 //   REMPLANNER_PROBE_OBJECT_ID=… REMPLANNER_PROBE_PLAN_ID=… \
 //   REMPLANNER_PROBE_READONLY_ID=… REMPLANNER_PROBE_READONLY_PLAN_ID=… \
@@ -23,6 +31,7 @@ import { ServerContext } from "../../src/server/context.ts";
 import { loadModel, type LoadedModel } from "../../src/api.ts";
 import { gitRepoRoot } from "../../src/repo-root.ts";
 import type { EditorHandle } from "../../src/editor/adapter.ts";
+import type { Page } from "playwright-core";
 import { canon } from "./probe-sig.ts";
 import { assertEditorPlanMatch, probeWriteEnv, readonlyGuard, readonlyRefPath } from "./probe-guard.ts";
 
@@ -33,7 +42,7 @@ setTimeout(() => { console.error("WATCHDOG"); process.exit(90); }, 45 * 60_000).
 
 const ctx = new ServerContext();
 const server = buildServer(ctx);
-const client = new Client({ name: "433-export-live", version: "0.0.0" });
+const client = new Client({ name: "437-export-live", version: "0.0.0" });
 const [ta, tb] = InMemoryTransport.createLinkedPair();
 await Promise.all([server.connect(tb), client.connect(ta)]);
 type TextContent = { content: { type: string; text?: string }[] };
@@ -49,6 +58,11 @@ let exitCode = 0;
 const check = (ok: boolean, msg: string): void => { console.log(`${ok ? "PASS" : "FAIL"}: ${msg}`); if (!ok) exitCode = 1; };
 const editorOf = (): EditorHandle | null =>
   (ctx as unknown as { workspaceOrNull: { editorOrNull: () => EditorHandle | null } | null }).workspaceOrNull?.editorOrNull?.() ?? null;
+const pageOf = (): Page => {
+  const page = (editorOf() as unknown as { page?: Page } | null)?.page;
+  if (!page) throw new Error("редактор не даёт страницу");
+  return page;
+};
 
 /** Число страниц PDF парсингом объектов /Type /Page (не /Pages); файл НЕ открывается. */
 function pdfPages(buf: Buffer): number | null {
@@ -59,6 +73,7 @@ function pdfPages(buf: Buffer): number | null {
 /** PNG: сигнатура + размеры из IHDR (файл НЕ открывается). */
 function pngIhdr(buf: Buffer): { magic: boolean; width: number | null; height: number | null } {
   const magic = buf.length > 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  if (magic && buf.length >= 33 && buf.subarray(buf.length - 8, buf.length - 4).toString("latin1") !== "IEND") return { magic, width: null, height: null };
   if (!magic || buf.length < 24 || buf.subarray(12, 16).toString("latin1") !== "IHDR") return { magic, width: null, height: null };
   return { magic, width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
 }
@@ -81,6 +96,9 @@ function canonDiff(a: unknown, b: unknown, out: string[], path = "$", depth = 0)
   out.push(`${path}`);
 }
 
+const readBuf = (res: Record<string, unknown>): Buffer =>
+  res["path"] !== undefined ? readFileSync(String(res["path"])) : Buffer.alloc(0);
+
 let roGuard: Awaited<ReturnType<typeof readonlyGuard>> | null = null;
 try {
   const ids = probeWriteEnv();
@@ -94,60 +112,134 @@ try {
   // sig (canon) модели сервера ДО экспортов
   const before: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
 
+  // Открытие БЕЗ render_plan: экспорт обязан сам синхронизировать страницу (№2)
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
-  await call("render_plan", {});
   await assertEditorPlanMatch(editorOf(), ids.planId);
-  check(true, "открытие dev-объекта + render_plan + гард плана");
+  check(true, "открытие dev-объекта без render_plan + гард плана");
 
-  // === Сценарий 1: PDF всех листов (по умолчанию — все непустые) ===
-  console.log("=== Сценарий 1: PDF всех листов (без sheets) ===");
-  const pdf1 = await call("project_export_pdf", {}) as { path?: string; relative_path?: string; bytes?: number; pages?: number | null; sheets?: string[]; suggested_filename?: string };
-  console.log(`ответ: path=${pdf1["relative_path"]} bytes=${pdf1["bytes"]} pages=${pdf1["pages"]} sheets=${(pdf1["sheets"] ?? []).length}`);
-  const buf1 = pdf1["path"] !== undefined ? readFileSync(String(pdf1["path"])) : Buffer.alloc(0);
-  const sig1 = buf1.subarray(0, 5).toString("latin1") === "%PDF-";
+  // === №1: PDF всех листов (без sheets) — старый фонд попадает в альбом ===
+  console.log("=== №1: PDF всех листов (без sheets; умолчание по рабочей модели) ===");
+  const pdf1 = await call("project_export_pdf", {}) as { path?: string; bytes?: number; pages?: number | null; sheets?: string[]; suggested_filename?: string };
+  console.log(`ответ: path=${pdf1["path"]} bytes=${pdf1["bytes"]} pages=${pdf1["pages"]} sheets=${JSON.stringify(pdf1["sheets"])}`);
+  const buf1 = readBuf(pdf1);
   const parsed1 = pdfPages(buf1);
-  check(sig1, "PDF (все листы): сигнатура %PDF- есть");
-  check((pdf1["bytes"] ?? 0) > 10_000, `PDF (все листы): bytes=${pdf1["bytes"]} > 10000`);
-  check(parsed1 !== null && parsed1 >= 1, `PDF (все листы): страниц (парсинг /Type /Page): ${parsed1 ?? "null"}`);
-  check(parsed1 !== null && parsed1 === (pdf1["sheets"] ?? []).length, `PDF (все листы): страницы (${parsed1}) == числу выбранных листов (${(pdf1["sheets"] ?? []).length})`);
-  check((pdf1["sheets"] ?? []).length > 0, "PDF (все листы): редактор пометил непустые листы");
+  check(buf1.subarray(0, 5).toString("latin1") === "%PDF-", "№1: сигнатура %PDF- есть");
+  check((pdf1["bytes"] ?? 0) > 10_000, `№1: bytes=${pdf1["bytes"]} > 10000`);
+  check(parsed1 !== null && (pdf1["sheets"] ?? []).length > 0 && parsed1 === (pdf1["sheets"] ?? []).length,
+    `№1: страницы (${parsed1}) == числу листов (${(pdf1["sheets"] ?? []).length}) — без обложки`);
+  const sheets1 = (pdf1["sheets"] ?? []) as string[];
+  check(sheets1.includes("radiators"), `№1: лист radiators выбран (старый фонд radiator_old): ${JSON.stringify(sheets1)}`);
+  check(sheets1.includes("water"), `№1: лист water выбран (вводы воды): ${JSON.stringify(sheets1)}`);
 
   await delay(3000);
 
-  // === Сценарий 2: PDF из 3 листов, альбомная, с титулом ===
-  console.log("=== Сценарий 2: PDF sockets+water+radiators, orientation=l, cover.title/author ===");
-  const pdf2 = await call("project_export_pdf", {
-    sheets: ["sockets", "water", "radiators"],
-    orientation: "l",
-    cover: { title: "Альбом для бригады 433", author: "remplanner-mcp" },
-  }) as { path?: string; relative_path?: string; bytes?: number; pages?: number | null; sheets?: string[]; suggested_filename?: string };
-  console.log(`ответ: path=${pdf2["relative_path"]} bytes=${pdf2["bytes"]} pages=${pdf2["pages"]} sheets=${JSON.stringify(pdf2["sheets"])}`);
-  const buf2 = pdf2["path"] !== undefined ? readFileSync(String(pdf2["path"])) : Buffer.alloc(0);
-  const parsed2 = pdfPages(buf2);
-  check(buf2.subarray(0, 5).toString("latin1") === "%PDF-", "PDF (3 листа): сигнатура %PDF- есть");
-  check((pdf2["bytes"] ?? 0) > 10_000, `PDF (3 листа): bytes=${pdf2["bytes"]} > 10000`);
-  // бандл: on() → this.cover && this.addDocCover() — титул добавляет страницу
-  // обложки к листам (прогон 433-1: pages=4 при 3 листах)
-  const expected2 = (pdf2["sheets"] ?? []).length + 1;
-  check(parsed2 === expected2, `PDF (3 листа): страниц (парсинг /Type /Page): ${parsed2} (ожидалось ${expected2} — 3 листа + обложка с титулом)`);
-  const got2 = [...((pdf2["sheets"] ?? []) as string[])].sort();
-  const want2 = ["radiators", "sockets", "water"].sort();
-  check(JSON.stringify(got2) === JSON.stringify(want2), `PDF (3 листа): выбранные листы (без порядка) = radiators,sockets,water (${JSON.stringify(pdf2["sheets"])})`);
+  // === №2: изменение стены → сразу PNG (без render_plan) → модель страницы отражает ===
+  console.log("=== №2: wall_move → сразу project_export_png; страница отражает изменение; undo ===");
+  const mg1 = await call("model_get", {}) as { walls?: Record<string, { site_id?: string; from?: [number, number]; to?: [number, number] }> };
+  const wallEntry = Object.entries(mg1.walls ?? {}).find(([, w]) => typeof w.site_id === "string" && w.from && w.to);
+  if (!wallEntry) {
+    check(false, "№2: в модели нет стены с site_id и координатами — сценарий пропущен");
+  } else {
+    const wallKey = wallEntry[0];
+    const siteId = String(wallEntry[1].site_id);
+    const wallBefore = { from: wallEntry[1].from!, to: wallEntry[1].to! };
+    // координаты страницы (см) против компакта (мм) — сравнение с допуском 0.5 мм
+    const pageWallCoord = async (): Promise<string> =>
+      JSON.stringify(await pageOf().evaluate((sid: string) => {
+        const wall = (window as unknown as { WALLS?: Record<string, { p1?: { x: number; y: number }; p2?: { x: number; y: number } }> }).WALLS?.[sid];
+        return wall ? [wall.p1?.x, wall.p1?.y, wall.p2?.x, wall.p2?.y] : null;
+      }, siteId));
+    const compactCoord = (c: { from: [number, number]; to: [number, number] }): string =>
+      JSON.stringify([c.from[0] / 10, c.from[1] / 10, c.to[0] / 10, c.to[1] / 10]);
+    const near = (a: string, b: string): boolean => {
+      const pa = JSON.parse(a) as number[], pb = JSON.parse(b) as number[];
+      return pa.length === pb.length && pa.every((v, i) => Math.abs(v - pb[i]) <= 0.05);
+    };
+    const beforePage = await pageWallCoord();
+    check(near(beforePage, compactCoord(wallBefore)), `№2: страница до переноса совпадает с моделью (${beforePage})`);
+
+    await call("wall_move", { wall_id: wallKey, offset_mm: 10 });
+    const mg2 = await call("model_get", {}) as { walls?: Record<string, { from?: [number, number]; to?: [number, number] }> };
+    const moved = { from: mg2.walls?.[wallKey]?.from!, to: mg2.walls?.[wallKey]?.to! };
+    check(!near(beforePage, compactCoord(moved)), "№2: wall_move действительно сдвинул стену");
+
+    // экспорт БЕЗ render_plan — подготовка внутри инструмента обязана синхронизировать
+    const png2 = await call("project_export_png", { sheet: "a" }) as { path?: string; bytes?: number; sheets?: string[]; png?: { width: number | null; height: number | null } };
+    const ihdr2 = pngIhdr(readBuf(png2));
+    check(ihdr2.magic && (ihdr2.width ?? 0) > 0 && (ihdr2.height ?? 0) > 0, `№2: PNG после wall_move целая картинка ${ihdr2.width}x${ihdr2.height}`);
+    const afterPage = await pageWallCoord();
+    check(near(afterPage, compactCoord(moved)),
+      `№2: модель страницы отражает перенос стены (${beforePage} → ${afterPage})`);
+
+    await delay(3000);
+
+    // undo → экспорт → координаты вернулись
+    await call("undo", {});
+    const png2b = await call("project_export_png", { sheet: "a" }) as { path?: string; bytes?: number };
+    check((png2b["bytes"] ?? 0) > 10_000, "№2: PNG после undo получен");
+    const revertedPage = await pageWallCoord();
+    check(near(revertedPage, compactCoord(wallBefore)), `№2: после undo модель страницы вернулась (${revertedPage})`);
+    const mg3 = await call("model_get", {}) as { walls?: Record<string, { from?: [number, number]; to?: [number, number] }> };
+    check(JSON.stringify([mg3.walls?.[wallKey]?.from, mg3.walls?.[wallKey]?.to]) === JSON.stringify([wallBefore.from, wallBefore.to]),
+      "№2: рабочая модель после undo == исходной");
+  }
 
   await delay(3000);
 
-  // === Сценарий 3: PNG листа a ===
-  console.log("=== Сценарий 3: PNG листа a ===");
-  const png = await call("project_export_png", { sheet: "a" }) as { path?: string; relative_path?: string; bytes?: number; sheets?: string[]; png?: { width: number | null; height: number | null }; suggested_filename?: string };
-  console.log(`ответ: path=${png["relative_path"]} bytes=${png["bytes"]} png=${JSON.stringify(png["png"])}`);
-  const buf3 = png["path"] !== undefined ? readFileSync(String(png["path"])) : Buffer.alloc(0);
-  const ihdr = pngIhdr(buf3);
-  check(ihdr.magic, "PNG листа a: сигнатура \\x89PNG есть");
-  check(ihdr.width !== null && ihdr.width > 0 && ihdr.height !== null && ihdr.height > 0, `PNG листа a: размеры из IHDR: ${ihdr.width}x${ihdr.height}`);
-  check((png["bytes"] ?? 0) > 10_000, `PNG листа a: bytes=${png["bytes"]} > 10000`);
-  check(JSON.stringify(png["sheets"]) === JSON.stringify(["a"]), `PNG листа a: sheets=[a] (${JSON.stringify(png["sheets"])})`);
+  // === №4: изоляция настроек $Printer между заказами ===
+  console.log("=== №4: PDF cover → PDF без cover → PNG → hideLegends → PDF author-only ===");
+  const pdf4a = await call("project_export_pdf", { sheets: ["a"], cover: { title: "Альбом 437" } }) as { path?: string; pages?: number | null; sheets?: string[] };
+  const parsed4a = pdfPages(readBuf(pdf4a));
+  check(parsed4a === ((pdf4a["sheets"] ?? []).length + 1), `№4: PDF с титулом: страниц ${parsed4a} = листов+обложка (${(pdf4a["sheets"] ?? []).length + 1})`);
 
-  // === Экспорт не меняет модель: canon-дифф после и vs бэкап-430 ===
+  await delay(3000);
+
+  const pdf4b = await call("project_export_pdf", { sheets: ["a"] }) as { path?: string; pages?: number | null; sheets?: string[] };
+  const parsed4b = pdfPages(readBuf(pdf4b));
+  check(parsed4b === (pdf4b["sheets"] ?? []).length, `№4: PDF без cover после PDF с cover: страниц ${parsed4b} = листов (${(pdf4b["sheets"] ?? []).length}) — обложка не протекает`);
+
+  await delay(3000);
+
+  await call("project_export_png", { sheet: "a" });
+  const hideLegends = await pageOf().evaluate(() => (window as unknown as { $Printer?: { hideLegends?: number } }).$Printer?.hideLegends ?? null);
+  check(hideLegends === 0, `№4: после PNG $Printer.hideLegends восстановлен (0), получено ${hideLegends}`);
+
+  await delay(3000);
+
+  const pdf4c = await call("project_export_pdf", { sheets: ["a"], cover: { author: "Только автор 437" } }) as { path?: string; pages?: number | null; sheets?: string[] };
+  const parsed4c = pdfPages(readBuf(pdf4c));
+  check(parsed4c === ((pdf4c["sheets"] ?? []).length + 1), `№4: PDF с author без title: страниц ${parsed4c} = листов+обложка (${(pdf4c["sheets"] ?? []).length + 1})`);
+
+  await delay(3000);
+
+  // === №6: PNG листа по старым именам навигации ===
+  console.log("=== №6: PNG листа water → активный лист waterplan; PNG листа a → init ===");
+  const png6a = await call("project_export_png", { sheet: "water" }) as { path?: string; bytes?: number; sheets?: string[]; png?: { width: number | null; height: number | null } };
+  const ihdr6a = pngIhdr(readBuf(png6a));
+  check(ihdr6a.magic && (ihdr6a.width ?? 0) > 0, `№6: PNG листа water целая картинка ${ihdr6a.width}x${ihdr6a.height}`);
+  const plan6a = await pageOf().evaluate(() => String((window as unknown as { plan?: unknown }).plan));
+  check(plan6a === "water", `№6: активный лист страницы после переключения: ${plan6a} (ожидался water)`);
+  const nav6a = await pageOf().evaluate(() => {
+    const active = document.querySelector("#groups_navi_wrapper .groups_navi_item.active");
+    return active instanceof HTMLElement ? active.dataset["plan"] ?? null : null;
+  });
+  check(nav6a === "waterplan", `№6: активный пункт навигации data-plan=${nav6a} (ожидался waterplan — старое имя)`);
+
+  await delay(3000);
+
+  const png6b = await call("project_export_png", { sheet: "a" }) as { path?: string; bytes?: number; sheets?: string[] };
+  const ihdr6b = pngIhdr(readBuf(png6b));
+  check(ihdr6b.magic && (ihdr6b.width ?? 0) > 0, `№6: PNG листа a целая картинка ${ihdr6b.width}x${ihdr6b.height}`);
+  check(JSON.stringify(png6b["sheets"]) === JSON.stringify(["a"]), `№6: ответ sheets=[a] (${JSON.stringify(png6b["sheets"])})`);
+  const plan6b = await pageOf().evaluate(() => String((window as unknown as { plan?: unknown }).plan));
+  check(plan6b === "a", `№6: активный лист страницы: ${plan6b} (ожидался a)`);
+  const nav6b = await pageOf().evaluate(() => {
+    const active = document.querySelector("#groups_navi_wrapper .groups_navi_item.active");
+    return active instanceof HTMLElement ? active.dataset["plan"] ?? null : null;
+  });
+  check(nav6b === "init", `№6: активный пункт навигации data-plan=${nav6b} (ожидался init — старое имя)`);
+
+  // === Экспорт не меняет сервер: canon-дифф после и vs бэкап-430 ===
   await delay(3000);
   const after: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
   const diffsBeforeAfter: string[] = [];

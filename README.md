@@ -317,8 +317,9 @@ comment_add / comments_list  # текстовые комментарии с ук
 model_validate            # проверка геометрии перед сохранением
 render_plan               # PNG плана
 project_export_pdf        # PDF-альбом чертежей для бригады (PRO): листы $Printer.plans
-                          #  (без sheets — все непустые), ориентация, обложка/легенды;
-                          #  сайт временно пишет PDF на сервер (pdf_file_api/pdf_download);
+                          #  (без sheets — все непустые, включая старый фонд), ориентация,
+                          #  обложка/легенды; файл ОТПРАВЛЯЕТСЯ НА СЕРВЕР сайта
+                          #  (pdf_file_api/pdf_download), срок хранения НЕИЗВЕСТЕН;
                           #  файл — в ~/.remplanner-mcp/exports/
 project_export_png        # PNG одного листа ($Printer.png, клиентский, PRO); файл — в exports/
 project_save              # сохранение с бэкапом и сверкой
