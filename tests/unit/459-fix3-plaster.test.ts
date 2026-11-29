@@ -108,7 +108,9 @@ test("459: снимок и восстановление — пустая зон�
   assert.deepEqual(roomLiningProblems(m, rid), [], "гард: комната пуста — проба возможна");
   const snap = snapshotRoomLinings(m, rid);
   assert.ok(snapshotPresent(snap), "снимок включает контейнеры комнаты");
-  assert.ok("plasters_ceilings" in snap && "plasters_slopes" in snap, JSON.stringify(Object.keys(snap)));
+  // E (ревью 462): скаты *_slopes в снимок не входят — производные, не восстанавливаются
+  assert.ok("plasters_ceilings" in snap.values && !("plasters_slopes" in snap.values),
+    JSON.stringify(Object.keys(snap.values)));
 
   // проба: apply стен, потолка и изоляции (в рабочей модели, как в live)
   applyPlaster(m, rid, { scope: "wall", wallId: firstWallOf(m), kind: "plaster_visual" });
@@ -125,7 +127,7 @@ test("459: снимок и восстановление — пустая зон�
   const pc = (room["plasters_ceilings"] as Array<Record<string, unknown>>)[0]!;
   assert.deepEqual(pc, { exist: false, pc: ownPc, polygon: zonePoly },
     "пустая зона восстановлена с её СОБСТВЕННЫМИ pc и polygon (major 456 «содержимое до пробы»)");
-  assert.deepEqual(room["plasters_slopes"], { "_sl1": { exist: false } }, "скаты возвращены дословно");
+  assert.deepEqual(room["plasters_slopes"], { "_sl1": { exist: false } }, "скаты пробой не менялись и остались как были (E: не восстанавливаются)");
   assert.deepEqual(room["isolations_slopes"], { "_sl2": { exist: false } });
   // повторное восстановление холостое
   assert.equal(restoreRoomSnapshot(m, rid, snap), 0, "повторное восстановление холостое (touched=0)");
@@ -166,7 +168,7 @@ test("459: aliveIdSet собирает ID всех контейнеров (ча�
 
 // ---------- 459 п.3: catch-путь live-пробы (та же комната, save только при touched>0) ----------
 
-test("459: live-проба — гард пустой комнаты до записи, снимок до записи, catch по той же комнате и снимку, save в catch только при touched>0, per-ID отсутствие", () => {
+test("459: live-проба — гард пустой комнаты до записи, снимок до записи, catch по той же комнате и снимку, save в catch по СЕРВЕРНОЙ модели (ревью 462 D), per-ID отсутствие", () => {
   const src = readFileSync(join(ROOT, "scripts", "probes", "450-plaster-isolation-live.ts"), "utf8");
   // гард пустой КОМНАТЫ (не только рёбер цели) — бэкап и рабочая модель
   assert.ok(src.includes("guardEmptyRoom(bm, \"бэкап\")") && src.includes("guardEmptyRoom(ws.model as Model, \"рабочая модель\")"),
@@ -175,18 +177,22 @@ test("459: live-проба — гард пустой комнаты до зап�
   // снимок ДО записи, восстановление по нему
   assert.ok(src.includes("snapshotRoomLinings(ws.model as Model, rid)"), "снимок слотов комнаты снят до записи");
   assert.ok(src.includes("restoreRoomSnapshot(m, rid, snap!)"), "штатное восстановление по снимку");
-  // catch: та же комната (probeRid), тот же снимок, save только при touched>0
-  assert.ok(src.includes("restoreRoomSnapshot(m, probeRid, snap!)"), "catch-восстановление по ТОЙ ЖЕ комнате (probeRid) и снимку");
-  assert.ok(/if \(touched > 0\) \{[\s\S]*?assertUnchanged\("save:restore-catch"\)/.test(src),
-    "save в catch выполняется только при touched>0");
-  assert.ok(src.includes("touched=0"), "при touched=0 save в catch не выполняется");
+  // D (ревью 462): решение о restore-save по серверной модели — и на штатном
+  // пути, и в catch; перечитанный план в рабочую копию перед восстановлением
+  assert.ok(src.includes("restoreTouchedOnServer"), "решение о записи по серверной модели (restoreTouchedOnServer)");
+  assert.ok(src.includes("restoreRoomSnapshot(m, probeRid, snap)"), "catch-восстановление по ТОЙ ЖЕ комнате (probeRid) и снимку");
+  assert.ok(/if \(serverTouched > 0\) \{[\s\S]*?assertUnchanged\("save:restore-catch"\)/.test(src),
+    "save в catch выполняется только при фактическом остатке пробы на сервере");
+  assert.ok(src.includes("остатка пробы на сервере нет"), "при остатке 0 save в catch не выполняется");
   // неопределённый save — без следующих apply, к восстановлению и сверке
   assert.ok(src.includes("SaveUncertainError"), "неопределённый результат save прерывает фазы записи");
   assert.ok(src.includes("следующие apply не запускаются"), "сообщение о переходе к восстановлению");
+  // E (ревью 462): скаты не восстанавливаются, sig без словарей *_slopes
+  assert.ok(src.includes("sigNoSlopes"), "итоговая сверка sig без словарей *_slopes (E)");
   // follow-up: отсутствие КАЖДОГО своего ID (не отрицание «все живы»)
   assert.ok(src.includes("ourIds.filter((id) => finalSet.has(id))"), "per-ID проверка остатка после remove");
   // после восстановления — независимое чтение и sig (в catch)
-  assert.ok(src.includes("sig (catch) vs backup"), "в catch: независимое чтение и сверка sig");
+  assert.ok(src.includes("sig (catch, без *_slopes) vs backup"), "в catch: независимое чтение и сверка sig");
   // прежний журнал ID-записей больше не используется
   assert.ok(!src.includes("captureOwn") && !src.includes("restoreOwnByIds") && !src.includes("ownRecordsAlive"),
     "учёт ID записей (captureOwn/restoreOwnByIds) из пробы убран — решение координатора 459");

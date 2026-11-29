@@ -1501,6 +1501,15 @@ function projD(p: Point, a: Point, b: Point): number {
   return Math.hypot(p.x - a.x - abx * t, p.y - a.y - aby * t);
 }
 
+/** Расстояние до КОНЕЧНОГО отрезка (ревью 462 B): проекция ограничена отрезком —
+ *  точка за концом стороны считается от КОНЦА, а не от продолжения стороны
+ *  (projD даёт 0 для точки на продолжении стороны — сопоставление наследников
+ *  split ошибочно принимало чужую зону за выжившую). */
+function segD(p: Point, a: Point, b: Point): number {
+  const t = Math.max(0, Math.min(1, projT(p, a, b)));
+  return Math.hypot(p.x - a.x - (b.x - a.x) * t, p.y - a.y - (b.y - a.y) * t);
+}
+
 function lineLen(l: [Point, Point]): number {
   return Math.hypot(l[1].x - l[0].x, l[1].y - l[0].y);
 }
@@ -2017,14 +2026,32 @@ export function finishCompare(
       const expZones = ceilingLiningZonesOf(room, key);
       if (expZones.length === 0) continue;
       const types = [...new Set(expZones.map((z) => z.type))].join(", ");
-      // совпадение зоны: тот же тип, та же площадь и то же расположение (центроид
-      // с допуском) — ревью 456 №3
+      // совпадение зоны: тот же тип, та же площадь, то же расположение (центроид
+      // с допуском — ревью 456 №3) и ТОТ ЖЕ КОНТУР (ревью 462 A): полоса 200×100
+      // и полоса 100×200 в комнате 200×200 имеют равную площадь и один центроид,
+      // но разный контур — сверка контуров ловит поворот полосы
       const sameZone = (w: CeilZoneSig) => (z: CeilZoneSig): boolean => {
         if (z.type !== w.type) return false;
         if (w.area === null || z.area === null) return w.area === z.area; // полигона нет у одной из сторон — геометрия потеряна
         if (Math.abs(z.area - w.area) > Math.max(1, w.area * 0.001)) return false;
         if (w.cx === null || w.cy === null || z.cx === null || z.cy === null) return false;
-        return Math.hypot(z.cx - w.cx, z.cy - w.cy) <= CEILING_CENTROID_TOL;
+        if (Math.hypot(z.cx - w.cx, z.cy - w.cy) > CEILING_CENTROID_TOL) return false;
+        // A (ревью 462): контуры сверяются с допуском, независимо от начальной
+        // вершины и направления обхода: каждая вершина одного полигона лежит у
+        // границы другого (КОНЕЧНЫЕ отрезки, segD) и наоборот. Вершина, всталенная
+        // редактором на сторону, у границы и остаётся — перегенерация нарезки не
+        // красится; поворот/перенос полосы красится (вершины уходят от границы).
+        if (w.poly && z.poly) {
+          const nearEdge = (p: Point, poly: Point[]): boolean => {
+            for (let i = 0; i < poly.length; i++) {
+              if (segD(p, poly[i]!, poly[(i + 1) % poly.length]!) <= CEILING_CENTROID_TOL) return true;
+            }
+            return false;
+          };
+          if (!w.poly.every((p) => nearEdge(p, z.poly!))) return false;
+          if (!z.poly.every((q) => nearEdge(q, w.poly!))) return false;
+        }
+        return true;
       };
       const gid = exact.get(rid) ?? sameMatch(rid);
       if (!gid) {
@@ -2043,7 +2070,11 @@ export function finishCompare(
         }
         // split: выжить обязана КАЖДАЯ ожидаемая зона (ревью 456 №3): зона-наследник
         // того же типа, чей центроид лежит в полигоне ожидаемой зоны (или у его
-        // границы в пределах допуска); у ожидаемой зоны без полигона — достаточно типа
+        // границы в пределах допуска); у ожидаемой зоны без полигона — достаточно типа.
+        // B (ревью 462): у границы — КОНЕЧНЫЕ отрезки (segD), не продолжение
+        // стороны: центроид зоны-наследника B (60,140) лежит на продолжении правой
+        // стороны зоны A (0,0)-(60,40), но дальше её конца на 100 см — projD давал
+        // 0 и засчитывал одного наследника обеим непересекающимся зонам
         const zoneSurvived = (w: CeilZoneSig): boolean =>
           heir.partKeys.some((k) =>
             ceilingLiningZonesOf(got[k] ?? {} as RoomRec, key).some((z) => {
@@ -2053,7 +2084,7 @@ export function finishCompare(
               if (Math.hypot(z.cx - w.cx, z.cy - w.cy) <= CEILING_CENTROID_TOL) return true;
               if (pointInPolygon({ x: z.cx, y: z.cy }, w.poly)) return true;
               for (let i = 0; i < w.poly.length; i++) {
-                if (projD({ x: z.cx, y: z.cy }, w.poly[i]!, w.poly[(i + 1) % w.poly.length]!) <= COORD_TOL) return true;
+                if (segD({ x: z.cx, y: z.cy }, w.poly[i]!, w.poly[(i + 1) % w.poly.length]!) <= COORD_TOL) return true;
               }
               return false;
             }));

@@ -18,7 +18,11 @@
 // независимое чтение: отсутствие КАЖДОГО своего ID (follow-up 456), комната
 // пуста, канон-дифф vs бэкап. Неопределённый результат save (verified!==true) —
 // СТОП следующих apply, переход к восстановлению и сверке (459 п.3); save в
-// catch — только при touched>0; комната одна и та же на штатном пути и в catch.
+// catch — только при фактическом остатке пробы НА СЕРВЕРЕ (ревью 462 D:
+// решение по независимо перечитанной серверной модели, не по локальной
+// копии — штатный restore мог вернуть локальные слоты при упавшем до записи
+// save); скаты *_slopes не восстанавливаются, sig — с допуском скатов
+// (ревью 462 E: производные заглушки пересоздаёт редактор).
 //   REMPLANNER_PROBE_OBJECT_ID=… REMPLANNER_PROBE_PLAN_ID=… \
 //   REMPLANNER_PROBE_READONLY_ID=… REMPLANNER_PROBE_READONLY_PLAN_ID=… \
 //   REMPLANNER_PROBE_RUN_N=1 [REMPLANNER_PROBE_WRITE_BACKUP=1] \
@@ -38,7 +42,8 @@ import type { Workspace } from "../../src/workspace.ts";
 import { assertEditorPlanMatch, finalExitCode, probeWriteEnv, readonlyGuard, readonlyRefPath } from "./probe-guard.ts";
 import {
   aliveIdSet, aliveIdsOf, roomLiningProblems, restoreRoomSnapshot,
-  snapshotPresent, snapshotRoomLinings, type LiningKey, type RoomLiningSnapshot,
+  restoreTouchedOnServer, snapshotPresent, snapshotRoomLinings,
+  type LiningKey, type RoomLiningSnapshot,
 } from "./450-restore-own.ts";
 
 const ROOT_DIR = (): string => {
@@ -103,6 +108,23 @@ function canonDiffOther(before: unknown, after: unknown): { all: number; other: 
   };
   walk(canon(structuredClone(before)), canon(structuredClone(after)), "$");
   return { all: out.length, other: out.filter((l) => !l.includes("_slopes")) };
+}
+
+/** E (ревью 462): словари скатов *_slopes не восстанавливаются — производные
+ *  заглушки {exist:false} пересоздаёт редактор при restore/open с новыми
+ *  ключами. Итоговая сверка sig идёт БЕЗ словарей скатов обеих моделей (допуск
+ *  16 скатных заглушек бэкапа-450); живые скаты exist:true ловит итоговый
+ *  гард roomLiningProblems, а не sig. */
+function sigNoSlopes(m: Model): string {
+  const c = structuredClone(m) as Model;
+  for (const key of ["rooms1", "rooms2"] as const) {
+    const map = (c[key] ?? {}) as Record<string, Record<string, unknown>>;
+    for (const room of Object.values(map)) {
+      delete room["plasters_slopes"];
+      delete room["isolations_slopes"];
+    }
+  }
+  return sig(c);
 }
 
 /** Комната пробы: наибольшая не-balcony с рёбрами (детерминированный выбор). */
@@ -208,10 +230,12 @@ try {
   // слоты ЭТОЙ комнаты целиком, чужого в комнате нет по гарду
   snap = snapshotRoomLinings(ws.model as Model, rid);
   writeFileSync(join(TMP, `459-snapshot-${runN}.json`), JSON.stringify(snap, null, 1) + "\n");
-  const snapDesc = Object.entries(snap)
-    .map(([k, v]) => `${k}=${Array.isArray(v) ? `array:${v.length}` : `dict:${Object.keys(v as object).length}`}`)
-    .join(", ") || "(пусто)";
-  check(snapshotPresent(snap), `снимок слотов комнаты до записи: ${snapDesc}`);
+  const snapDesc = [
+    ...Object.entries(snap.values).map(([k, v]) =>
+      `${k}=${Array.isArray(v) ? `array:${(v as unknown[]).length}` : `dict:${Object.keys(v as object).length}`}`),
+    ...snap.absent.map((k) => `${k}=<отсутствовал>`),
+  ].join(", ") || "(пусто)";
+  check(snapshotPresent(snap), `снимок слотов комнаты до записи: ${snapDesc} (скаты *_slopes не снимаются — ревью 462 E)`);
 
   const savePhase = async (tag: string): Promise<void> => {
     await roGuard!.assertUnchanged(`save:${tag}`);
@@ -257,9 +281,28 @@ try {
   const ourIds = [...aliveIdSet(got3.model as Model, rid)];
 
   // ---------- восстановление: вернуть снимок слотов КОМНАТЫ целиком (459 п.2) ----------
-  const touched = ws.apply("450-restore-own", (m: Model) => restoreRoomSnapshot(m, rid, snap!));
-  check(touched > 0, `восстановление по снимку слотов комнаты: контейнеров с правками ${touched}`);
-  await savePhase("restore");
+  // D (ревью 462): решение о восстановительной записи — по НЕЗАВИСИМО
+  // перечитанной серверной модели (сравнение с исходным снимком), а не по
+  // локальной копии: если restore-save упал до записи, локальные слоты уже
+  // возвращены (touched=0), а сервер содержит результаты apply.
+  const restorePhase = async (tag: string): Promise<void> => {
+    const server: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+    const serverTouched = restoreTouchedOnServer(server.model as Model, rid, snap!);
+    check(serverTouched > 0, `сервер перед restore: контейнеров с остатком пробы ${serverTouched} (решение по серверной модели)`);
+    if (serverTouched === 0) {
+      console.log("restore-save не выполняется: сервер уже соответствует снимку");
+      return;
+    }
+    const touched = ws.apply("450-restore-own", (m: Model) => restoreRoomSnapshot(m, rid, snap!));
+    check(touched > 0, `восстановление по снимку слотов комнаты: контейнеров с правками ${touched}`);
+    await savePhase(tag);
+    // после записи — независимая сверка результата (D)
+    await delay(5500);
+    const after: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+    check(restoreTouchedOnServer(after.model as Model, rid, snap!) === 0,
+      "сервер после restore соответствует снимку (независимое чтение)");
+  };
+  await restorePhase("restore");
 
   await delay(5500);
   const gotFinal: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
@@ -270,8 +313,10 @@ try {
     `отсутствие КАЖДОГО своего ID после remove (${ourIds.length} ID; остаток ${leftover.length}${leftover.length > 0 ? ": " + leftover.slice(0, 10).join(",") : ""})`);
   check(roomLiningProblems(gotFinal.model as Model, rid).length === 0,
     "комната после восстановления пуста (все 4 контейнера и скаты — без живых и коротких записей)");
-  const same = sig(gotFinal.model) === sig(bm);
-  check(same, `sig (итог) vs backup: ${same ? "OK" : "РАСХОЖДЕНИЕ"}`);
+  // E (ревью 462): sig — без словарей скатов *_slopes (производные, не
+  // восстанавливаются); живые скаты ловит проверка roomLiningProblems выше
+  const same = sigNoSlopes(gotFinal.model as Model) === sigNoSlopes(bm);
+  check(same, `sig (итог, без *_slopes — допуск 16 скатных заглушек) vs backup: ${same ? "OK" : "РАСХОЖДЕНИЕ"}`);
   if (!same) {
     const d = canonDiffOther(bm, gotFinal.model);
     console.log(`канон-дифф: всего ${d.all}, кроме скатов ${d.other.length}`);
@@ -290,35 +335,45 @@ try {
   exitCode = 1;
   try {
     // восстановление при частичном выполнении — по ТОЙ ЖЕ комнате (probeRid) и
-    // ТОМУ ЖЕ снимку слотов (459 п.2); save — только если есть что возвращать
+    // ТОМУ ЖЕ снимку слотов (459 п.2). D (ревью 462): план перечитывается в
+    // рабочую копию (project_open) и решение о записи принимается по СЕРВЕРНОЙ
+    // модели (restoreTouchedOnServer), а не по локальной: штатный restore мог
+    // уже вернуть локальные слоты (touched=0) при save, упавшем до записи, —
+    // сервер тогда всё ещё содержит результаты apply, и запись восстановления
+    // ОБЯЗАТЕЛЬНА. save — только при фактическом остатке пробы на сервере.
     if (snap !== undefined && probeRid !== "") {
-      const w = wsOf();
-      if (w) {
-        const touched = w.apply("450-restore-own", (m: Model) => restoreRoomSnapshot(m, probeRid, snap!));
+      const restoreSnap = snap; // сужение для замыкания apply (strict)
+      const ids = probeWriteEnv();
+      await call("project_open", { object_id: ids.objectId, plan_id: ids.planId }).catch(() => {});
+      const server: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+      const serverTouched = restoreTouchedOnServer(server.model as Model, probeRid, restoreSnap);
+      console.error(`restore (catch): на сервере контейнеров с остатком пробы ${serverTouched}`);
+      if (serverTouched > 0) {
+        const w = wsOf();
+        if (!w) throw new Error("workspace не открыт — восстановление невозможно");
+        const touched = w.apply("450-restore-own", (m: Model) => restoreRoomSnapshot(m, probeRid, restoreSnap));
         console.error(`restore (catch, та же комната): контейнеров с правками ${touched}`);
-        if (touched > 0) {
-          if (roGuard !== null) await roGuard.assertUnchanged("save:restore-catch");
-          const s = await call("project_save", {}) as { verified?: boolean };
-          console.error(`save (restore-catch): verified=${String(s["verified"])}`);
-          await delay(5500);
-        } else {
-          console.error("save (catch) НЕ выполняется: touched=0 — записей пробы для восстановления нет");
-        }
+        if (roGuard !== null) await roGuard.assertUnchanged("save:restore-catch");
+        const s = await call("project_save", {}) as { verified?: boolean };
+        console.error(`save (restore-catch): verified=${String(s["verified"])}`);
+        await delay(5500);
+        const after: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+        console.error(`сервер после catch-restore соответствует снимку: ${restoreTouchedOnServer(after.model as Model, probeRid, restoreSnap) === 0 ? "да" : "НЕТ"}`);
       } else {
-        console.error("restore (catch): workspace не открыт — восстановление невозможно");
+        console.error("save (catch) НЕ выполняется: остатка пробы на сервере нет");
       }
     } else {
       console.error("restore (catch): снимка нет (ошибка до записи) — восстановление не требуется");
     }
   } catch (re) { console.error("restore (catch) НЕ УДАЛСЯ:", String((re as Error).message).slice(0, 250)); }
   try {
-    // после восстановления — независимое чтение и sig (459 п.3)
+    // после восстановления — независимое чтение и sig (459 п.3; E — без скатов)
     const ids = probeWriteEnv();
     const after = await loadModel(ctx.session(), ids.objectId, ids.planId);
     const backupPath = backupPathOf(ids.objectId);
     if (existsSync(backupPath)) {
-      const bm = (JSON.parse(readFileSync(backupPath, "utf8")) as LoadedModel).model;
-      console.error("sig (catch) vs backup:", sig(after.model) === sig(bm) ? "OK" : "РАСХОЖДЕНИЕ");
+      const bm = (JSON.parse(readFileSync(backupPath, "utf8")) as LoadedModel).model as Model;
+      console.error("sig (catch, без *_slopes) vs backup:", sigNoSlopes(after.model as Model) === sigNoSlopes(bm) ? "OK" : "РАСХОЖДЕНИЕ");
       const problems = roomLiningProblems(after.model as Model, probeRid);
       console.error(`комната после catch-восстановления: ${problems.length === 0 ? "пуста" : `живые записи остались (${problems.length})`}`);
     }

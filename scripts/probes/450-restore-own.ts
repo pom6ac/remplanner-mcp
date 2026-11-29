@@ -4,6 +4,10 @@
 // частичной записи»: никакой идентификации записей по name/индексам слотов —
 // до любой записи комната обязана быть пустой, поэтому восстановление возвращает
 // слоты ЭТОЙ комнаты целиком, и чужого данные тронуть невозможно по построению).
+// Ревью 462: C — снимок фиксирует наличие каждого ключа, созданный пробой ключ
+// без исходника удаляется; D — решение о restore-save по СЕРВЕРНОЙ модели
+// (restoreTouchedOnServer), а не по локальной копии; E — скаты *_slopes не
+// снимаются и не восстанавливаются (производные, под входным/итоговым гардом).
 // Живые ID (aliveIdsOf/aliveIdSet) остаются для проверок «записи живы на сервере»
 // и follow-up 456 «отсутствие КАЖДОГО ID после remove». Модуль без сети.
 import type { Model } from "../../src/model/types.ts";
@@ -90,44 +94,84 @@ export function aliveIdSet(model: Model, rid: string): Set<string> {
   return out;
 }
 
-/** Снимок слотов комнаты (459 п.2): ВСЕ контейнеры LINING_KEYS + SLOPE_KEYS
- *  целиком — включая пустые зоны с их собственными pc/polygon (major 456
- *  «содержимое до пробы»: restoreOwnByIds создавал пустые слоты по шаблону и
- *  терял исходные pc/polygon). Значения — глубокие копии. */
-export type RoomLiningSnapshot = Partial<Record<LiningKey | SlopeKey, unknown>>;
+/** Снимок слотов комнаты (459 п.2, уточнён ревью 462 C/E): контейнеры
+ *  LINING_KEYS — те, что проба действительно меняет. Скаты *_slopes НЕ входят:
+ *  они производные (заглушки {exist:false} пересоздаёт редактор с новыми
+ *  ключами) — восстановление ската записывало бы старый ключ после
+ *  перегенерации и давало touched>0 с холостым save (ревью 462 E); живые скаты
+ *  остаются под входным (roomLiningProblems) и итоговым гардом.
+ *  C (ревью 462): снимок фиксирует НАЛИЧИЕ каждого ключа — values хранит
+ *  существовавшие значения (включая null), absent — ключи, которых не было;
+ *  при восстановлении созданный пробой ключ удаляется. */
+export interface RoomLiningSnapshot {
+  /** Существовавшие контейнеры — глубокие копии (или null, если был null). */
+  values: Partial<Record<LiningKey, unknown>>;
+  /** Ключи, ОТСУТСТВОВАВШИЕ на комнате до пробы, — созданное пробой удаляется. */
+  absent: LiningKey[];
+}
 
 export function snapshotRoomLinings(model: Model, rid: string): RoomLiningSnapshot {
   const room = roomOf(model, rid);
-  const snap: RoomLiningSnapshot = {};
+  const snap: RoomLiningSnapshot = { values: {}, absent: [] };
   if (!room) return snap;
-  for (const key of [...LINING_KEYS, ...SLOPE_KEYS]) {
-    const v = room[key];
-    if (Array.isArray(v) || (v !== null && typeof v === "object")) snap[key] = structuredClone(v);
+  for (const key of LINING_KEYS) {
+    // C: наличие ключа фиксируется по свойству комнаты — null восстанавливается
+    // значением null, отсутствие (нет свойства) — удалением созданного пробой
+    if (Object.prototype.hasOwnProperty.call(room, key)) snap.values[key] = structuredClone(room[key]);
+    else snap.absent.push(key);
   }
   return snap;
 }
 
 /** Есть ли в снимке хотя бы один контейнер. */
 export function snapshotPresent(snap: RoomLiningSnapshot): boolean {
-  return Object.keys(snap).length > 0;
+  return Object.keys(snap.values).length > 0 || snap.absent.length > 0;
 }
 
 /** Восстановление ПО СНИМКУ (459 п.2): вернуть слоты ЭТОЙ комнаты целиком.
  *  Комната перед пробой была пуста (гард roomLiningProblems), поэтому полная
  *  замена контейнеров снимком не трогает чужие данные — их в комнате нет.
+ *  C (ревью 462): ключ, которого не было (absent), но который создала проба,
+ *  УДАЛЯЕТСЯ, а не оставляется. Скаты *_slopes не восстанавливаются (E).
  *  Возвращает число контейнеров с ФАКТИЧЕСКОЙ правкой (сравнение JSON до/после;
  *  повторное восстановление холостое). */
 export function restoreRoomSnapshot(model: Model, rid: string, snap: RoomLiningSnapshot): number {
   const room = roomOf(model, rid);
   if (!room) return 0;
   let touched = 0;
-  for (const [key, value] of Object.entries(snap)) {
-    const want = structuredClone(value);
-    const cur = room[key];
-    if (JSON.stringify(cur) !== JSON.stringify(want)) {
-      room[key] = want;
-      touched++;
+  for (const key of LINING_KEYS) {
+    if (key in snap.values) {
+      const want = structuredClone(snap.values[key]);
+      if (JSON.stringify(room[key]) !== JSON.stringify(want)) {
+        room[key] = want;
+        touched++;
+      }
+    } else if (snap.absent.includes(key)) {
+      if (room[key] !== undefined) {
+        delete room[key];
+        touched++;
+      }
     }
   }
   return touched;
+}
+
+/** Решение о восстановительной записи по СЕРВЕРНОЙ модели (ревью 462 D):
+ *  число контейнеров комнаты, расходящихся со снимком, — остаток пробы на
+ *  сервере. Решение о restore-save принимается по НЕЗАВИСИМО перечитанной
+ *  серверной модели, а не по локальной копии: штатный restore мог уже вернуть
+ *  локальные слоты (touched=0), а его save — упасть до записи, и сервер остался
+ *  бы с результатами apply. 0 — сервер соответствует снимку, запись не нужна. */
+export function restoreTouchedOnServer(model: Model, rid: string, snap: RoomLiningSnapshot): number {
+  const room = roomOf(model, rid);
+  if (!room) return 0;
+  let diff = 0;
+  for (const key of LINING_KEYS) {
+    if (key in snap.values) {
+      if (JSON.stringify(room[key]) !== JSON.stringify(snap.values[key])) diff++;
+    } else if (snap.absent.includes(key) && room[key] !== undefined) {
+      diff++;
+    }
+  }
+  return diff;
 }
