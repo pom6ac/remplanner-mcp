@@ -1,7 +1,7 @@
 import type { Model, Point } from "./types.ts";
 import { newId } from "./types.ts";
 import { roundTenthMm as r2, cmToMm } from "./units.ts";
-import { resolveRoom, type RoomRec, type RoomsMap } from "./finish.ts";
+import { resolveRoom, liningEntryParts, type RoomRec, type RoomsMap } from "./finish.ts";
 import { McpError } from "../errors.ts";
 
 // Штукатурка и изоляция (листы «Штукатурка»/«Изоляция», этап 450 — план 430 п.1).
@@ -110,7 +110,15 @@ function targetEdges(
     if (targets.length === 0) {
       throw new McpError("INVALID_ARGUMENT", `комната не граничит со стеной ${params.wallId} (граничные стены — из model_get)`);
     }
-    return targets;
+    // тот же фильтр skip_materials, что у scope=room (ревью 452 №6: на стене
+    // c_glass офлайн-вызов ставил часть; бандл проверяет материал поверхности)
+    const allowed = targets.filter(({ edge }) =>
+      edge.p1 !== undefined && edge.p2 !== undefined &&
+      !LINING_SKIP_MATERIALS.includes((wallMaterialOf(model, edge.pid) ?? "") as never));
+    if (allowed.length === 0) {
+      throw new McpError("INVALID_ARGUMENT", `на стене ${params.wallId} штукатурка/изоляция не ставится (стеклянные и реечные стены пропускаются, как в редакторе)`);
+    }
+    return allowed;
   }
   return edges.map((edge, index) => ({ edge, index })).filter(({ edge }) => {
     if (!edge.p1 || !edge.p2) return false;
@@ -146,10 +154,12 @@ function applyLining(
   while (arr.length < roomEdgesOf(room).length) arr.push({ exist: false });
   for (const { edge, index } of targets) {
     if (!edge.p1 || !edge.p2) continue;
-    const existing = arr[index] as { exist?: unknown; parts?: Record<string, Record<string, unknown>> } | undefined;
-    // части других слоёв сохраняются (union/split редактора), слой layer — заменяется
+    const existing = arr[index] as { exist?: unknown; parts?: Record<string, Record<string, unknown>>; name?: unknown } | undefined;
+    // части других слоёв сохраняются (union/split редактора), слой layer — заменяется;
+    // короткая запись {exist:true, name} разворачивается в полноценную часть слоя 1
+    // (ревью 452 №4: иначе apply слоя 2 стирал слой 1 короткой записи)
     const parts: Record<string, Record<string, unknown>> = {};
-    for (const [pid, part] of Object.entries(existing?.parts ?? {})) {
+    for (const [pid, part] of Object.entries(liningEntryParts(existing, edge))) {
       if ((typeof part.layer === "number" ? part.layer : 1) !== layer) parts[pid] = part;
     }
     const id = `_${containerKey === "plasters" ? "pl" : "is"}${newId(8)}`;
@@ -227,7 +237,8 @@ function removeLining(
     if (params.scope === "wall" && edges[i]!.pid !== params.wallId) continue;
     if (arr[i]!["exist"] !== true) continue;
     if (params.layer !== undefined) {
-      const parts = (arr[i]!["parts"] ?? {}) as Record<string, Record<string, unknown>>;
+      // короткая запись {exist:true, name} видна как часть слоя 1 (ревью 452 №4)
+      const parts = liningEntryParts(arr[i], edges[i]);
       const kept = Object.entries(parts).filter(([, p]) => (typeof p.layer === "number" ? p.layer : 1) !== params.layer);
       if (kept.length === Object.keys(parts).length) continue; // слоя на ребре нет
       if (kept.length === 0) {
@@ -248,16 +259,23 @@ function removeLining(
 
 function removeCeilingEntry(room: RoomRec, key: "plasters_ceilings" | "isolations_ceilings"): number {
   const arr = Array.isArray(room[key]) ? [...(room[key] as Array<Record<string, unknown>>)] : [];
-  if (arr.length === 0 || arr.every((e) => (e as Record<string, unknown> | undefined)?.["exist"] !== true)) {
-    return 0;
-  }
-  const roomPoly = (room.polygon ?? room.points ?? []) as Point[];
-  const poly = roomPoly.length >= 3 ? roomPoly.map((p) => ({ x: r2(p.x), y: r2(p.y) })) : undefined;
+  let removed = 0;
   for (let i = 0; i < arr.length; i++) {
+    const rec = arr[i] as Record<string, unknown> | undefined;
+    if (!rec || rec["exist"] !== true) continue; // пустые зоны не трогаются (ревью 452 №5)
+    // PlasterCeiling.delete бандла сохраняет polygon ТОЛЬКО удаляемой зоны:
+    // снимается живая запись, полигон остаётся её собственным — не полигоном всей
+    // комнаты (иначе следующий apply наносил покрытие комнаты дважды)
+    const ownPoly = Array.isArray(rec["polygon"])
+      ? rec["polygon"] as Point[]
+      : (room.polygon ?? room.points ?? []) as Point[];
+    const poly = ownPoly.length >= 3 ? ownPoly.map((p) => ({ x: r2(p.x), y: r2(p.y) })) : undefined;
     arr[i] = { exist: false, ...(poly ? { polygon: poly } : {}) };
+    removed++;
   }
-  room[key] = arr;
-  return arr.length;
+  // без снятых записей модель не меняется (атомарность отказа)
+  if (removed > 0) room[key] = arr;
+  return removed;
 }
 
 // ---------- публичный слой: штукатурка ----------
@@ -276,6 +294,12 @@ export function applyPlaster(model: Model, roomRef: string, params: LiningApplyP
  *  стены (scope=wall; потолочные записи не привязаны к стене — не трогаются).
  *  layer — снять только слой настенных частей. Нет ни одной снятой записи — отказ. */
 export function removePlaster(model: Model, roomRef: string, params: { scope: PlasterIsolationScope; wallId?: string; layer?: number }): LiningResult {
+  // wall_id вместе с scope=room — несовместимый вызов: scope=room снимает со ВСЕХ
+  // сторон и потолка, и молчаливое расширение снятия (ревью 452 №7) запрещено —
+  // отказ до изменения модели
+  if (params.scope === "room" && params.wallId !== undefined) {
+    throw new McpError("INVALID_ARGUMENT", "wall_id допустим только с scope=wall (scope=room снимает штукатурку со всех сторон и потолка комнаты; точечное снятие — scope=wall)");
+  }
   const { room } = resolveRoom(model, roomRef);
   const walls = removeLining(model, roomRef, "plasters", params).parts;
   // потолок снимается только полным снятием (layer относится к настенным частям)
@@ -295,6 +319,10 @@ export function applyIsolation(model: Model, roomRef: string, params: LiningAppl
 /** Снять изоляцию комнаты: со всех рёбер или только со стороны стены.
  *  Нет записей — отказ. */
 export function removeIsolation(model: Model, roomRef: string, params: { scope: PlasterIsolationScope; wallId?: string; layer?: number }): LiningResult {
+  // та же несовместимость wall_id + scope=room (ревью 452 №7)
+  if (params.scope === "room" && params.wallId !== undefined) {
+    throw new McpError("INVALID_ARGUMENT", "wall_id допустим только с scope=wall (scope=room снимает изоляцию со всех сторон комнаты; точечное снятие — scope=wall)");
+  }
   const removed = removeLining(model, roomRef, "isolations", params).parts;
   if (removed === 0) {
     const where = params.scope === "wall" ? ` на стене ${params.wallId}` : "";
@@ -319,9 +347,10 @@ export function liningPartsOfRoom(
   const arr = Array.isArray(room[containerKey]) ? room[containerKey] as Array<Record<string, unknown>> : [];
   const out: LiningPartView[] = [];
   for (let i = 0; i < arr.length; i++) {
-    const rec = arr[i] as { exist?: unknown; parts?: Record<string, Record<string, unknown>> } | undefined;
+    const rec = arr[i] as { exist?: unknown; parts?: Record<string, Record<string, unknown>>; name?: unknown } | undefined;
     if (!rec || rec.exist !== true) continue;
-    for (const part of Object.values(rec.parts ?? {})) {
+    // короткая запись {exist:true, name} видна как часть слоя 1 (ревью 452 №4)
+    for (const part of Object.values(liningEntryParts(rec, edges[i]))) {
       if (typeof part.type !== "string") continue;
       out.push({
         wall: wallLabel(edges[i]?.pid),

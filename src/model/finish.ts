@@ -1273,6 +1273,37 @@ function roomHasCeilingNiches(room: RoomRec): boolean {
   );
 }
 
+/** Короткая запись штукатурки/изоляции редактора {exist:true, name:"plaster_visual"}
+ *  (ревью 452 №4): бандл материализует её drawPlaster/drawIsolation в полноценную
+ *  часть слоя 1 на ребре при открытии листа. Единое чтение разворачивает name по
+ *  ребру в такую часть и одновременно учитывает имеющиеся parts — компактный вывод,
+ *  apply слоя 2, сверка (wallSigs) и remove по слою видят короткую запись так же,
+ *  как её видит редактор. Развёрнутая часть получает стабильный служебный id
+ *  `_byname_<kind>` (id — подсказка, не данные). */
+export function liningEntryParts(
+  entry: { exist?: unknown; parts?: Record<string, Record<string, unknown>>; name?: unknown } | undefined,
+  edge: { p1?: Point; p2?: Point } | undefined,
+): Record<string, Record<string, unknown>> {
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const [k, v] of Object.entries((entry?.parts ?? {}) as Record<string, Record<string, unknown>>)) out[k] = v;
+  const name = entry?.name;
+  if (
+    typeof name === "string" && name !== "" && edge?.p1 && edge?.p2 &&
+    !Object.values(out).some((p) => p["type"] === name)
+  ) {
+    const line = { p1: { x: r2(edge.p1.x), y: r2(edge.p1.y) }, p2: { x: r2(edge.p2.x), y: r2(edge.p2.y) } };
+    out[`_byname_${name}`] = {
+      id: `_byname_${name}`,
+      type: name,
+      layer: 1,
+      line: { p1: { ...line.p1 }, p2: { ...line.p2 } },
+      line_wall: { p1: { ...line.p1 }, p2: { ...line.p2 } },
+      distance: r2(Math.hypot(line.p2.x - line.p1.x, line.p2.y - line.p1.y)),
+    };
+  }
+  return out;
+}
+
 function wallSigs(room: RoomRec, edges: RoomRec["edges"], key: "decors" | "plasters" | "isolations" = "decors"): NonNullable<FinishSig["walls"]> {
   const out: NonNullable<FinishSig["walls"]> = [];
   const container = Array.isArray(room[key]) ? room[key] : [];
@@ -1280,7 +1311,8 @@ function wallSigs(room: RoomRec, edges: RoomRec["edges"], key: "decors" | "plast
     const d = container[i] as { exist?: unknown; parts?: Record<string, Record<string, unknown>> } | undefined;
     if (!d || d.exist !== true) continue;
     const e = edges?.[i];
-    for (const part of Object.values(d.parts ?? {})) {
+    // короткая запись {exist:true, name} разворачивается в часть слоя 1 (ревью 452 №4)
+    for (const part of Object.values(liningEntryParts(d, e))) {
       const type = typeof part.type === "string" ? part.type : undefined;
       if (!type) continue;
       const line = part.line as { p1?: Point; p2?: Point } | undefined;
@@ -1931,6 +1963,72 @@ export function finishCompare(
   // FINISH_LOSS_REGISTRY (room_plaster_remove/room_isolation_remove)
   compareWallContainer("plasters", "plaster", "штукатурка");
   compareWallContainer("isolations", "isolation", "изоляция");
+
+  // 4b. потолочная штукатурка и изоляция (ревью 452 №3): живые зоны
+  //     plasters_ceilings/isolations_ceilings сверяются по типу, геометрии
+  //     (площадь полигона зоны) и принадлежности (каждая ожидаемая зона — среди
+  //     живых зон got, мультимножество). Без этого удаление только plasters_
+  //     ceilings давало пустые problems/warnings/losses. Потеря — правило
+  //     plaster/isolation реестра (room_plaster_remove/room_isolation_remove).
+  const ceilingLiningZonesOf = (room: RoomRec, key: "plasters_ceilings" | "isolations_ceilings"): Array<{ type: string; area: number | null }> => {
+    const arr = Array.isArray(room[key]) ? room[key] as Array<Record<string, unknown>> : [];
+    const out: Array<{ type: string; area: number | null }> = [];
+    for (const rec of arr) {
+      if (!rec || rec["exist"] !== true) continue;
+      const type = rec["type"];
+      if (typeof type !== "string") continue;
+      const poly = Array.isArray(rec["polygon"]) ? rec["polygon"] as Point[] : undefined;
+      out.push({ type, area: poly && poly.length >= 3 ? Math.round(polygonArea(poly) * 10) / 10 : null });
+    }
+    return out;
+  };
+  const compareCeilingContainer = (key: "plasters_ceilings" | "isolations_ceilings", lossKind: FinishLossKind, noun: string): void => {
+    for (const [rid, room] of Object.entries(exp)) {
+      const expZones = ceilingLiningZonesOf(room, key);
+      if (expZones.length === 0) continue;
+      const types = [...new Set(expZones.map((z) => z.type))].join(", ");
+      const sameZone = (w: { type: string; area: number | null }) => (z: { type: string; area: number | null }): boolean => {
+        if (z.type !== w.type) return false;
+        if (w.area === null || z.area === null) return w.area === z.area; // полигона нет у одной из сторон — геометрия потеряна
+        return Math.abs(z.area - w.area) <= Math.max(1, w.area * 0.001);
+      };
+      const gid = exact.get(rid) ?? sameMatch(rid);
+      if (!gid) {
+        if (mode === "save") {
+          add(lossKind, `room ${rid}: потеряна ${noun} (${types}) — комната не найдена на сервере`);
+          continue;
+        }
+        const heir = heirOf.get(rid) ?? null;
+        if (!heir) {
+          add(lossKind, `room ${rid}: потеряна ${noun} (${types}) при split/merge`);
+          continue;
+        }
+        if (heir.kind === "merge") {
+          warnings.push(`finish_topology_changed: room ${rid}: ${noun} при merge не сверяется — проверьте model_get после сохранения`);
+          continue;
+        }
+        // split: запись переживает разрез, если хоть в одной части жива зона того же типа
+        const survived = heir.partKeys.some((k) =>
+          ceilingLiningZonesOf(got[k] ?? {} as RoomRec, key).some((z) => expZones.some((w) => w.type === z.type)));
+        if (!survived) {
+          add(lossKind, `room ${rid}: потеряна ${noun} (${types}) при split`);
+        }
+        continue;
+      }
+      const gotZones = [...ceilingLiningZonesOf(got[gid]!, key)];
+      const lost: string[] = [];
+      for (const w of expZones) {
+        const idx = gotZones.findIndex((z) => sameZone(w)(z));
+        if (idx === -1) lost.push(w.type);
+        else gotZones.splice(idx, 1);
+      }
+      if (lost.length > 0) {
+        add(lossKind, `room ${rid}: потеряна ${noun} (${[...new Set(lost)].join(", ")})`);
+      }
+    }
+  };
+  compareCeilingContainer("plasters_ceilings", "plaster", "потолочная штукатурка");
+  compareCeilingContainer("isolations_ceilings", "isolation", "потолочная изоляция");
 
   // 5. плинтусы и ниши (245) — правила сопоставления те же, что у отделки сторон
   //    (точное совпадение комнаты — строгое покрытие рёбер с допусками UI; split —

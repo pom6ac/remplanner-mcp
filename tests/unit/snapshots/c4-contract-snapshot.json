@@ -4476,7 +4476,7 @@
   },
   {
    "name": "room_isolation_remove",
-   "description": "Снять изоляцию (инструмент remove_isolation — ластик листа «Изоляция»). scope=room — со всех рёбер комнаты; scope=wall — только со стороны стены wall_id. layer — снять только указанный слой.",
+   "description": "Снять изоляцию (инструмент remove_isolation — ластик листа «Изоляция»). scope=room — со всех рёбер комнаты; scope=wall — только со стороны стены wall_id. wall_id допустим только при scope=wall (с scope=room — отказ). layer — снять только указанный слой.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -4495,7 +4495,7 @@
       ]
      },
      "wall_id": {
-      "description": "метка W<n> из model_get или id стены (только scope=wall)",
+      "description": "метка W<n> из model_get или id стены (только scope=wall; при scope=room — отказ)",
       "type": "string",
       "minLength": 1
      },
@@ -4558,7 +4558,7 @@
   },
   {
    "name": "room_plaster_remove",
-   "description": "Снять штукатурку (инструмент remove_plaster — ластик листа «Штукатурка»). scope=room — со всех рёбер комнаты (а если настенных записей нет, но есть потолочная — то и с потолка); scope=wall — только со стороны стены wall_id. layer — снять только указанный слой.",
+   "description": "Снять штукатурку (инструмент remove_plaster — ластик листа «Штукатурка»). scope=room — со всех рёбер комнаты И с потолка комнаты ОДНОВРЕМЕННО (настенные и потолочная записи снимаются одним вызовом — так работает ластик; снять только потолок этим инструментом нельзя). scope=wall — только со стороны стены wall_id, потолок не трогается. wall_id допустим только при scope=wall (с scope=room — отказ). layer — снять только указанный слой настенных частей.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -4569,7 +4569,7 @@
      },
      "scope": {
       "default": "room",
-      "description": "room — вся комната, wall — сторона стены wall_id",
+      "description": "room — вся комната и потолок, wall — сторона стены wall_id",
       "type": "string",
       "enum": [
        "room",
@@ -4577,7 +4577,7 @@
       ]
      },
      "wall_id": {
-      "description": "метка W<n> из model_get или id стены (только scope=wall)",
+      "description": "метка W<n> из model_get или id стены (только scope=wall; при scope=room — отказ)",
       "type": "string",
       "minLength": 1
      },

@@ -5,11 +5,14 @@
 // readonlyGuard/assertUnchanged READONLY перед каждой записью и в конце,
 // restore в конце, итоговый sig == бэкап (допуск: только заглушки *_slopes
 // {exist:false} — решение координатора 430). ≤3 прогонов (RUN_N), ≤3 запусков.
-// Сценарий: project_open → для 1 комнаты: room_plaster_apply plaster_visual
-// (scope=wall) → save → reopen → независимый loadModel (запись жива) →
+// Сценарий: project_open → сопоставление бэкапа и текущего состояния, гард пустых
+// целей → для 1 комнаты: room_plaster_apply plaster_visual (scope=wall) → save →
+// reopen → независимый loadModel (записи живы ПО ЖУРНАЛУ ID) →
 // room_plaster_apply plaster_full_ceiling (scope=room) → save → reopen →
 // room_isolation_apply isolation_cotton (scope=wall) → save → reopen →
-// remove обоих контейнеров (scope=room) → save → канон-дифф vs бэкап.
+// восстановление ТОЛЬКО своих записей по журналу ID (452 №1: никаких очисток
+// слотов целиком, свидетель существовавших записей сохраняется) → save →
+// канон-дифф vs бэкап.
 //   REMPLANNER_PROBE_OBJECT_ID=… REMPLANNER_PROBE_PLAN_ID=… \
 //   REMPLANNER_PROBE_READONLY_ID=… REMPLANNER_PROBE_READONLY_PLAN_ID=… \
 //   REMPLANNER_PROBE_RUN_N=1 [REMPLANNER_PROBE_WRITE_BACKUP=1] \
@@ -25,7 +28,12 @@ import { loadModel, type LoadedModel } from "../../src/api.ts";
 import { gitRepoRoot } from "../../src/repo-root.ts";
 import { canon, sig } from "./probe-sig.ts";
 import type { Model } from "../../src/model/types.ts";
+import type { Workspace } from "../../src/workspace.ts";
 import { assertEditorPlanMatch, probeWriteEnv, readonlyGuard, readonlyRefPath } from "./probe-guard.ts";
+import {
+  aliveIdsOf, captureOwn, ownRecordsAlive, restoreOwnByIds,
+  type LiningKey, type OwnRecord,
+} from "./450-restore-own.ts";
 
 const ROOT_DIR = (): string => {
   const root = gitRepoRoot();
@@ -59,24 +67,10 @@ if (!/^\d+$/.test(runN)) {
 
 let exitCode = 0;
 const check = (ok: boolean, msg: string): void => { console.log(`${ok ? "PASS" : "FAIL"}: ${msg}`); if (!ok) exitCode = 1; };
+const wsOf = (): Workspace | null =>
+  (ctx as unknown as { workspaceOrNull: Workspace | null }).workspaceOrNull ?? null;
 const editorOf = (): ReturnType<import("../../src/workspace.ts").Workspace["editorOrNull"]> | null =>
   (ctx as unknown as { workspaceOrNull: { editorOrNull: () => ReturnType<import("../../src/workspace.ts").Workspace["editorOrNull"]> } | null }).workspaceOrNull?.editorOrNull?.() ?? null;
-
-/** Живая запись в сырой модели сервера (независимый loadModel): exist:true с
- *  частями нужного типа (стены) или exist:true с типом (потолок). */
-function recordAlive(model: Model, rid: string, field: "plasters" | "isolations", type: string, ceiling: boolean): boolean {
-  const room = ((model.rooms2 ?? {}) as Record<string, Record<string, unknown>>)[rid];
-  if (!room) return false;
-  if (ceiling) {
-    const arr = (room["plasters_ceilings"] ?? []) as Array<Record<string, unknown>>;
-    return arr.some((e) => e["exist"] === true && e["type"] === type);
-  }
-  const arr = (room[field] ?? []) as Array<Record<string, unknown>>;
-  return arr.some((e) => {
-    if (e["exist"] !== true) return false;
-    return Object.values((e["parts"] ?? {}) as Record<string, Record<string, unknown>>).some((p) => p["type"] === type);
-  });
-};
 
 /** Канон-дифф (по канону probe-sig): пути «до → после»; возврат — кроме скатов. */
 function canonDiffOther(before: unknown, after: unknown): { all: number; other: string[] } {
@@ -126,6 +120,10 @@ function chooseRoom(model: Model): { rid: string; wallA: string } {
 }
 
 let roGuard: Awaited<ReturnType<typeof readonlyGuard>> | null = null;
+// журнал СВОИХ записей и комната пробы объявлены до try: восстановление при
+// частичном выполнении (catch) идёт по тому же журналу ID (ревью 452 №1)
+let probeRid = "";
+const own: OwnRecord[] = [];
 try {
   const ids = probeWriteEnv();
   roGuard = await readonlyGuard(ctx.session(), ids.readonlyId, ids.readonlyPlanId, readonlyRefPath(ids.readonlyId, ids.readonlyPlanId));
@@ -152,6 +150,7 @@ try {
   await roGuard.assertUnchanged("before");
 
   const { rid, wallA } = chooseRoom(bm);
+  probeRid = rid;
   console.log(`комната пробы: (id только в журнале пробы), стена apply: (id сайта только в журнале)`);
 
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
@@ -159,52 +158,123 @@ try {
   await assertEditorPlanMatch(editorOf(), ids.planId);
   check(true, "открытие + render_plan + гард плана");
 
+  // ---------- сопоставление бэкапа и текущего состояния до первой записи (452 №1) ----------
+  const current: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+  const curSame = sig(current.model) === sig(bm);
+  check(curSame, `сопоставление до записи: текущее состояние dev-объекта == бэкап (${curSame ? "OK" : "РАСХОЖДЕНИЕ"})`);
+  if (!curSame) throw new Error("dev-объект не совпадает с бэкапом до первой записи — СТОП (пустые цели не гарантированы)");
+
+  const ws = wsOf();
+  if (!ws) throw new Error("workspace не открыт");
+  const wsRoom = (((ws.model as Model).rooms2 ?? {}) as Record<string, Record<string, unknown>>)[rid];
+  if (!wsRoom) throw new Error("комната пробы не найдена в рабочей модели — СТОП");
+  const wsEdges = Array.isArray(wsRoom["edges"]) ? wsRoom["edges"] as Array<{ pid?: string }> : [];
+  const wallIdx = wsEdges.findIndex((e) => e.pid === wallA);
+  if (wallIdx === -1) throw new Error("ребро стены apply не найдено в рабочей модели — СТОП");
+
+  // гард пустых целей (452 №1): в бэкапе и в рабочей модели на целях пробы не
+  // должно быть живых записей — иначе apply перезапишет существующее — СТОП
+  const assertEmptyTargets = (src: Model, label: string): void => {
+    const pl = aliveIdsOf(src, rid, "plasters");
+    const is = aliveIdsOf(src, rid, "isolations");
+    const pc = aliveIdsOf(src, rid, "plasters_ceilings");
+    const problems: string[] = [];
+    if (pl.has(wallIdx)) problems.push("штукатурка на целевом ребре");
+    if (is.has(wallIdx)) problems.push("изоляция на целевом ребре");
+    if (pc.size > 0) problems.push(`потолочная штукатурка (${pc.size} зон — apply пишет все зоны)`);
+    if (problems.length > 0) {
+      throw new Error(`${label}: цели пробы не пусты (${problems.join("; ")}) — пустые цели не найдены — СТОП до записи`);
+    }
+  };
+  assertEmptyTargets(bm, "бэкап");
+  assertEmptyTargets(ws.model as Model, "рабочая модель");
+  check(true, "гард пустых целей: бэкап и рабочая модель — цели свободны");
+
+  // свидетель существовавших записей комнаты (все контейнеры): после восстановления
+  // живые ID обязаны совпасть — чужие части/зоны сохраняются (452 №1)
+  const WITNESS_KEYS = ["plasters", "isolations", "plasters_ceilings", "isolations_ceilings"] as const;
+  const witnessBefore = new Map<LiningKey, Map<number, string[]>>(WITNESS_KEYS.map((k) => [k, aliveIdsOf(ws.model as Model, rid, k)] as const));
+  console.log(`свидетель до пробы: ${WITNESS_KEYS.map((k) => `${k}=${witnessBefore.get(k)!.size}`).join(", ")}`);
+  const witnessSame = (m: Model): boolean =>
+    WITNESS_KEYS.every((k) => {
+      const beforeMap = witnessBefore.get(k)!;
+      const afterMap = aliveIdsOf(m, rid, k);
+      if (beforeMap.size !== afterMap.size) return false;
+      return [...beforeMap.entries()].every(([i, ids]) => {
+        const gotIds = [...(afterMap.get(i) ?? [])].sort();
+        const want = [...ids].sort();
+        return want.length === gotIds.length && want.every((id, j) => id === gotIds[j]);
+      });
+    });
+
+  // журнал СВОИХ записей: capture до/после каждого apply, пишется в tmp сразу (452 №1)
+  const journalPath = join(TMP, `453-captured-${runN}.json`);
+  const captureStep = (key: LiningKey, beforeIds: Map<number, string[]>): void => {
+    const w = wsOf();
+    if (!w) throw new Error("workspace не открыт при захвате журнала");
+    const step = captureOwn(beforeIds, aliveIdsOf(w.model as Model, rid, key), key);
+    own.push(...step);
+    writeFileSync(journalPath, JSON.stringify({ slots: own.length, records: own }, null, 1) + "\n");
+    console.log(`журнал (${key}): всего слотов с записями пробы ${own.length}`);
+  };
+
   // ---------- 1: plaster_visual (scope=wall) ----------
+  const before1 = aliveIdsOf(ws.model as Model, rid, "plasters");
   let res = await call("room_plaster_apply", { room_id: rid, kind: "plaster_visual", scope: "wall", wall_id: wallA }) as { parts?: number };
   check((res["parts"] ?? 0) >= 1, `room_plaster_apply plaster_visual (scope=wall): создано частей ${String(res["parts"])}`);
+  captureStep("plasters", before1);
   await roGuard.assertUnchanged("save:1");
   let s = await call("project_save", {}) as { verified?: boolean };
   check(s["verified"] === true, `save (plaster_visual): verified=${String(s["verified"])}`);
   await delay(5500);
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
   let got: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
-  check(recordAlive(got.model as Model, rid, "plasters", "plaster_visual", false),
-    "reopen + независимый loadModel: запись plaster_visual жива на сервере");
+  check(ownRecordsAlive(got.model as Model, rid, own),
+    "reopen + независимый loadModel: записи пробы живы на сервере (по журналу ID)");
 
   // ---------- 2: plaster_full_ceiling (scope=room) ----------
+  const before2 = aliveIdsOf(ws.model as Model, rid, "plasters_ceilings");
   res = await call("room_plaster_apply", { room_id: rid, kind: "plaster_full_ceiling", scope: "room" }) as { parts?: number };
   check((res["parts"] ?? 0) >= 1, `room_plaster_apply plaster_full_ceiling (scope=room): создано ${String(res["parts"])}`);
+  captureStep("plasters_ceilings", before2);
   await roGuard.assertUnchanged("save:plaster_full_ceiling");
   s = await call("project_save", {}) as { verified?: boolean };
   check(s["verified"] === true, `save (plaster_full_ceiling): verified=${String(s["verified"])}`);
   await delay(5500);
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
   got = await loadModel(ctx.session(), ids.objectId, ids.planId);
-  check(recordAlive(got.model as Model, rid, "plasters", "plaster_full_ceiling", true),
-    "reopen + независимый loadModel: запись plaster_full_ceiling жива на сервере");
+  check(ownRecordsAlive(got.model as Model, rid, own),
+    "reopen + независимый loadModel: записи пробы живы на сервере (по журналу ID, включая потолочную)");
 
   // ---------- 3: isolation_cotton (scope=wall) ----------
+  const before3 = aliveIdsOf(ws.model as Model, rid, "isolations");
   res = await call("room_isolation_apply", { room_id: rid, kind: "isolation_cotton", scope: "wall", wall_id: wallA }) as { parts?: number };
   check((res["parts"] ?? 0) >= 1, `room_isolation_apply isolation_cotton (scope=wall): создано частей ${String(res["parts"])}`);
+  captureStep("isolations", before3);
   await roGuard.assertUnchanged("save:isolation_cotton");
   s = await call("project_save", {}) as { verified?: boolean };
   check(s["verified"] === true, `save (isolation_cotton): verified=${String(s["verified"])}`);
   await delay(5500);
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
   got = await loadModel(ctx.session(), ids.objectId, ids.planId);
-  check(recordAlive(got.model as Model, rid, "isolations", "isolation_cotton", false),
-    "reopen + независимый loadModel: запись isolation_cotton жива на сервере");
+  check(ownRecordsAlive(got.model as Model, rid, own),
+    "reopen + независимый loadModel: записи пробы живы на сервере (по журналу ID, все три фазы)");
 
-  // ---------- восстановление: remove → save → sig == бэкап (допуск скатов) ----------
-  const rm1 = await call("room_plaster_remove", { room_id: rid, scope: "room" }) as { parts?: number };
-  const rm2 = await call("room_isolation_remove", { room_id: rid, scope: "room" }) as { parts?: number };
-  check((rm1["parts"] ?? 0) >= 1 && (rm2["parts"] ?? 0) >= 1,
-    `remove: снято штукатурки ${String(rm1["parts"])}, изоляции ${String(rm2["parts"])}`);
+  // ---------- восстановление: ТОЛЬКО свои записи по журналу ID (452 №1) ----------
+  const restoreOwn = (tag: string): number => {
+    const w = wsOf();
+    if (!w) throw new Error(`${tag}: workspace не открыт — восстановление по журналу ID невозможно`);
+    return w.apply("450-restore-own", (m: Model) => restoreOwnByIds(m, rid, own));
+  };
+  const touched = restoreOwn("restore");
+  check(own.length > 0 && touched > 0, `восстановление по журналу ID: слотов пробы ${own.length}, контейнеров с правками ${touched}`);
   await roGuard.assertUnchanged("save:restore");
   s = await call("project_save", {}) as { verified?: boolean };
   check(s["verified"] === true, `save (restore): verified=${String(s["verified"])}`);
   await delay(5500);
   const gotFinal: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+  check(!ownRecordsAlive(gotFinal.model as Model, rid, own), "своих записей на сервере больше нет (по журналу ID)");
+  check(witnessSame(gotFinal.model as Model), "существовавшие до пробы записи комнаты сохранены (свидетель живых ID)");
   const same = sig(gotFinal.model) === sig(bm);
   check(same, `sig (итог) vs backup: ${same ? "OK" : "РАСХОЖДЕНИЕ"}`);
   if (!same) {
@@ -214,9 +284,37 @@ try {
     writeFileSync(join(TMP, `450-canon-diff-${runN}.json`), JSON.stringify(d.other, null, 1) + "\n");
     check(d.other.length === 0, `канон-дифф: кроме скатов расхождений нет (${d.other.length})`);
   }
+  // негативная живая проверка remove: после восстановления снимать нечего — отказ,
+  // модель не меняется (проверяется только если чужих записей в комнате нет —
+  // иначе remove scope=room тронул бы записи не-пробы)
+  if (aliveIdsOf(gotFinal.model as Model, rid, "plasters").size === 0 &&
+      aliveIdsOf(gotFinal.model as Model, rid, "plasters_ceilings").size === 0) {
+    let refused = false;
+    try { await call("room_plaster_remove", { room_id: rid, scope: "room" }); }
+    catch (e) { refused = String((e as Error).message).includes("нет штукатурки"); }
+    check(refused, "room_plaster_remove после восстановления — отказ (снимать нечего)");
+  } else {
+    console.log("негативная проверка remove пропущена: в комнате есть живые записи не-пробы");
+  }
 } catch (e) {
   console.error("ERROR:", String((e as Error).message).slice(0, 400));
   exitCode = 1;
+  try {
+    // восстановление при частичном выполнении — тоже по журналу ID, с гардом (452 №1)
+    if (probeRid !== "" && own.length > 0) {
+      const w = wsOf();
+      if (w) {
+        const touched = w.apply("450-restore-own", (m: Model) => restoreOwnByIds(m, probeRid, own));
+        console.error(`restore (catch): слотов пробы ${own.length}, контейнеров с правками ${touched}`);
+        if (roGuard !== null) await roGuard.assertUnchanged("save:restore-catch");
+        const s = await call("project_save", {}) as { verified?: boolean };
+        console.error(`save (restore-catch): verified=${String(s["verified"])}`);
+        await delay(5500);
+      } else {
+        console.error("restore (catch): workspace не открыт — восстановление невозможно");
+      }
+    }
+  } catch (re) { console.error("restore (catch) НЕ УДАЛСЯ:", String((re as Error).message).slice(0, 250)); }
   try {
     const ids = probeWriteEnv();
     const after = await loadModel(ctx.session(), ids.objectId, ids.planId);

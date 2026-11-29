@@ -1,10 +1,12 @@
 // 450 — восстановление dev-объекта после пробы-эксперимента (шаг 1): снимает
-// РОВНО ТЕ записи, которые инъецировала 450-plaster-save-experiment.ts
-// (plasters/isolations на рёбрах 2 и 3 комнаты съёма, plasters_ceilings[0]),
-// сохраняет и сверяет канон против бэкапа с допуском «только скатные заглушки».
+// РОВНО записи, которые инъецировала 450-plaster-save-experiment.ts, по ИЗВЕСТНЫМ
+// ID инъекции (_x450pl1, _x450is1, _x450pc1 — ревью 452 №1: снятие по ID, не
+// очисткой слотов; части, не принадлежащие эксперименту, сохраняются), сохраняет
+// и сверяет канон против бэкапа с допуском «только скатные заглушки».
 // Проба восстановления — часть канона 425/427 (restore обязателен, в том числе
-// после внепланового выхода гарда контрольного проекта). Записывает ТОЛЬКО снятие
-// своих записей. Запуск: node scripts/probes/450-experiment-restore.ts run
+// после внепланового выхода гарда контрольного проекта). readonlyGuard перед
+// каждой записью и в finally (ревью 452 №2 — прежний путь project_save шёл без
+// гарда). Запуск: node scripts/probes/450-experiment-restore.ts run
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -17,7 +19,8 @@ import { gitRepoRoot } from "../../src/repo-root.ts";
 import type { Model } from "../../src/model/types.ts";
 import type { Workspace } from "../../src/workspace.ts";
 import { canon, sig } from "./probe-sig.ts";
-import { assertEditorPlanMatch, probeWriteEnv } from "./probe-guard.ts";
+import { assertEditorPlanMatch, probeWriteEnv, readonlyGuard, readonlyRefPath } from "./probe-guard.ts";
+import { restoreOwnByIds, type OwnRecord } from "./450-restore-own.ts";
 
 const ROOT = gitRepoRoot()!;
 const TMP = join(ROOT, ".orca-reports", "tmp");
@@ -44,25 +47,31 @@ const wsOf = (): Workspace | null =>
 const editorOf = (): ReturnType<Workspace["editorOrNull"]> =>
   (ctx as unknown as { workspaceOrNull: { editorOrNull: () => ReturnType<Workspace["editorOrNull"]> } | null }).workspaceOrNull?.editorOrNull?.() ?? null;
 
-if (process.argv[2] !== "run") {
-  console.error("нужен аргумент run");
-  process.exit(1);
-}
+// известные ID инъекции 450-plaster-save-experiment.ts (журнал до записи, 452 №1)
+const OWN: OwnRecord[] = [
+  { key: "plasters", index: -1, ids: ["_x450pl1"] },
+  { key: "isolations", index: -1, ids: ["_x450is1"] },
+  { key: "plasters_ceilings", index: 0, ids: ["_x450pc1"] },
+];
+
+let roGuard: Awaited<ReturnType<typeof readonlyGuard>> | null = null;
 try {
   const ids = probeWriteEnv();
+  roGuard = await readonlyGuard(ctx.session(), ids.readonlyId, ids.readonlyPlanId, readonlyRefPath(ids.readonlyId, ids.readonlyPlanId));
   const backupPath = join(ROOT, ".orca-reports", `backup-${ids.objectId}-450.json`);
   if (!existsSync(backupPath)) {
     console.error(`нет бэкапа ${backupPath} — восстановление без бэкапа ЗАПРЕЩЕНО (канон 425/427) — СТОП`);
     process.exit(1);
   }
   const bm = (JSON.parse(readFileSync(backupPath, "utf8")) as LoadedModel).model as Model;
+  await roGuard.assertUnchanged("before");
 
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
   await call("render_plan", {});
   await assertEditorPlanMatch(editorOf(), ids.planId);
   const ws = wsOf();
   if (!ws) throw new Error("workspace не открыт");
-  // та же комната и те же рёбра, что в эксперименте (выбор детерминирован моделью)
+  // та же комната, что в эксперименте (выбор детерминирован моделью)
   const rooms = (ws.model.rooms2 ?? {}) as Record<string, Record<string, unknown>>;
   let target: { rid: string; rec: Record<string, unknown>; area: number } | null = null;
   for (const [rid, r] of Object.entries(rooms)) {
@@ -79,44 +88,26 @@ try {
   }
   if (!target) throw new Error("комната не найдена");
   const rid = target.rid;
-  const edges = Array.isArray(target.rec["edges"]) ? target.rec["edges"] as Array<{ p1?: { x: number; y: number }; p2?: { x: number; y: number } }> : [];
-  const order = edges.map((e, i) => ({ i, len: e.p1 && e.p2 ? Math.hypot(e.p2.x - e.p1.x, e.p2.y - e.p1.y) : 0 })).sort((a, b) => b.len - a.len);
-  const eiPlaster = order[0]!.i;
-  const eiIsolation = order.find((o) => o.i !== eiPlaster && o.len > 50)!.i;
-  // подтверждение: записи эксперимента на месте (снимаем только СВОИ)
-  const r = rooms[rid]!;
-  const plastersArr = (r["plasters"] ?? []) as Array<Record<string, unknown>>;
-  const isolArr = (r["isolations"] ?? []) as Array<Record<string, unknown>>;
-  const pcArr = (r["plasters_ceilings"] ?? []) as Array<Record<string, unknown>>;
-  const plasterTypes = Object.values((plastersArr[eiPlaster] as Record<string, unknown> | undefined)?.["parts"] ?? {}).map((p) => (p as Record<string, unknown>)["type"]);
-  const isolTypes = Object.values((isolArr[eiIsolation] as Record<string, unknown> | undefined)?.["parts"] ?? {}).map((p) => (p as Record<string, unknown>)["type"]);
-  const pcType = (pcArr[0] as Record<string, unknown> | undefined)?.["type"];
-  console.log(`комната (id в журнале): plaster[2]=${JSON.stringify(plasterTypes)}, isolations[3]=${JSON.stringify(isolTypes)}, ceiling[0]=${String(pcType)}`);
-  if (!plasterTypes.includes("plaster_visual") || !isolTypes.includes("isolation_cotton") || pcType !== "plaster_full_ceiling") {
-    console.error("записи эксперимента не найдены в ожидаемом виде — СТОП (не снимать чужое)");
-    process.exit(1);
+  // подтверждение: записи эксперимента на месте — поиск ПО ID ИНЪЕКЦИИ по всем
+  // слотам контейнеров (не по индексу слота и не по типу, 452 №1)
+  const found = (key: OwnRecord["key"], id: string): boolean => {
+    const arr = Array.isArray((target!.rec as Record<string, unknown>)[key])
+      ? (target!.rec as Record<string, unknown>)[key] as Array<Record<string, unknown>> : [];
+    return arr.some((slot) => {
+      if (!slot || slot["exist"] !== true) return false;
+      if (key.endsWith("_ceilings")) return slot["id"] === id;
+      return id in ((slot["parts"] ?? {}) as Record<string, unknown>);
+    });
+  };
+  const present = OWN.filter((r) => r.ids.every((id) => found(r.key, id)));
+  console.log(`комната (id в журнале): записи эксперимента по ID — найдено ${present.length}/${OWN.length} ` +
+    `(${OWN.map((r) => `${r.key}:${r.ids.join(",")}${present.includes(r) ? "" : " — нет"}`).join("; ")})`);
+  if (present.length === 0) {
+    console.log("записи эксперимента не найдены (уже сняты?) — восстановление холостое, сверка sig продолжается");
   }
-  ws.apply("450-experiment-restore", (m: Model) => {
-    const rooms2 = (m.rooms2 ?? {}) as Record<string, Record<string, unknown>>;
-    const rec = rooms2[rid]!;
-    const edgesLen = Array.isArray(rec["edges"]) ? (rec["edges"] as unknown[]).length : 0;
-    const ensureArr = (key: string, len: number): Array<Record<string, unknown>> => {
-      const arr = Array.isArray(rec[key]) ? [...(rec[key] as Array<Record<string, unknown>>)] : [];
-      while (arr.length < len) arr.push({ exist: false });
-      return arr;
-    };
-    const plasters = ensureArr("plasters", edgesLen);
-    plasters[eiPlaster] = { exist: false };
-    rec["plasters"] = plasters;
-    const isol = ensureArr("isolations", edgesLen);
-    isol[eiIsolation] = { exist: false };
-    rec["isolations"] = isol;
-    const poly = (rec["polygon"] ?? []) as Array<{ x: number; y: number }>;
-    const pcRest = ensureArr("plasters_ceilings", Math.max(1, Array.isArray(rec["plasters_ceilings"]) ? (rec["plasters_ceilings"] as unknown[]).length : 1));
-    pcRest[0] = { exist: false, ...(poly.length >= 3 ? { polygon: poly } : {}) };
-    rec["plasters_ceilings"] = pcRest;
-    return { ok: true };
-  });
+  const touched = ws.apply("450-experiment-restore", (m: Model) => restoreOwnByIds(m, rid, present));
+  console.log(`restore по ID инъекции: контейнеров с правками ${touched}`);
+  await roGuard.assertUnchanged("save:restore");
   const s = await call("project_save", {}) as { verified?: boolean };
   console.log(`save restore: verified=${String(s["verified"])}`);
   if (!s["verified"]) throw new Error("save restore не verified");
@@ -151,7 +142,26 @@ try {
 } catch (e) {
   console.error("ERROR:", String((e as Error).message).slice(0, 400));
   exitCode = 1;
+  try {
+    // восстановление при частичном выполнении — тоже по ID инъекции, с гардом (452 №1)
+    const w = wsOf();
+    if (w) {
+      const rooms = (w.model.rooms2 ?? {}) as Record<string, Record<string, unknown>>;
+      const rid = Object.keys(rooms)[0];
+      if (rid) {
+        const touched = w.apply("450-experiment-restore", (m: Model) => restoreOwnByIds(m, rid, OWN));
+        console.error(`restore (catch): контейнеров с правками ${touched}`);
+        if (roGuard !== null) await roGuard.assertUnchanged("save:restore-catch");
+        const s = await call("project_save", {}) as { verified?: boolean };
+        console.error(`save (restore-catch): verified=${String(s["verified"])}`);
+        await delay(5500);
+      }
+    }
+  } catch (re) { console.error("restore (catch) НЕ УДАЛСЯ:", String((re as Error).message).slice(0, 250)); }
 } finally {
+  try {
+    if (roGuard !== null) await roGuard.checkFinal("итог");
+  } catch (fe) { console.error("finally НЕ УДАЛСЯ:", String((fe as Error).message).slice(0, 300)); exitCode = 1; }
   await closeBrowser().catch(() => {});
 }
 console.log("EXIT:", exitCode);
