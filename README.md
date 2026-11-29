@@ -316,6 +316,11 @@ comment_add / comments_list  # текстовые комментарии с ук
                           #  текст до 600 символов, шрифт 8..30, привязка к предмету, url
 model_validate            # проверка геометрии перед сохранением
 render_plan               # PNG плана
+project_export_pdf        # PDF-альбом чертежей для бригады (PRO): листы $Printer.plans
+                          #  (без sheets — все непустые), ориентация, обложка/легенды;
+                          #  сайт временно пишет PDF на сервер (pdf_file_api/pdf_download);
+                          #  файл — в ~/.remplanner-mcp/exports/
+project_export_png        # PNG одного листа ($Printer.png, клиентский, PRO); файл — в exports/
 project_save              # сохранение с бэкапом и сверкой
                           # (в ответе will_delete — число удаляемых объектов сервера
                           # по каждой коллекции model_get: walls, openings, items,
