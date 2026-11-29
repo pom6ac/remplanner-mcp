@@ -362,6 +362,67 @@ try {
   console.log(`сеть PDF-фазы (итог): ${pdfUrls.length} запросов; pdf_download: ${pdfUrls.filter((u) => /pdf_download/.test(u)).length}`);
   }
 
+  // === Фаза D: 3D — состояние загрузчика, consoleCatcher, visualGetRenderAsBlob ===
+  console.log("=== Фаза D: 3D-диагностика состояния ===");
+  if (!wantPhase("D")) console.log("пропущена (REMPLANNER_PROBE_PHASES=" + PHASES + ")");
+  else try {
+    await page.goto(`${BASE}/planner/visual/`, { waitUntil: "domcontentloaded", timeout: 90_000 });
+    await page.waitForTimeout(35_000);
+    const diag = await page.evaluate(() => {
+      const w = window as any;
+      const out: Record<string, unknown> = {};
+      out.bodyData = {
+        object_id: document.body.getAttribute("data-object-id") ? "set" : "null",
+        plan_id: document.body.getAttribute("data-plan_id") ? "set" : "null",
+        save_id: document.body.getAttribute("data-save_id") ? "set" : "null",
+      };
+      out.paint_scene = !!document.querySelector("#paint_scene");
+      const loader = document.querySelector("#loader, .loader, #rplanner_loader");
+      out.loader = loader ? { text: (loader.textContent ?? "").slice(0, 120), visible: true } : null;
+      out.modals = [...document.querySelectorAll("[class*=modal]")].filter((e) => (e as HTMLElement).offsetParent !== null).map((e) => (e.textContent ?? "").slice(0, 100)).slice(0, 5);
+      out.consoleCatcher = (w.consoleCatcher_messages ?? []).slice(-8).map((m: unknown) => JSON.stringify(m).slice(0, 200));
+      out.rplanner_sandbox = typeof w.rplanner_sandbox;
+      return out;
+    });
+    console.log("состояние 3D:", JSON.stringify(diag).slice(0, 1600));
+    // программный снимок через visualGetRenderAsBlob (путь ИИ-рендеров)
+    const blobRes = await page.evaluate(async () => {
+      const w = window as any;
+      if (typeof w.visualGetRenderAsBlob !== "function") return { error: "нет visualGetRenderAsBlob" };
+      try {
+        const { blob } = await w.visualGetRenderAsBlob({ strWxH: "screen" });
+        if (!blob) return { error: "blob=null" };
+        const bmp = await createImageBitmap(blob);
+        const c = document.createElement("canvas");
+        c.width = Math.min(bmp.width, 400); c.height = Math.min(bmp.height, 300);
+        const g = c.getContext("2d")!;
+        g.drawImage(bmp, 0, 0, c.width, c.height);
+        const d = g.getImageData(0, 0, c.width, c.height).data;
+        const colors = new Set<string>();
+        let bg = 0, total = 0;
+        for (let i = 0; i < d.length; i += 64) {
+          const r = d[i]!, gg = d[i + 1]!, b = d[i + 2]!;
+          total++;
+          colors.add(`${r >> 4},${gg >> 4},${b >> 4}`);
+          if (Math.abs(r - 102) < 12 && Math.abs(gg - 102) < 12 && Math.abs(b - 102) < 12) bg++;
+        }
+        return { size: blob.size, type: blob.type, pixels: { sampled: total, bgShare: +(bg / total).toFixed(3), distinctColors4bit: colors.size } };
+      } catch (e) { return { error: String(e).slice(0, 200) }; }
+    });
+    console.log("visualGetRenderAsBlob:", JSON.stringify(blobRes));
+    // статус запроса setup/api/visual/
+    const visReq: string[] = await page.evaluate(() => {
+      const out: string[] = [];
+      for (const e of performance.getEntriesByType("resource")) {
+        if (/api\/visual/.test(e.name)) out.push(`${e.name.split("?")[0]} dur=${Math.round(e.duration)}ms size=${(e as PerformanceResourceTiming).transferSize}`);
+      }
+      return out;
+    });
+    console.log("запросы api/visual:", JSON.stringify(visReq));
+  } catch (e) {
+    check(false, `3D-диагностика: ${String((e as Error).message).slice(0, 200)}`);
+  }
+
   // модель не менялась от фаз B/C (фаза A уже сверена)
   const got3: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
   const diffs3: string[] = [];
