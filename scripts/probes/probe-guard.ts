@@ -315,6 +315,18 @@ export function guardedSave(guard: ReadonlyGuard, save: () => Promise<unknown>):
 }
 
 /**
+ * Итоговый код выхода пробы (ревью 456 №2): результат финальной сверки
+ * READONLY (checkFinal) обязан участвовать в коде выхода. Раньше скрипты
+ * завершались process.exit(локальный exitCode), затирая process.exitCode=1,
+ * выставленный checkFinal при расхождении контрольного проекта, — возможен
+ * был успешный статус при изменённом READONLY. Расхождение — ненулевой код
+ * всегда; иначе — локальный код.
+ */
+export function finalExitCode(localExit: number, finalChanged: boolean): number {
+  return finalChanged ? 1 : localExit;
+}
+
+/**
  * Гард «план в редакторе == сервер» (№6г ревью 355) — ядро, FAIL-CLOSED: если план
  * редактора не определён (compat нет или plan_id пуст/undefined) — отказ, а не
  * пропуск сверки (в прогоне 354-dev.log ветка `openedPlan !== undefined` молча

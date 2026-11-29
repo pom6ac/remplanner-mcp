@@ -172,6 +172,17 @@ export const PRO_PARTIAL_TOOLS: Record<string, ProPartial> = {
   // объединение выводов воды (этап 360): гейтится ключ part — одиночные выводы
   // (PRO-инструменты, клик на цель); разделение unset — не гейтится (контекстное меню)
   waterspot_merge: { editorKeys: PRO_WATER_SPOT_SINGLES, label: "одиночные выводы воды (объединение в комбинированный)" },
+  // штукатурка (этап 450, лист «Штукатурка»): все 4 apply-ключа is_pro
+  // (отчёт 430 п.1; на free NOT_AVAILABLE_ON_TARIFF); снятие не гейтится (ластик)
+  room_plaster_apply: {
+    editorKeys: ["plaster_visual", "plaster_full", "plaster_visual_ceiling", "plaster_full_ceiling"],
+    label: "штукатурка (лист «Штукатурка»)",
+  },
+  // изоляция (этап 450, лист «Изоляция»): все 6 apply-ключей is_pro (отчёт 430 п.1)
+  room_isolation_apply: {
+    editorKeys: ["isolation_cotton", "isolation_penoplex", "isolation_zips", "isolation_soundline", "isolation_membrane", "isolation_roll"],
+    label: "изоляция (лист «Изоляция»)",
+  },
 };
 
 /** Все инструменты реестра, которые гейтятся (add/update). */
