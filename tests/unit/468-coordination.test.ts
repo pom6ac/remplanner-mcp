@@ -50,7 +50,7 @@ const get = (rep: CoordinationReport, key: string): AuditResult => {
   return r;
 };
 
-test("координация: техника — розетка/вода/слив рядом → pass", () => {
+test("координация: техника — розетка и вода рядом → pass; слива в модели нет → unknown", () => {
   const m = baseModel([
     item("pmm1", "dishwasher_built_in", 100, 100),
     item("s1", "socket", 150, 100, { plan: { sockets: 1 } }),
@@ -59,7 +59,11 @@ test("координация: техника — розетка/вода/сли�
   const rep = run(m);
   assert.equal(get(rep, "coord.appliance.pmm1.power").status, "pass");
   assert.equal(get(rep, "coord.appliance.pmm1.water").status, "pass");
-  assert.equal(get(rep, "coord.appliance.pmm1.drain").status, "pass");
+  // 473 (ревью №9): водорозетка — не слив; соседняя мойка — не точка слива.
+  // Точек слива в модели нет — отсутствие не доказано → unknown, не pass
+  const drain = get(rep, "coord.appliance.pmm1.drain");
+  assert.equal(drain.status, "unknown");
+  assert.match(drain.explanation, /нет ни одного источника|не доказано/);
 });
 
 test("координация: розетки есть в модели, но далеко от ПММ → conflict", () => {

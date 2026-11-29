@@ -13,6 +13,7 @@ import { loadSession } from "../../src/session.ts";
 import { STATE_PATH } from "../../src/config.ts";
 import { httpRequestJson } from "../../src/http.ts";
 import { parseLoadResponse } from "../../src/api.ts";
+import { maskId } from "./468-html-summary.ts";
 
 const DEV_OBJECT = process.env["REMPLANNER_DEV_OBJECT_ID"];
 const DEV_PLAN = process.env["REMPLANNER_DEV_PLAN_ID"];
@@ -60,13 +61,19 @@ async function get(objectId: string, planId?: string): Promise<Raw> {
 function summarize(r: Raw, label: string): void {
   const parsed = parseLoadResponse(r as never);
   log(`\n== ${label} ==`);
-  log(`object_id=${parsed.object_id} plan_id=${parsed.plan_id} floor_id=${String((r as Record<string, unknown>)["floor_id"] ?? "")} save_id=${parsed.save_id} units=${parsed.units}`);
+  // 473 (ревью №1): ID — после проверки формата (parseLoadResponse/maskId);
+  // floors и switches — только агрегаты формы, никакой сериализации значений
+  log(`object_id=${maskId(parsed.object_id)} plan_id=${maskId(parsed.plan_id)} floor_id=${maskId(r.floor_id)} save_id=${maskId(parsed.save_id)} units=${parsed.units}`);
   log(`data: bytes=${(r.data as string | undefined)?.length ?? 0} data_empty=${parsed.data_empty === true}`);
   const modelPlanId = (parsed.model as Record<string, unknown> | undefined)?.["plan_id"];
-  log(`model.plan_id=${String(modelPlanId ?? "<нет>")}`);
-  log(`floors (JSON): ${JSON.stringify(r.floors)}`);
+  log(`model.plan_id=${maskId(modelPlanId)}`);
+  const fl = r.floors;
+  const floorsDesc = fl !== null && typeof fl === "object"
+    ? `object keys=${Object.keys(fl as Record<string, unknown>).length} values_numeric=${Object.values(fl as Record<string, unknown>).every((v) => /^\d+$/.test(String(v ?? "")))}`
+    : `type=${fl === null ? "null" : typeof fl}`;
+  log(`floors: ${floorsDesc}`);
   const sw = r.switches;
-  log(`switches (JSON): ${Array.isArray(sw) ? `len=${sw.length}` : JSON.stringify(sw)}`);
+  log(`switches: ${Array.isArray(sw) ? `array len=${sw.length}` : sw === null || typeof sw !== "object" ? `type=${String(sw)}` : `object keys=${Object.keys(sw as Record<string, unknown>).length}`}`);
 }
 
 // --- 1) dev-объект: чтение без plan_id (сервер отдаёт активную планировку) ---
@@ -102,8 +109,8 @@ await sleep(2500);
 const after = await get(DEV_OBJECT, DEV_PLAN);
 const mainParsed = parseLoadResponse(after as never);
 log(`\n== контроль ==`);
-log(`readonly plan_id ответа=${String(ro.plan_id ?? "")} ожидался=${READONLY_PLAN} match=${String(ro.plan_id ?? "") === READONLY_PLAN}`);
-log(`readonly save_id=${String(ro.save_id ?? "")}`);
-log(`dev save_id после=${mainParsed.save_id} data_bytes=${(after["data"] as string | undefined)?.length ?? 0}`);
+log(`readonly plan_id ответа=${maskId(ro.plan_id)} ожидался=${READONLY_PLAN} match=${String(ro.plan_id ?? "") === READONLY_PLAN}`);
+log(`readonly save_id=${maskId(ro.save_id)}`);
+log(`dev save_id после=${maskId(mainParsed.save_id)} data_bytes=${(after["data"] as string | undefined)?.length ?? 0}`);
 log("OK probe 1 complete");
 process.exit(0);

@@ -85,7 +85,9 @@ const mm = (value: number): Quantity => ({ value: Math.round(value), unit: "mm" 
 const RE_SOCKET = /socket|розетк/i;
 const RE_SWITCH = /switch|выключ/i;
 const RE_HATCH = /hatch|ревиз|люк/i;
-const RE_DRAIN_SOURCE = /waterspot|drain|siphon|kanal|слив/i;
+// вода и слив разделены по назначению (ревью 473 №9): водорозетка (waterspot)
+// — источник ВОДЫ, но не слива; слив — сифон/канализация/дренаж
+const RE_DRAIN_SOURCE = /siphon|drain|kanal|слив/i;
 const RE_WATER_SOURCE = /waterspot|water_|коллектор|гребенк/i;
 const RE_GAS = /gas|газ/i;
 
@@ -205,12 +207,10 @@ function connectionNear(
     consider(p.site_id, `труба ${p.type}`, dist((p.from[0]! + p.to[0]!) / 2, (p.from[1]! + p.to[1]!) / 2), "в радиусе");
   }
   if (what !== "conditioner_drain") {
-    // прибор-сосед с нужным подключением (мойка рядом — слив/вода рядом)
-    const neighborRe = what === "drain" ? /sink|мойк/i : /sink|washer|boiler|water_/i;
-    for (const it of cm.items) {
-      if (it.site_id === app.site_id || it.demount) continue;
-      if (neighborRe.test(it.name)) consider(it.site_id, it.name, dist(it.x_mm, it.y_mm), "в радиусе");
-    }
+    // эвристика «соседний прибор» УДАЛЕНА (ревью 473 №9): мойка рядом с ПММ —
+    // не точка подключения и не основание для pass. Вода — водорозетка/
+    // коллектор или подключённая труба; слив — сифон/канализация или
+    // подключённая труба. Нет ни одного источника в модели — unknown.
   }
   return { found: foundLabel, anyInModel, distance_mm: distance, source_id: sourceId };
 }
@@ -375,12 +375,16 @@ function furnitureChecks(cm: CompactModel, profile: CoordinationProfile): AuditR
     }));
   } else {
     for (const h of hatches) {
-      const blocker = blockerOf(h.x_mm, h.y_mm);
+      // пересечение КОНТУРОВ люка и мебели (ревью 473 доп. major 2): центр люка
+      // вне мебели, но контуры пересекаются (частичное перекрытие) — тоже
+      // ручная сверка; плюс точечная проверка центра с запасом профиля
+      const hatchPoly = framePoly(frameOf(h));
+      const blocker = furniture.find((f) => polysIntersect(hatchPoly, framePoly(frameOf(f)))) ?? blockerOf(h.x_mm, h.y_mm);
       out.push(result({
         key: `coord.furniture.hatch.${h.site_id}`, check: `Мебель над люком ${h.name} ${h.site_id}`, section: "manual",
         status: blocker ? "unknown" : "pass", objects: blocker ? [blocker.site_id, h.site_id] : [h.site_id], sources: ["model"],
         explanation: blocker
-          ? `Люк ${h.site_id} под контуром ${blocker.name} ${blocker.site_id} на виде сверху — ручная сверка в разрезе.`
+          ? `Люк ${h.site_id} пересекается с контуром ${blocker.name} ${blocker.site_id} на виде сверху (запас ${margin} мм) — ручная сверка в разрезе.`
           : `Люк ${h.site_id} не перекрыт мебелью на виде сверху.`,
         needs: blocker ? ["доступ к люку: ручная сверка в разрезе"] : [],
       }));
@@ -600,9 +604,9 @@ function floorLevelChecks(model: unknown, profile: CoordinationProfile, survey: 
   // соседства — по СЫРОЙ модели (см): стены и полигоны комнат в одних единицах.
   // Соседство определяется ГЕОМЕТРИЧЕСКИ у конкретного проёма (ревью 469 №11):
   // дверь на стене задаёт пролёт по оси; комнаты — по сторонам стены с учётом
-  // толщины, чьи рёбра перекрывают пролёт двери. Фиксированный допуск 10 см
-  // на совпадение концов ребра не используется (терял частичное совпадение
-  // ребра с длинной стеной и пару помещений при толщине стены 30 см).
+  // толщины, чьи рёбра перекрывают пролёт двери. Ребро комнаты должно лежать
+  // в полосе толщины стены (до грани): зазор между гранью и контуром комнаты
+  // исключает пару (ревью 473 №11 — добавочный запас не маскирует зазор).
   const m = model as Model;
   const rooms2 = (m.rooms2 ?? {}) as Record<string, { polygon?: Array<{ x: number; y: number }>; zones?: Array<{ name?: string }> }>;
   const roomName = (id: string): string => rooms2[id]?.zones?.[0]?.name ?? id;
@@ -625,8 +629,10 @@ function floorLevelChecks(model: unknown, profile: CoordinationProfile, survey: 
     const nx = -uy;
     const ny = ux;
     // ребро комнаты лежит на стене: расстояние до оси в пределах толщины
-    // (внутренняя грань на depth/2) плюс небольшой допуск распознавания
-    const lineTol = (w.depth ?? 0) / 2 + 10;
+    // (внутренняя грань на depth/2) плюс допуск распознавания 5 мм. Добавочный
+    // запас больше НЕ используется (ревью 473 №11): зазор между гранью стены и
+    // контуром комнаты — помещение не примыкает к проёму, пара не собирается
+    const lineTol = (w.depth ?? 0) / 2 + 0.5;
     const proj = (p: { x: number; y: number }): number => (p.x - w.p1.x) * ux + (p.y - w.p1.y) * uy;
     const distToLine = (p: { x: number; y: number }): number => Math.abs(-(p.x - w.p1.x) * uy + (p.y - w.p1.y) * ux);
     type Side = { room: string; from: number; to: number };

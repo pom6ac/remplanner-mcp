@@ -44,7 +44,7 @@ test("assertPlanInListing: plan в списке — молчит; не в спи
 });
 
 test("assertPlanInListing: список не распознан — проверка ничего не доказывает", () => {
-  assertPlanInListing({ plans: [], complete: false, partial: false }, "333333", "1"); // не бросает
+  assertPlanInListing({ plans: [], complete: false, partial: false, container_found: false }, "333333", "1"); // не бросает
 });
 
 // ---------------------------------------------------------------- сравнение
@@ -140,7 +140,10 @@ test("compare: симметричные кандидаты — взаимно-б
   b.items = [item("p2", "chair", 1000, 1600), item("p3", "chair", 1000, 400)]; // оба в радиусе 10×100=1000
   const rep = compareCompactModels(a, b, { tolerance_mm: 100 });
   const f = cat(rep, "furniture");
-  assert.equal(f.ambiguous.length + f.added.length + f.removed.length, b.items.length);
+  // 473 (доп. major 1): спорная связь — «нет данных» для ВСЕХ вершин, в обоих
+  // направлениях: добавления/удаления нет
+  assert.equal(f.ambiguous.length, 3);
+  assert.equal(f.added.length + f.removed.length, 0);
   assert.ok(rep.summary.has_ambiguous);
 });
 

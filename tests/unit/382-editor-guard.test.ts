@@ -71,7 +71,7 @@ function wsMock(model: Model): { ws: Workspace; openEditorCalls: () => number } 
   const deps: WorkspaceDeps = {
     session: { cookies: [] },
     async loadModel(): Promise<LoadedModel> {
-      return { object_id: "0", plan_id: "1", save_id: "s1", units: "cm", data_empty: false, model: structuredClone(model) as unknown as Record<string, unknown> };
+      return { object_id: "0", plan_id: "1", save_id: "11", units: "cm", data_empty: false, model: structuredClone(model) as unknown as Record<string, unknown> };
     },
     async openEditor() { openEditorCalls++; return editor; },
   };
@@ -229,11 +229,11 @@ function routePage(payload: string, opts: { method?: string; fetchFails?: boolea
   };
 }
 
-const SAFE_PAYLOAD = JSON.stringify({ object_id: "123", plan_id: "1", save_id: "s1", units: "cm", data: JSON.stringify({ walls: {} }) });
+const SAFE_PAYLOAD = JSON.stringify({ object_id: "123", plan_id: "1", save_id: "11", units: "cm", data: JSON.stringify({ walls: {} }) });
 const EVIL_NAME = "<img src=x onerror=alert(1)>";
 const evilPayload = (): string =>
   JSON.stringify({
-    object_id: "123", plan_id: "1", save_id: "s1", units: "cm",
+    object_id: "123", plan_id: "1", save_id: "11", units: "cm",
     data: JSON.stringify({ custom_plans: { sh1: SHEET({ name: EVIL_NAME }) } }),
   });
 
@@ -297,12 +297,12 @@ test("382 major21: assertPlannerModelResponse — таблица ответов 
   );
   assert.doesNotThrow(() => assertPlannerModelResponse(SAFE_PAYLOAD), "безопасная модель — проход");
   assert.doesNotThrow(
-    () => assertPlannerModelResponse(JSON.stringify({ object_id: "1", plan_id: "1", save_id: "s", units: "cm", data: "" })),
+    () => assertPlannerModelResponse(JSON.stringify({ object_id: "1", plan_id: "1", save_id: "1", units: "cm", data: "" })),
     "пустой проект (data='') — проход",
   );
   assert.doesNotThrow(
     () => assertPlannerModelResponse(JSON.stringify({
-      object_id: "1", plan_id: "1", save_id: "s", units: "cm",
+      object_id: "1", plan_id: "1", save_id: "1", units: "cm",
       data: JSON.stringify({ custom_plans: { sh1: SHEET({ name: "Mom's room & гостиная" }) } }),
     })),
     "сущность в имени — текст, не тег (№24) — проход",
@@ -327,7 +327,7 @@ function wsWithRealOpenEditor(payload: string): { ws: Workspace; calls: { fulfil
   const deps: WorkspaceDeps = {
     session: { cookies: [] },
     async loadModel(): Promise<LoadedModel> {
-      return { object_id: "123", plan_id: "1", save_id: "s1", units: "cm", data_empty: false, model: baseModel() as unknown as Record<string, unknown> };
+      return { object_id: "123", plan_id: "1", save_id: "11", units: "cm", data_empty: false, model: baseModel() as unknown as Record<string, unknown> };
     },
     async openEditor(session, objectId, planId, editorOpts) {
       return openEditorInContext(session, objectId, planId, context as never, 2000, editorOpts) as unknown as EditorLike;

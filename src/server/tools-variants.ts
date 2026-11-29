@@ -42,12 +42,17 @@ export function variantTools(ctx: ServerContext): Record<string, import("./toolk
 
   /**
    * Компактная модель планировки по GET (только чтение).
-   * Различение случаев (ревью 469 №4):
+   * Различение случаев (ревью 469 №4, 473 №4):
    *  - подтверждённый перечнем пустой вариант (новая/очищенная модель) —
-   *    валидная пустая модель, открывается без ошибки;
-   *  - пустой ответ БЕЗ подтверждения привязки — недостаток данных (NOT_FOUND):
+   *    валидная пустая модель, открывается без ошибки; подтверждение —
+   *    ПО КАЖДУЮ запрошенную планировку: строка перечня с этим plan_id
+   *    (перечень частичный строки не отменяет — ревью 473 №4);
+   *  - пустой ответ БЕЗ подтверждения — недостаток данных (NOT_FOUND):
    *    сайт молча отдаёт пустую data на неверный plan_id (проба 468-1);
+   *  - непустая модель БЕЗ echo plan_id и без подтверждения перечнем —
+   *    тоже NOT_FOUND (привязка не доказана; ревью 473 №4);
    *  - несовпадение пары id в ответе с запрошенной — NOT_FOUND.
+   *  Причины различимы в details.reason (ревью 473 №4).
    */
   const compactOf = async (objectId: string, planId: string, opts: { confirmed?: boolean } = {}): Promise<{ compact: CompactModel; raw: Record<string, unknown> }> => {
     const loaded = await ctx.loadPlanModel(session(), objectId, planId);
@@ -55,7 +60,7 @@ export function variantTools(ctx: ServerContext): Record<string, import("./toolk
       throw new McpError(
         "NOT_FOUND",
         `сервер вернул пару object/plan ${loaded.object_id}/${loaded.plan_id} вместо запрошенной ${objectId}/${planId} — привязка plan_id не подтверждена`,
-        { details: { object_id: objectId, plan_id: planId, returned_plan_id: loaded.plan_id } },
+        { details: { reason: "plan_pair_mismatch", object_id: objectId, plan_id: planId, returned_plan_id: loaded.plan_id } },
       );
     }
     if (loaded.data_empty) {
@@ -66,7 +71,16 @@ export function variantTools(ctx: ServerContext): Record<string, import("./toolk
       throw new McpError(
         "NOT_FOUND",
         `планировка ${planId} объекта ${objectId} вернулась пустой (save_id ${loaded.save_id}), привязка plan_id не подтверждена перечнем — сайт молча отдаёт пустую модель на неверный plan_id; проверьте variant_list`,
-        { details: { object_id: objectId, plan_id: loaded.plan_id, save_id: loaded.save_id } },
+        { details: { reason: "empty_unconfirmed", object_id: objectId, plan_id: loaded.plan_id, save_id: loaded.save_id } },
+      );
+    }
+    if (loaded.plan_id === "" && !opts.confirmed) {
+      // положительное свидетельство привязки отсутствует: нет echo plan_id и
+      // нет строки перечня (ревью 473 №4)
+      throw new McpError(
+        "NOT_FOUND",
+        `сервер не вернул plan_id для запрошенной планировки ${planId} объекта ${objectId}, привязка не подтверждена перечнем — сравнение чужой модели недопустимо; проверьте variant_list`,
+        { details: { reason: "no_echo_unconfirmed", object_id: objectId, plan_id: planId } },
       );
     }
     // штатная нормализация коллекций (ревью 469 №8): модель без опущенных
@@ -127,10 +141,13 @@ export function variantTools(ctx: ServerContext): Record<string, import("./toolk
         const { listing } = await listingOf(objectId);
         assertPlanInListing(listing, objectId, planA);
         assertPlanInListing(listing, objectId, planB);
+        // подтверждение привязки — ПО КАЖДЫЙ id по строке перечня (ревью 473 №4):
+        // частичный перечень не отменяет подтверждение найденной строкой
+        const confirmed = (planId: string): boolean => listing.plans.some((p) => p.plan_id === planId);
         // подтверждённые перечнем варианты: пустая модель валидна (№4 ревью 469)
         const [a, b] = await Promise.all([
-          compactOf(objectId, planA, { confirmed: listing.complete }),
-          compactOf(objectId, planB, { confirmed: listing.complete }),
+          compactOf(objectId, planA, { confirmed: confirmed(planA) }),
+          compactOf(objectId, planB, { confirmed: confirmed(planB) }),
         ]);
         const report: VariantCompareReport = compareCompactModels(a.compact, b.compact, {
           tolerance_mm: args["tolerance_mm"] as number,

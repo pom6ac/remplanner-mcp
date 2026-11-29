@@ -23,9 +23,17 @@ export type PlannerHtmlSummary = {
   active_items: number;
   /** У body страницы есть атрибут data-plan_id. */
   body_has_plan_id: boolean;
-  /** Контейнер #planner_subobjects найден. */
+  /** Контейнер #planner_subobjects найден — флаг из распознавания контейнера
+   *  (ревью 473: не выводится из complete/partial). */
   container_found: boolean;
 };
+
+/** ID наружу — только числовая строка (ревью 473 №1): нечисловое значение —
+ *  маска, сам текст наружу не идёт. */
+export function maskId(value: unknown): string {
+  const s = String(value ?? "");
+  return /^\d+$/.test(s) ? s : "<не-числовой>";
+}
 
 /** Агрегаты страницы /planner/ по белому списку: только счётчики и признаки. */
 export function summarizePlannerHtml(html: string): PlannerHtmlSummary {
@@ -42,7 +50,7 @@ export function summarizePlannerHtml(html: string): PlannerHtmlSummary {
     distinct_floor_ids: new Set(listing.plans.map((p) => p.floor_id ?? "")).size,
     active_items: listing.plans.filter((p) => p.active).length,
     body_has_plan_id: /\bdata-plan_id\s*=/.test(bodyTag),
-    container_found: listing.complete || listing.partial,
+    container_found: listing.container_found,
   };
 }
 

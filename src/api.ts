@@ -178,6 +178,20 @@ export type LoadedModel = {
   floors?: unknown;
 };
 
+/**
+ * ID из ответа сайта — только числовая строка (ревью 473 №1): нечисловое
+ * значение не выводится и не используется (в ошибках и логах — маска, само
+ * значение наружу не идёт).
+ */
+const NUMERIC_ID_RE = /^\d+$/;
+function requireIdField(name: string, value: unknown): string {
+  const s = String(value ?? "");
+  if (s !== "" && !NUMERIC_ID_RE.test(s)) {
+    throw new McpError("SITE_ERROR", `в ответе загрузки поле ${name} не является числовым id — значение скрыто (в вывод не попадает)`);
+  }
+  return s;
+}
+
 /** Разбор ответа GET /setup/api/planner/: data — строка JSON модели. */
 export function parseLoadResponse(body: RawLoadResponse): LoadedModel {
   if (typeof body?.data !== "string") {
@@ -191,9 +205,9 @@ export function parseLoadResponse(body: RawLoadResponse): LoadedModel {
     throw new McpError("SITE_ERROR", "строка data не является JSON модели");
   }
   return {
-    object_id: String(body.object_id ?? ""),
-    plan_id: String(body.plan_id ?? ""),
-    save_id: String(body.save_id ?? ""),
+    object_id: requireIdField("object_id", body.object_id),
+    plan_id: requireIdField("plan_id", body.plan_id),
+    save_id: requireIdField("save_id", body.save_id),
     units: body.units ?? "cm",
     model,
     data_empty: body.data.trim() === "",

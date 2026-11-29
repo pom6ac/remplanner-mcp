@@ -46,61 +46,148 @@ export type PlanListing = {
   /** Найдены элементы списка, но контейнер #planner_subobjects не подтверждён —
    *  перечень частичный (ревью 469 №2): вызывающий код предупреждает. */
   partial: boolean;
+  /** Контейнер #planner_subobjects найден (флаг вычисляется при распознавании
+   *  контейнера, ревью 473: счётчик не выводится из complete/partial). */
+  container_found: boolean;
 };
 
-/** Атрибут тега: значения в двойных или одинарных кавычках (ревью 469 №2). */
-const ATTR = (tag: string, name: string): string | null => {
-  const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i").exec(tag);
-  if (!m) return null;
-  return m[1] ?? m[2] ?? m[3] ?? null;
-};
+/** Атрибут тега: значение атрибута из разобранного тега (ревью 469 №2). */
+const ATTR = (tag: HtmlTag, name: string): string | null => tag.attrs.get(name) ?? null;
 
 const stripTags = (s: string): string => s.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
 
-/**
- * Границы контейнера #planner_subobjects: индекс символа ПОСЛЕ открывающего
- * тега и индекс закрывающего тега (баланс одноимённых тегов). null — контейнер
- * не найден (разметка списка не подтверждена; ревью 469 №2).
- */
-function containerRange(html: string): { from: number; to: number } | null {
-  const open = /<([a-zA-Z]+)\b[^>]*\bid\s*=\s*(?:"planner_subobjects"|'planner_subobjects'|planner_subobjects)[^>]*>/i.exec(html);
-  if (!open) return null;
-  const tagName = open[1]!.toLowerCase();
-  const tagRe = new RegExp(`<(/?)${tagName}\\b[^>]*>`, "gi");
-  tagRe.lastIndex = open.index + open[0].length;
-  let depth = 1;
-  let m: RegExpExecArray | null;
-  while ((m = tagRe.exec(html)) !== null) {
-    depth += m[1] === "/" ? -1 : 1;
-    if (depth === 0) return { from: open.index + open[0].length, to: m.index };
+/** Разобранный тег HTML (ревью 473 №2): границы атрибутов учитываются —
+ *  символ ">" внутри значения атрибута (title="x > y") не завершает тег. */
+type HtmlTag = {
+  /** Имя тега в нижнем регистре. */
+  name: string;
+  /** Закрывающий тег (включая самозакрытый `<tag … />`). */
+  closing: boolean;
+  /** Самозакрытый тег — в баланс одноимённых тегов не входит. */
+  selfClosing: boolean;
+  /** Атрибуты: имя (нижний регистр) → значение (в кавычках или без). */
+  attrs: Map<string, string>;
+  /** Индекс символа "<" и индекс ПОСЛЕ ">" в исходной строке. */
+  start: number;
+  end: number;
+};
+
+function parseTagAt(html: string, start: number): HtmlTag | null {
+  let i = start + 1;
+  let closing = false;
+  if (html[i] === "/") {
+    closing = true;
+    i++;
   }
-  // закрывающий тег не найден (обрезанная страница) — до конца документа
-  return { from: open.index + open[0].length, to: html.length };
+  const nameMatch = /^[a-zA-Z][a-zA-Z0-9-]*/.exec(html.slice(i, i + 64));
+  if (!nameMatch) return null;
+  const name = nameMatch[0]!.toLowerCase();
+  i += nameMatch[0]!.length;
+  const attrs = new Map<string, string>();
+  let selfClosing = false;
+  while (i < html.length) {
+    while (i < html.length && /\s/.test(html[i]!)) i++;
+    const ch = html[i];
+    if (ch === undefined) return null;
+    if (ch === ">") return { name, closing, selfClosing, attrs, start, end: i + 1 };
+    if (ch === "/" ) {
+      if (html[i + 1] === ">") return { name, closing: true, selfClosing: true, attrs, start, end: i + 2 };
+      i++;
+      continue;
+    }
+    // имя атрибута
+    const am = /^[^\s=/>]+/.exec(html.slice(i));
+    if (!am) {
+      i++;
+      continue;
+    }
+    const attrName = am[0]!.toLowerCase();
+    i += am[0]!.length;
+    while (i < html.length && /\s/.test(html[i]!)) i++;
+    if (html[i] !== "=") {
+      attrs.set(attrName, "");
+      continue;
+    }
+    i++;
+    while (i < html.length && /\s/.test(html[i]!)) i++;
+    const q = html[i];
+    if (q === '"' || q === "'") {
+      const endQ = html.indexOf(q, i + 1);
+      attrs.set(attrName, endQ === -1 ? html.slice(i + 1) : html.slice(i + 1, endQ));
+      i = endQ === -1 ? html.length : endQ + 1;
+    } else {
+      const vm = /^[^\s>]+/.exec(html.slice(i));
+      attrs.set(attrName, vm ? vm[0]! : "");
+      i += vm ? vm[0]!.length : 0;
+    }
+  }
+  return null; // тег не закрыт до конца документа — не тег
+}
+
+/** Последовательный разбор всех тегов документа (кавычки в атрибутах учтены). */
+function scanTags(html: string): HtmlTag[] {
+  const tags: HtmlTag[] = [];
+  let i = html.indexOf("<");
+  while (i !== -1) {
+    if (html.startsWith("<!--", i)) {
+      const end = html.indexOf("-->", i + 4);
+      i = end === -1 ? html.indexOf("<", html.length) : html.indexOf("<", end + 3);
+      continue;
+    }
+    const tag = parseTagAt(html, i);
+    if (tag !== null) {
+      tags.push(tag);
+      i = html.indexOf("<", tag.end);
+    } else {
+      i = html.indexOf("<", i + 1);
+    }
+  }
+  return tags;
+}
+
+/** Диапазон контейнера #planner_subobjects: null — не найден; closed:false —
+ *  закрывающий тег не найден (обрезанная страница → complete:false, ревью 473 №2). */
+function findContainer(html: string, tags: HtmlTag[]): { from: number; to: number; closed: boolean } | null {
+  const openIdx = tags.findIndex((t) => !t.closing && !t.selfClosing && t.attrs.get("id") === "planner_subobjects");
+  if (openIdx === -1) return null;
+  const open = tags[openIdx]!;
+  let depth = 1;
+  for (let k = openIdx + 1; k < tags.length; k++) {
+    const t = tags[k]!;
+    if (t.name !== open.name || t.selfClosing) continue;
+    depth += t.closing ? -1 : 1;
+    if (depth === 0) return { from: open.end, to: t.start, closed: true };
+  }
+  // закрывающий тег не найден (обрезанная страница) — контейнер неполный
+  return { from: open.end, to: html.length, closed: false };
 }
 
 /**
  * Разобрать серверный перечень этажей/планировок из HTML страницы /planner/.
- * Элемент списка — тег с классом planner_subobjects_listing_item; у плана —
- * атрибут data-plan_id, у этажа — data-floor_id (этаж может быть родителем).
- * Текст элемента — название; class active — активная планировка.
- * Разбор ограничен контейнером #planner_subobjects (ревью 469 №2): совпадение
- * класса вне контейнера не считается элементом списка; элементы вне
+ * Элемент списка — тег с ТОЧНЫМ токеном класса planner_subobjects_listing_item
+ * (ревью 473 №2: подстрока в другом классе или в значении атрибута — не элемент);
+ * у плана — атрибут data-plan_id, у этажа — data-floor_id (этаж может быть
+ * родителем). Текст элемента — название; токен active в class — активная
+ * планировка. Разбор ограничен контейнером #planner_subobjects (ревью 469 №2):
+ * совпадение класса вне контейнера не считается элементом списка; элементы вне
  * контейнера (или без контейнера) возвращаются как частичные (partial).
+ * Обрезанный контейнер (нет закрывающего тега) — complete:false (ревью 473 №2).
  */
 export function parsePlanListing(html: string): PlanListing {
-  const container = containerRange(html);
+  const tags = scanTags(html);
+  const container = findContainer(html, tags);
   const plans: PlannerPagePlan[] = [];
   let outside = 0;
   // последовательный проход: последний встреченный data-floor_id — этаж-родитель
   let lastFloor: string | null = null;
-  const tagRe = /<[^>]+>/g;
-  let match: RegExpExecArray | null;
-  while ((match = tagRe.exec(html)) !== null) {
-    const tag = match[0];
-    const inContainer = container !== null && match.index >= container.from && match.index < container.to;
+  for (const tag of tags) {
+    const inContainer = container !== null && tag.start >= container.from && tag.start < container.to;
+    const cls = tag.attrs.get("class") ?? "";
     const floorId = ATTR(tag, "data-floor_id");
-    if (floorId !== null && inContainer) lastFloor = floorId;
-    if (!/planner_subobjects_listing_item/i.test(tag)) continue;
+    if (!cls.split(/\s+/).includes("planner_subobjects_listing_item")) {
+      if (inContainer && !tag.closing && floorId !== null) lastFloor = floorId;
+      continue;
+    }
     if (!inContainer) {
       // класс совпал вне контейнера — не элемент списка; сами данные не собираем
       outside++;
@@ -108,28 +195,30 @@ export function parsePlanListing(html: string): PlanListing {
     }
     const planId = ATTR(tag, "data-plan_id");
     if (planId === null || !/^\d+$/.test(planId)) continue;
-    const cls = ATTR(tag, "class") ?? "";
     // текст узла — до закрывающего </a> или </li>/<div> глубже не разбираем:
     // берём фрагмент до ближайшего </a>, иначе до следующего тега элемента списка
-    const rest = html.slice(match.index + tag.length, match.index + tag.length + 2000);
+    const rest = html.slice(tag.end, tag.end + 2000);
     const closeA = /<\/a>/i.exec(rest);
     const text = stripTags(closeA ? rest.slice(0, closeA.index) : rest.slice(0, 200));
+    if (floorId !== null) lastFloor = floorId;
     plans.push({
       plan_id: planId,
-      floor_id: ATTR(tag, "data-floor_id") ?? lastFloor,
+      floor_id: floorId ?? lastFloor,
       name: text,
-      active: /\bactive\b/.test(cls),
+      active: cls.split(/\s+/).includes("active"),
     });
   }
   if (container === null) {
-    return { plans: [], complete: false, partial: outside > 0 };
+    return { plans: [], complete: false, partial: outside > 0, container_found: false };
   }
-  // совпадения класса вне контейнера означают, что полнота разметки не
-  // подтверждена: перечень частичный, а не доказанный полный список
+  // полнота: контейнер закрыт, элементы только внутри него (ревью 473 №2 —
+  // обрезанный контейнер полноту не доказывает)
+  const complete = container.closed && plans.length > 0 && outside === 0;
   return {
     plans,
-    complete: plans.length > 0 && outside === 0,
-    partial: !(plans.length > 0 && outside === 0) && (plans.length > 0 || outside > 0),
+    complete,
+    partial: !complete && (plans.length > 0 || outside > 0),
+    container_found: true,
   };
 }
 
@@ -188,6 +277,9 @@ type Entity = {
   /** Концы отрезка (мм) — у линейных сущностей (ревью 469 №6): поворот вокруг
    *  центра меняет концы, но не центр и не длину. */
   ends?: { a: [number, number]; b: [number, number] };
+  /** Полный маршрут трассы (мм) — у кабелей (ревью 473 №5): перенос внутренней
+   *  вершины меняет маршрут при прежних концах; иное число вершин — иная трасса. */
+  path?: Array<{ x: number; y: number }>;
   /** Позиция не разрешилась (ревью 469 №5): сопоставлению не подлежит, «нет данных». */
   unresolved?: boolean;
 };
@@ -216,9 +308,10 @@ export function classifyItem(name: string): CompareCategory {
 const normAngle = (deg: number): number => Math.round(((deg % 360) + 360) % 360);
 
 // Сигнатура предмета включает угол и габариты (ревью 469 №6): поворот или
-// смена габарита — изменение, а не «без изменений» по центру.
+// смена габарита — изменение, а не «без изменений» по центру. Высота —
+// тоже габарит (ревью 473 №6): смена высоты шкафа не «без изменений».
 const itemSig = (it: CompactModel["items"][number]): string =>
-  `${it.name}:${normAngle(it.angle_deg)}:${Math.round(it.width_mm)}x${Math.round(it.depth_mm)}`;
+  `${it.name}:${normAngle(it.angle_deg)}:${Math.round(it.width_mm)}x${Math.round(it.depth_mm)}x${Math.round(it.height_mm)}`;
 
 const entityOfItem = (it: CompactModel["items"][number]): Entity => ({
   sig: itemSig(it),
@@ -307,6 +400,8 @@ const entityOfElecCable = (c: CompactModel["cables_socket"][number], what: strin
   return {
     sig: c.type, x: (first.x_mm + last.x_mm) / 2, y: (first.y_mm + last.y_mm) / 2, len: c.length_mm,
     label, site_id: c.site_id, ends: { a: [first.x_mm, first.y_mm], b: [last.x_mm, last.y_mm] },
+    // полный маршрут — все вершины трассы (ревью 473 №5)
+    path: c.vertex_list.map((v) => ({ x: v.x_mm, y: v.y_mm })),
   };
 };
 
@@ -401,7 +496,7 @@ export function modelEntities(cm: CompactModel, options: { warmFloorPos?: Map<st
     by("heating").push({ sig, x: pos[0], y: pos[1], len: 0, label: `тёплый пол ${w.type} ${w.site_id} (${w.area_m2} м²)`, site_id: w.site_id });
   }
   for (const l of [...cm.led_strips, ...cm.stripes_light, ...cm.line_strips]) by("light").push(entityOfLine(l as never, "свет"));
-  for (const r of cm.ceiling_rigels) by("other").push({ sig: "ceiling_rigel", x: (r.from[0]! + r.to[0]!) / 2, y: (r.from[1]! + r.to[1]!) / 2, len: Math.hypot(r.to[0]! - r.from[0]!, r.to[1]! - r.from[1]!), label: `потолочная закладная ${r.site_id}`, site_id: r.site_id });
+  for (const r of cm.ceiling_rigels) by("other").push({ sig: "ceiling_rigel", x: (r.from[0]! + r.to[0]!) / 2, y: (r.from[1]! + r.to[1]!) / 2, len: Math.hypot(r.to[0]! - r.from[0]!, r.to[1]! - r.from[1]!), label: `потолочная закладная ${r.site_id}`, site_id: r.site_id, ends: { a: [r.from[0]!, r.from[1]!], b: [r.to[0]!, r.to[1]!] } });
   for (const z of cm.zone_delimiters) by("other").push({ sig: `zone_${z.type}`, x: (z.from[0]! + z.to[0]!) / 2, y: (z.from[1]! + z.to[1]!) / 2, len: z.length_mm, label: `разделитель зон ${z.type} ${z.site_id}`, site_id: z.site_id });
   for (const h of cm.level_holes) by("other").push({ sig: `hole_${h.type}`, x: h.x_mm, y: h.y_mm, len: 0, label: `проём пола ${h.site_id}`, site_id: h.site_id });
   return buckets;
@@ -444,19 +539,35 @@ export type VariantCompareReport = {
 const toEntry = (e: Entity): DiffEntry => ({ name: e.label, site_id: e.site_id, x_mm: Math.round(e.x), y_mm: Math.round(e.y) });
 
 /**
- * Расстояние сущностей (ревью 469 №6): точки — по центрам; линии — по концам
- * отрезка с учётом обратного направления (поворот вокруг центра меняет концы,
- * но не центр); без концов — по центрам и длине.
+ * Расстояние сущностей (ревью 469 №6, 473 №5): точки — по центрам; линии — по
+ * концам отрезка с учётом обратного направления (поворот вокруг центра меняет
+ * концы, но не центр); трассы — по ВСЕМ вершинам в прямом и обратном порядке
+ * (перенос внутренней вершины виден при прежних концах; иное число вершин —
+ * иная трасса, сопоставления нет); длина — всегда (смена длины при прежних
+ * концах — отличие); без концов — по центрам и длине.
  */
 const entityDist = (a: Entity, b: Entity): number => {
   if (a.unresolved || b.unresolved) return Infinity;
+  let d: number;
   if (a.ends && b.ends) {
-    const d = (p: [number, number], q: [number, number]): number => Math.hypot(p[0]! - q[0]!, p[1]! - q[1]!);
-    const direct = Math.max(d(a.ends.a, b.ends.a), d(a.ends.b, b.ends.b));
-    const reversed = Math.max(d(a.ends.a, b.ends.b), d(a.ends.b, b.ends.a));
-    return Math.min(direct, reversed);
+    const pd = (p: [number, number], q: [number, number]): number => Math.hypot(p[0]! - q[0]!, p[1]! - q[1]!);
+    const direct = Math.max(pd(a.ends.a, b.ends.a), pd(a.ends.b, b.ends.b));
+    const reversed = Math.max(pd(a.ends.a, b.ends.b), pd(a.ends.b, b.ends.a));
+    d = Math.min(direct, reversed);
+  } else {
+    d = Math.hypot(a.x - b.x, a.y - b.y);
   }
-  const d = Math.hypot(a.x - b.x, a.y - b.y);
+  if (a.path && b.path) {
+    if (a.path.length !== b.path.length) return Infinity; // разная топология трассы
+    const pv = (p: { x: number; y: number }, q: { x: number; y: number }): number => Math.hypot(p.x - q.x, p.y - q.y);
+    let direct = 0;
+    let reversed = 0;
+    for (let i = 0; i < a.path.length; i++) {
+      direct = Math.max(direct, pv(a.path[i]!, b.path[i]!));
+      reversed = Math.max(reversed, pv(a.path[i]!, b.path[b.path.length - 1 - i]!));
+    }
+    d = Math.max(d, Math.min(direct, reversed));
+  }
   return Math.max(d, Math.abs(a.len - b.len) / 2);
 };
 
@@ -600,26 +711,26 @@ function matchEntities(aList: Entity[], bList: Entity[], tolerance: number, move
     usedB.add(nb.j);
     moved.push({ from: toEntry(ea), to: toEntry(restB.find(({ j }) => j === nb.j)!.e), distance_mm: Math.round(nb.d) });
   }
-  // 3) добавлено/удалено; непарные из rest с соседями в радиусе, но без взаимности — «нет данных»
+  // 3) добавлено/удалено; сущность с кандидатом той же сигнатуры в радиусе
+  // move_radius — «нет данных» в ОБОИХ направлениях (ревью 473 доп. major 1):
+  // спорная связь (не взаимная или спорная взаимность) не доказывает ни
+  // перенос, ни добавление/удаление — независимо от порядка сравнения
   const added: DiffEntry[] = [];
   const removed: DiffEntry[] = [];
   for (const { e: eb, j } of restB) {
     if (usedB.has(j)) continue;
-    const na = nearestA.get(j);
-    if (na && !na.tie && nearestB.get(na.i) !== undefined) {
-      // кандидат был, но взаимность не сложилась — неоднозначность, не «добавлено»
+    if (nearestA.get(j) !== undefined) {
       ambiguous.push({ a: null, b: toEntry(eb), reason: "кандидат той же сигнатуры есть, взаимно-ближайшее сопоставление не сложилось — «нет данных»" });
       usedB.add(j);
-      usedA.add(na.i);
       continue;
     }
     added.push(toEntry(eb));
   }
   for (const { e: ea, i } of restA) {
     if (usedA.has(i)) continue;
-    const nb = nearestB.get(i);
-    if (nb && !nb.tie) {
+    if (nearestB.get(i) !== undefined) {
       ambiguous.push({ a: toEntry(ea), b: null, reason: "кандидат той же сигнатуры есть, взаимно-ближайшее сопоставление не сложилось — «нет данных»" });
+      usedA.add(i);
       continue;
     }
     removed.push(toEntry(ea));
