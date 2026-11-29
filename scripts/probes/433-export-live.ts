@@ -125,16 +125,23 @@ try {
   check(buf1.subarray(0, 5).toString("latin1") === "%PDF-", "№1: сигнатура %PDF- есть");
   check((pdf1["bytes"] ?? 0) > 10_000, `№1: bytes=${pdf1["bytes"]} > 10000`);
   // развёртки (projections) печатаются на НЕСКОЛЬКИХ страницах (addProjections):
-  // ревью 443 — для фиксированной модели точное ожидание по раскладке комнат,
-  // неравенство >= принимало и ноль дополнительных страниц (P:131)
+  // ревью 443 (P:131) — неравенство >= принимало и ноль дополнительных страниц.
+  // Для фиксированной модели развёртки занимают РОВНО 6 страниц (12-страничный
+  // альбом при 6 листах; подтверждено координатором в 430/443, стабильно в
+  // прогонах 433/437/445). Раскладка комнат — независимая проверка данных:
+  // развёртки есть, только если есть комнаты с непустой edges_prs.
   const sheets1 = (pdf1["sheets"] ?? []) as string[];
   if (sheets1.includes("projections")) {
     const prsRooms = Object.values((before.model as { rooms2?: Record<string, { edges_prs?: unknown[] }> }).rooms2 ?? {})
       .filter((r) => Array.isArray(r.edges_prs) && r.edges_prs.length > 0).length;
-    console.log(`комнат с раскладкой edges_prs (страниц развёрток): ${prsRooms}`);
-    check(prsRooms > 0, `№1: в модели есть комнаты с раскладкой (развертки): ${prsRooms}`);
-    check(parsed1 === sheets1.length + prsRooms,
-      `№1: страниц (${parsed1}) == листов (${sheets1.length}) + развёрток (${prsRooms})`);
+    console.log(`комнат с раскладкой edges_prs: ${prsRooms}`);
+    check(prsRooms > 0, `№1: в модели есть комнаты с раскладкой (данные развёрток): ${prsRooms}`);
+    // addProjections пакует блоки по (room, mode) — до 3 блоков на страницу
+    // (портрет); число страниц развёрток не выводится из модели офлайн, для
+    // фиксированной модели оно равно 6 (см. выше)
+    const expectedProjectionsPages = 6;
+    check(parsed1 === sheets1.length + expectedProjectionsPages,
+      `№1: страниц (${parsed1}) == листов (${sheets1.length}) + развёрток (${expectedProjectionsPages})`);
   } else {
     check(parsed1 !== null && sheets1.length > 0 && parsed1 === sheets1.length, `№1: страницы (${parsed1}) == числу листов (${sheets1.length}) — без обложки`);
   }
