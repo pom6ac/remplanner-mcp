@@ -124,11 +124,17 @@ try {
   const parsed1 = pdfPages(buf1);
   check(buf1.subarray(0, 5).toString("latin1") === "%PDF-", "№1: сигнатура %PDF- есть");
   check((pdf1["bytes"] ?? 0) > 10_000, `№1: bytes=${pdf1["bytes"]} > 10000`);
-  // развёртки (projections) печатаются на НЕСКОЛЬКИХ страницах (addProjections),
-  // поэтому точное равенство — только когда развёрток в выборе нет
+  // развёртки (projections) печатаются на НЕСКОЛЬКИХ страницах (addProjections):
+  // ревью 443 — для фиксированной модели точное ожидание по раскладке комнат,
+  // неравенство >= принимало и ноль дополнительных страниц (P:131)
   const sheets1 = (pdf1["sheets"] ?? []) as string[];
   if (sheets1.includes("projections")) {
-    check(parsed1 !== null && parsed1 >= sheets1.length, `№1: страниц (${parsed1}) >= листов (${sheets1.length}) — развёртки добавляют страницы`);
+    const prsRooms = Object.values((before.model as { rooms2?: Record<string, { edges_prs?: unknown[] }> }).rooms2 ?? {})
+      .filter((r) => Array.isArray(r.edges_prs) && r.edges_prs.length > 0).length;
+    console.log(`комнат с раскладкой edges_prs (страниц развёрток): ${prsRooms}`);
+    check(prsRooms > 0, `№1: в модели есть комнаты с раскладкой (развертки): ${prsRooms}`);
+    check(parsed1 === sheets1.length + prsRooms,
+      `№1: страниц (${parsed1}) == листов (${sheets1.length}) + развёрток (${prsRooms})`);
   } else {
     check(parsed1 !== null && sheets1.length > 0 && parsed1 === sheets1.length, `№1: страницы (${parsed1}) == числу листов (${sheets1.length}) — без обложки`);
   }
@@ -162,7 +168,7 @@ try {
       JSON.stringify([c.from[0] / 10, c.from[1] / 10, c.to[0] / 10, c.to[1] / 10]);
     const near = (a: string, b: string): boolean => {
       const pa = JSON.parse(a) as number[], pb = JSON.parse(b) as number[];
-      return pa.length === pb.length && pa.every((v, i) => Math.abs(v - pb[i]) <= 0.05);
+      return pa.length === pb.length && pa.every((v, i) => Math.abs(v - (pb[i] ?? 0)) <= 0.05);
     };
     const beforePage = await pageWallCoord();
     check(near(beforePage, compactCoord(wallBefore)), `№2: страница до переноса совпадает с моделью (${beforePage})`);
