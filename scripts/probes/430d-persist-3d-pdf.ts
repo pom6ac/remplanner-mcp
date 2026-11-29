@@ -423,6 +423,40 @@ try {
     check(false, `3D-диагностика: ${String((e as Error).message).slice(0, 200)}`);
   }
 
+  // === Фаза E: живой гейт PRO на тарифе pro (pipe_add, без save) ===
+  console.log("=== Фаза E: гейт pipe_add на тарифе pro ===");
+  if (!wantPhase("E")) console.log("пропущена (REMPLANNER_PROBE_PHASES=" + PHASES + ")");
+  else try {
+    await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
+    const base: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+    const items = (base.model["items"] ?? {}) as Record<string, { name?: string; pc?: { x: number; y: number } }>;
+    const colEntry = Object.entries(items).find(([, it]) => it.name === "water_column_cold" && it.pc);
+    if (!colEntry) throw new Error("в dev-объекте нет water_column_cold с pc — проба гейта невозможна");
+    const [colId, col] = colEntry;
+    const node = { x: Math.round((col.pc?.x ?? 0) + 300), y: Math.round(col.pc?.y ?? 0) };
+    console.log(`стояк найден (id в журнале пробы), узел трубы (${node.x}, ${node.y})`);
+    const added = await call("pipe_add", { kind: "water", path: [{ item_id: colId }, node] }) as { id?: string; kind?: string };
+    console.log(`pipe_add: id=${String(added["id"]).slice(0, 1)}… kind=${String(added["kind"])} — гейт пропустил (NOT_AVAILABLE_ON_TARIFF нет)`);
+    const mid: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+    // pipes в рабочей модели MCP не видны по GET (мутация не сохранена) — проверяем через model_get (compact: pipes)
+    const got = await call("model_get", {}) as { pipes?: unknown[] };
+    const nPipes = (got["pipes"] as unknown[] | undefined)?.length ?? 0;
+    check(nPipes > 0, `pipe_add создал трубу в рабочей модели (model_get pipes: ${nPipes})`);
+    check(String(added["kind"]) === "water", "pipe_add: kind=water");
+    await call("pipe_delete", { pipe_id: String(added["id"]) });
+    const afterDel = await call("model_get", {}) as { pipes?: unknown[] };
+    const nAfter = (afterDel["pipes"] as unknown[] | undefined)?.length ?? 0;
+    check(nAfter === 0, `pipe_delete удалил трубу (model_get pipes: ${nAfter}) — восстановление без save`);
+    const fin: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+    const diffsE: string[] = [];
+    canonDiff(canon(bm), canon(fin.model), diffsE);
+    const otherE = diffsE.filter((d) => !/slopes/.test(d));
+    check(otherE.length === 0, `сервер не изменён (канон-дифф vs бэкап-430: иного ${otherE.length}, всего ${diffsE.length})`);
+    if (otherE.length > 0) exitCode = 1;
+  } catch (e) {
+    check(false, `фаза E: ${String((e as Error).message).slice(0, 300)}`);
+  }
+
   // модель не менялась от фаз B/C (фаза A уже сверена)
   const got3: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
   const diffs3: string[] = [];
