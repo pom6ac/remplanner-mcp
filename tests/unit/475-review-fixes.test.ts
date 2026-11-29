@@ -11,8 +11,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { parsePlanListing, compareCompactModels } from "../../src/variants.ts";
 import { summarizeCmRuler } from "../../scripts/probes/113-dims-offset.ts";
-import { runPlannerHtmlProbe } from "../../scripts/probes/468-variants-planner-html.ts";
-import { runReadonlyCheck } from "../../scripts/probes/471-readonly-check.ts";
+import { runReadonlyCheck, summarizePlannerHtml, formatPlannerHtmlSummary, maskId } from "../../scripts/probes/471-readonly-check.ts";
 import { ServerContext } from "../../src/server/context.ts";
 import { variantTools } from "../../src/server/tools-variants.ts";
 import { coordinationCheck, type CoordinationProfile } from "../../src/audit/coordination.ts";
@@ -40,35 +39,25 @@ test("475 №1: parseLoadResponse отклоняет нечисловой ID и 
   assert.deepEqual([ok.object_id, ok.plan_id, ok.save_id, ok.data_empty], ["12", "", "3", true]);
 });
 
-test("475 №1: секрет в ключе JSON и в model.plan_id не идёт в stdout/файл (оба канала — одни строки)", async () => {
-  const lines: string[] = [];
+test("475 №1: секрет в ключе JSON и в model.plan_id не идёт в stdout/файл (оба канала — одни строки)", () => {
+  // разведочная проба 468-2 удалена (477 blocker №1); её белый список живёт в 471:
+  // агрегаты страницы и маска ID не пропускают секрет из ключей JSON и model.plan_id
   const page =
     `<!doctype html><html><body data-plan_id="222" data-authkey="${SECRET}">` +
     `<div id="planner_subobjects"><a class="planner_subobjects_listing_item" data-plan_id="222">План</a></div></body></html>`;
-  await runPlannerHtmlProbe({
-    env: { devObject: "111", devPlan: "222" },
-    getJson: async (path) => {
-      if (path.includes("planner/new")) return { [`sess_${SECRET}`]: "v", junk: 1 };
-      return {
-        object_id: "1", plan_id: "222", save_id: "5",
-        data: JSON.stringify({ plan_id: SECRET, walls: { w1: {} } }),
-      };
-    },
-    getRaw: async () => ({ status: 200, text: async () => page }),
-    log: (s) => lines.push(s),
-    sleep: async () => {},
-  });
-  const out = lines.join("\n");
-  assert.ok(!out.includes(SECRET), "секрет попал в вывод пробы 468");
-  assert.ok(out.includes("top_level_fields=2"), "ключи JSON печатаются вместо счётчика");
-  assert.ok(out.includes("model.plan_id=<не-числовой>"), "model.plan_id без маски");
-  assert.ok(out.includes("planner html: status=200"), "агрегаты страницы не выведены");
-  assert.ok(out.includes("unchanged=true"), "контроль save_id потерян");
+  const summary = summarizePlannerHtml(page);
+  const lines = formatPlannerHtmlSummary(summary);
+  assert.ok(!JSON.stringify(summary).includes(SECRET), "секрет в агрегатах");
+  for (const line of lines) assert.ok(!line.includes(SECRET), "секрет в строках вывода");
+  assert.ok(lines.some((l) => l.includes("container_found=true")), "агрегаты страницы не выведены");
+  // model.plan_id — только через маску: секрет не идёт наружу
+  assert.equal(maskId(SECRET), "<не-числовой>");
+  assert.equal(maskId("222"), "222");
 });
 
 test("475 №1: секрет в outerHTML узла не идёт в файл — агрегат из белого списка", () => {
   const bad = summarizeCmRuler({ found: true, tag: `div data-authkey="${SECRET}"`, attr_count: 5, has_offset: true });
-  assert.equal(bad.tag, "<неимя-тега>");
+  assert.equal(bad.tag, "other"); // 478: произвольное имя тега — фиксированное «other»
   assert.ok(!JSON.stringify(bad).includes(SECRET), "секрет из outerHTML в агрегате");
   const ok = summarizeCmRuler({ found: true, tag: "DIV", attr_count: 3, has_offset: false });
   assert.deepEqual(ok, { found: true, tag: "div", attr_count: 3, has_offset: false });

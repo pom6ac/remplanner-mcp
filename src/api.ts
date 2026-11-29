@@ -176,6 +176,10 @@ export type LoadedModel = {
   /** Сырой floors из ответа GET (этажи/планировки объекта) — для гардов проб
    *  «PLAN_ID принадлежит объекту» (ревью 319 №3); форма не нормализуется. */
   floors?: unknown;
+  /** Форма поля switches ответа — ТОЛЬКО тип (ревью 477 blocker №1):
+   *  значение поля наружу не передаётся, произвольные строки ответа сайта
+   *  не попадают в вывод инструментов. */
+  switches_form?: "array" | "object" | "null" | "scalar" | "absent";
 };
 
 /**
@@ -190,6 +194,26 @@ function requireIdField(name: string, value: unknown): string {
     throw new McpError("SITE_ERROR", `в ответе загрузки поле ${name} не является числовым id — значение скрыто (в вывод не попадает)`);
   }
   return s;
+}
+
+/**
+ * units — только фиксированный перечень (ревью 477 blocker №1): произвольная
+ * строка ответа сайта сквозно не передаётся; незнакомое значение — «cm»
+ * (значение по умолчанию сайта), само оно наружу не идёт.
+ */
+const UNITS_WHITELIST = new Set(["cm", "mm"]);
+
+function requireUnits(value: unknown): string {
+  return typeof value === "string" && UNITS_WHITELIST.has(value) ? value : "cm";
+}
+
+/** Форма поля switches — только тип, значение наружу не идёт (ревью 477 blocker №1). */
+function switchesForm(value: unknown): NonNullable<LoadedModel["switches_form"]> {
+  if (value === undefined) return "absent";
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  if (typeof value === "object") return "object";
+  return "scalar";
 }
 
 /** Разбор ответа GET /setup/api/planner/: data — строка JSON модели. */
@@ -208,10 +232,11 @@ export function parseLoadResponse(body: RawLoadResponse): LoadedModel {
     object_id: requireIdField("object_id", body.object_id),
     plan_id: requireIdField("plan_id", body.plan_id),
     save_id: requireIdField("save_id", body.save_id),
-    units: body.units ?? "cm",
+    units: requireUnits(body.units),
     model,
     data_empty: body.data.trim() === "",
     floors: body.floors,
+    switches_form: switchesForm(body.switches),
   };
 }
 

@@ -124,7 +124,16 @@ function parseTagAt(html: string, start: number): HtmlTag | null {
   return null; // тег не закрыт до конца документа — не тег
 }
 
-/** Последовательный разбор всех тегов документа (кавычки в атрибутах учтены). */
+/**
+ * Теги, содержимое которых НЕ разбирается (ревью 477 major №4): у script/style
+ * содержимое — текст, а не разметка; содержимое template инертно (в DOM
+ * документа как элементы списка не попадает). Строка плана внутри inline
+ * script/template не является действительным элементом перечня.
+ */
+const INERT_TAGS = new Set(["script", "style", "template"]);
+
+/** Последовательный разбор всех тегов документа (кавычки в атрибутах учтены;
+ *  содержимое script/style/template пропускается без разбора — ревью 477 №4). */
 function scanTags(html: string): HtmlTag[] {
   const tags: HtmlTag[] = [];
   let i = html.indexOf("<");
@@ -137,6 +146,14 @@ function scanTags(html: string): HtmlTag[] {
     const tag = parseTagAt(html, i);
     if (tag !== null) {
       tags.push(tag);
+      // инертное содержимое: перескочить до закрывающего тега, внутренние
+      // "<" не разбирать (строка плана в inline script — не элемент списка)
+      if (!tag.closing && !tag.selfClosing && INERT_TAGS.has(tag.name)) {
+        const closeRe = new RegExp(`</${tag.name}\\s*>`, "i");
+        const rest = closeRe.exec(html.slice(tag.end));
+        i = rest !== null && rest.index !== undefined ? html.indexOf("<", tag.end + rest.index) : html.indexOf("<", html.length);
+        continue;
+      }
       i = html.indexOf("<", tag.end);
     } else {
       i = html.indexOf("<", i + 1);
@@ -172,6 +189,8 @@ function findContainer(html: string, tags: HtmlTag[]): { from: number; to: numbe
  * совпадение класса вне контейнера не считается элементом списка; элементы вне
  * контейнера (или без контейнера) возвращаются как частичные (partial).
  * Обрезанный контейнер (нет закрывающего тега) — complete:false (ревью 473 №2).
+ * Содержимое script/style/template не разбирается (ревью 477 №4): строка плана
+ * в inline script или инертном шаблоне — не действительный элемент DOM.
  */
 export function parsePlanListing(html: string): PlanListing {
   const tags = scanTags(html);
@@ -568,7 +587,10 @@ const entityDist = (a: Entity, b: Entity): number => {
     }
     d = Math.max(d, Math.min(direct, reversed));
   }
-  return Math.max(d, Math.abs(a.len - b.len) / 2);
+  // смена длины трассы сравнивается с допуском ЦЕЛИКОМ (ревью 477 major №5):
+  // деление на два маскировало превышение заданного допуска (кабель 1000/1015 мм
+  // при допуске 10 мм давал «без изменений»)
+  return Math.max(d, Math.abs(a.len - b.len));
 };
 
 /**

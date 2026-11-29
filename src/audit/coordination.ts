@@ -15,7 +15,7 @@ import type { Model } from "../model/types.ts";
 import { pointInPolygon } from "../model/geometry.ts";
 import { roomPolygons } from "../model/rooms.ts";
 import { KIND_BY_HOLE_TYPE } from "../model/openings.ts";
-import { framePoly, polysIntersect, type Frame, type Poly } from "./geometry.ts";
+import { framePoly, polysIntersect, polysDistance, type Frame, type Poly } from "./geometry.ts";
 import { auditModelInput } from "./model-input.ts";
 import { validateCoordinationProfile, validateSurvey } from "./validate.ts";
 import { SKILL_STATUS, type AuditResult, type AuditStatus, type Criterion, type SurveyRecord } from "./types.ts";
@@ -82,13 +82,44 @@ const mm = (value: number): Quantity => ({ value: Math.round(value), unit: "mm" 
 
 // ---------------------------------------------------------------- роли сущностей
 
-const RE_SOCKET = /socket|розетк/i;
+/**
+ * Роли сущностей — по КАТАЛОЖНЫМ типам (ревью 477 major №6): произвольная
+ * подстрока «socket»/«water_» в имени больше не делает сущность точкой
+ * подключения (socket_tv — телевизионный разъём, не питание; floor_water_heater
+ * — прибор, а не точка подвода воды).
+ */
+
+/** Силовые розетки: каталожный белый список имён (пристенные, 380/мощность,
+ *  потолочная/напольная/мебельная — src/model/electric.ts). */
+const POWER_SOCKET_NAMES = new Set([
+  "socket", "socket_ip44", "socket_power", "socket_380",
+  "ceiling_socket", "floor_socket", "furniture_socket",
+]);
+
+/** Точки воды: выводы waterspot_* КРОМЕ drainage (канализация — слив), стояки,
+ *  ввод водоснабжения, коллектор — набор подключаемых к water_pipe/water_hot_pipe
+ *  (src/model/pipes.ts PIPE_CONNECTABLE) + составные имена merges (waterspot_*). */
+const WATER_SOURCE_NAMES = new Set([
+  "waterspot_cold", "waterspot_hot", "waterspot_cold_hot", "waterspot_collector",
+  "water", "ceiling_water", "water_column_cold", "water_column_hot",
+]);
+
+/** Точки слива: канализационные выводы, стояк канализации; стояк water
+ *  подключается и к drainage_pipe (PIPE_CONNECTABLE.drainage). */
+const DRAIN_SOURCE_NAMES = new Set([
+  "waterspot_drainage", "waterspot_drainage_cold", "waterspot_drainage_hot", "waterspot_drainage_cold_hot",
+  "drainage_column", "water",
+]);
+
+const isPowerSocketName = (name: string): boolean => POWER_SOCKET_NAMES.has(name);
+const isWaterSourceName = (name: string): boolean =>
+  WATER_SOURCE_NAMES.has(name) || /^waterspot_(?!drainage)/.test(name);
+const isDrainSourceName = (name: string): boolean =>
+  DRAIN_SOURCE_NAMES.has(name) || /^waterspot_drainage/.test(name);
+const isConditionerDrainSourceName = (name: string): boolean => /^conditioner_drainage/.test(name);
+
 const RE_SWITCH = /switch|выключ/i;
 const RE_HATCH = /hatch|ревиз|люк/i;
-// вода и слив разделены по назначению (ревью 473 №9): водорозетка (waterspot)
-// — источник ВОДЫ, но не слива; слив — сифон/канализация/дренаж
-const RE_DRAIN_SOURCE = /siphon|drain|kanal|слив/i;
-const RE_WATER_SOURCE = /waterspot|water_|коллектор|гребенк/i;
 const RE_GAS = /gas|газ/i;
 
 /** Техника с точками подключения: роль → требуемые подключения. */
@@ -129,45 +160,58 @@ function frameOf(it: CompactItem): Frame {
  *  - демонтированные предметы не дают точек подключения;
  *  - у группы socket_group точкой подключения является под-элемент (реальная
  *    точка на стене), а не «основание» группы: группа с единственным
- *    light_switch — выключатель, а не силовая розетка (ui-ref-elec-cable).
+ *    light_switch — выключатель, а не силовая розетка (ui-ref-elec-cable);
+ *  - питание даёт ТОЛЬКО силовая розетка по каталожному белому списку
+ *    (ревью 477 major №6): socket_tv/socket_usb и прочие слаботочные —
+ *    kind "socket", но power: false.
  */
-function socketPoints(cm: CompactModel): Array<{ x: number; y: number; name: string; site_id: string; kind: "socket" | "switch" }> {
-  const out: Array<{ x: number; y: number; name: string; site_id: string; kind: "socket" | "switch" }> = [];
+function socketPoints(cm: CompactModel): Array<{ x: number; y: number; name: string; site_id: string; kind: "socket" | "switch"; power: boolean }> {
+  const out: Array<{ x: number; y: number; name: string; site_id: string; kind: "socket" | "switch"; power: boolean }> = [];
   for (const it of cm.items) {
     if (it.demount) continue;
     const subs = it.socket_group ?? [];
     if (subs.length > 0) {
       for (const sub of subs) {
-        const kind: "socket" | "switch" = RE_SWITCH.test(sub.name) ? "switch" : RE_SOCKET.test(sub.name) ? "socket" : "switch";
-        out.push({ x: sub.x_mm, y: sub.y_mm, name: sub.name, site_id: `${it.site_id}/${sub.id}`, kind });
+        const kind: "socket" | "switch" = RE_SWITCH.test(sub.name) || !RE_SOCKET_LIKE.test(sub.name) ? "switch" : "socket";
+        out.push({ x: sub.x_mm, y: sub.y_mm, name: sub.name, site_id: `${it.site_id}/${sub.id}`, kind, power: isPowerSocketName(sub.name) });
       }
       continue;
     }
-    if (RE_SWITCH.test(it.name)) out.push({ x: it.x_mm, y: it.y_mm, name: it.name, site_id: it.site_id, kind: "switch" });
-    else if (RE_SOCKET.test(it.name)) out.push({ x: it.x_mm, y: it.y_mm, name: it.name, site_id: it.site_id, kind: "socket" });
+    if (RE_SOCKET_LIKE.test(it.name)) out.push({ x: it.x_mm, y: it.y_mm, name: it.name, site_id: it.site_id, kind: "socket", power: isPowerSocketName(it.name) });
+    else if (RE_SWITCH.test(it.name)) out.push({ x: it.x_mm, y: it.y_mm, name: it.name, site_id: it.site_id, kind: "switch", power: false });
   }
   return out;
 }
 
+/** Любая розеткоподобная точка (силовая или слаботочная) — для сверки с мебелью. */
+const RE_SOCKET_LIKE = /socket|розетк/i;
+
 /** Наличие сущности типа где-либо в модели (для различия «конфликт»/«не нарисовано»). */
 const hasAny = (cm: CompactModel, re: RegExp): boolean => cm.items.some((it) => re.test(it.name));
 
-/** Источники воды/слива в радиусе: точки, трубы с подключением прибора, приборы-соседи.
- *  Возвращает измеренное расстояние и id подтверждающего объекта (ревью 469 №9). */
+/**
+ * Источники воды/слива/питания в радиусе: точки по каталожным белым спискам,
+ * трубы — ТОЛЬКО с явной связью с прибором (ревью 477 major №6): близость
+ * середины трубы к прибору не доказывает подключение (труба без связи —
+ * отдельный отрицательный исход, «нет данных», а не pass).
+ * Возвращает измеренное расстояние и id подтверждающего объекта (ревью 469 №9).
+ */
 function connectionNear(
   cm: CompactModel,
   app: CompactItem,
   radius: number,
   what: "water" | "drain" | "socket" | "conditioner_drain",
-): { found: string | null; anyInModel: boolean; distance_mm: number | null; source_id: string | null } {
+): { found: string | null; anyInModel: boolean; distance_mm: number | null; source_id: string | null; unlinked_pipes: number } {
   let anyInModel = false;
   let distance: number | null = null;
   let sourceId: string | null = null;
+  let unlinkedPipes = 0;
   const dist = (x: number, y: number): number => Math.hypot(x - app.x_mm, y - app.y_mm);
   if (what === "socket") {
-    // только силовые розетки (ревью 469 №9): выключатель — не питание
+    // только СИЛОВЫЕ розетки по каталожному списку (ревью 469 №9, 477 №6):
+    // выключатель и слаботочные разъёмы (socket_tv и т. п.) — не питание
     for (const s of socketPoints(cm)) {
-      if (s.kind !== "socket") continue;
+      if (!s.power) continue;
       anyInModel = true;
       const d = dist(s.x, s.y);
       if (d <= radius && (distance === null || d < distance)) {
@@ -175,9 +219,13 @@ function connectionNear(
         sourceId = s.site_id;
       }
     }
-    return { found: distance !== null ? `розетка ${sourceId}` : null, anyInModel, distance_mm: distance, source_id: sourceId };
+    return { found: distance !== null ? `розетка ${sourceId}` : null, anyInModel, distance_mm: distance, source_id: sourceId, unlinked_pipes: 0 };
   }
-  const sourceRe = what === "drain" ? RE_DRAIN_SOURCE : what === "conditioner_drain" ? /conditioner_drainage/ : RE_WATER_SOURCE;
+  const isSource = what === "drain"
+    ? isDrainSourceName
+    : what === "conditioner_drain"
+      ? isConditionerDrainSourceName
+      : isWaterSourceName;
   let foundLabel: string | null = null;
   const consider = (id: string, name: string, d: number, what2: string): void => {
     anyInModel = true;
@@ -189,7 +237,8 @@ function connectionNear(
   };
   for (const it of cm.items) {
     if (it.site_id === app.site_id || it.demount) continue;
-    if (sourceRe.test(it.name)) consider(it.site_id, it.name, dist(it.x_mm, it.y_mm), "в радиусе");
+    if (!isSource(it.name)) continue;
+    consider(it.site_id, it.name, dist(it.x_mm, it.y_mm), "в радиусе");
   }
   for (const p of cm.pipes) {
     const pipeRe =
@@ -204,7 +253,9 @@ function connectionNear(
       }
       continue;
     }
-    consider(p.site_id, `труба ${p.type}`, dist((p.from[0]! + p.to[0]!) / 2, (p.from[1]! + p.to[1]!) / 2), "в радиусе");
+    // труба без явной связи с прибором: близость середины не подключение
+    // (ревью 477 major №6) — фиксируется отдельно, «нет данных»
+    unlinkedPipes++;
   }
   if (what !== "conditioner_drain") {
     // эвристика «соседний прибор» УДАЛЕНА (ревью 473 №9): мойка рядом с ПММ —
@@ -212,7 +263,7 @@ function connectionNear(
     // коллектор или подключённая труба; слив — сифон/канализация или
     // подключённая труба. Нет ни одного источника в модели — unknown.
   }
-  return { found: foundLabel, anyInModel, distance_mm: distance, source_id: sourceId };
+  return { found: foundLabel, anyInModel, distance_mm: distance, source_id: sourceId, unlinked_pipes: unlinkedPipes };
 }
 
 // ---------------------------------------------------------------- проверки
@@ -283,6 +334,7 @@ function applianceChecks(cm: CompactModel, profile: CoordinationProfile): AuditR
           continue;
         }
         const r = connectionNear(cm, app, c.radius, c.what);
+        const unlinkedOnly = !r.found && !r.anyInModel && r.unlinked_pipes > 0;
         out.push(result({
           key: `coord.appliance.${app.site_id}.${c.key}`, check: `Техника: ${c.title} ${label}`, section: "geometry",
           status: r.found ? "pass" : r.anyInModel ? "conflict" : "unknown",
@@ -294,8 +346,14 @@ function applianceChecks(cm: CompactModel, profile: CoordinationProfile): AuditR
             ? `«${c.title}» в радиусе ${c.radius} мм: ${r.found}, измеренное расстояние ${Math.round(r.distance_mm ?? 0)} мм.`
             : r.anyInModel
               ? `«${c.title}» не найден в радиусе ${c.radius} мм от ${label}.`
-              : `На плане нет ни одного источника «${c.title}» — отсутствие не доказано (лист воды/канализации может быть не нарисован).`,
-          needs: r.found || r.anyInModel ? [] : ["точки воды/канализации на плане или подтверждение, что лист полный"],
+              : unlinkedOnly
+                ? `Труба «${c.title}» на плане есть (${r.unlinked_pipes}), но явная связь с ${label} в модели не отмечена — близость трубы не доказывает подключение («нет данных»).`
+                : `На плане нет ни одного источника «${c.title}» — отсутствие не доказано (лист воды/канализации может быть не нарисован).`,
+          needs: r.found || r.anyInModel
+            ? []
+            : unlinkedOnly
+              ? [`явная связь трубы «${c.title}» с ${label} на плане (подключение прибора) или подтверждение, что труба не его`]
+              : ["точки воды/канализации на плане или подтверждение, что лист полный"],
         }));
       }
     }
@@ -375,17 +433,25 @@ function furnitureChecks(cm: CompactModel, profile: CoordinationProfile): AuditR
     }));
   } else {
     for (const h of hatches) {
-      // пересечение КОНТУРОВ люка и мебели (ревью 473 доп. major 2): центр люка
-      // вне мебели, но контуры пересекаются (частичное перекрытие) — тоже
-      // ручная сверка; плюс точечная проверка центра с запасом профиля
+      // расстояние между КОНТУРАМИ люка и мебели сравнивается с запасом профиля
+      // (ревью 477 major №7): точное пересечение (нулевое) ловит только наложение,
+      // зазор меньше запаса — тоже ручная сверка; пересечение = расстояние 0
       const hatchPoly = framePoly(frameOf(h));
-      const blocker = furniture.find((f) => polysIntersect(hatchPoly, framePoly(frameOf(f)))) ?? blockerOf(h.x_mm, h.y_mm);
+      let blocker: CompactItem | undefined;
+      let minGap = Infinity;
+      for (const f of furniture) {
+        const gap = polysDistance(hatchPoly, framePoly(frameOf(f)));
+        if (gap < minGap) {
+          minGap = gap;
+          blocker = gap <= margin ? f : undefined;
+        }
+      }
       out.push(result({
         key: `coord.furniture.hatch.${h.site_id}`, check: `Мебель над люком ${h.name} ${h.site_id}`, section: "manual",
         status: blocker ? "unknown" : "pass", objects: blocker ? [blocker.site_id, h.site_id] : [h.site_id], sources: ["model"],
         explanation: blocker
-          ? `Люк ${h.site_id} пересекается с контуром ${blocker.name} ${blocker.site_id} на виде сверху (запас ${margin} мм) — ручная сверка в разрезе.`
-          : `Люк ${h.site_id} не перекрыт мебелью на виде сверху.`,
+          ? `Люк ${h.site_id} ближе к контуру ${blocker.name} ${blocker.site_id}, чем запас ${margin} мм (${Math.round(minGap)} мм между контурами) — ручная сверка в разрезе.`
+          : `Люк ${h.site_id} не перекрыт мебелью на виде сверху (минимальное расстояние до контуров мебели ${minGap === Infinity ? "не измерено (мебели нет)" : `${Math.round(minGap)} мм`} при запасе ${margin} мм).`,
         needs: blocker ? ["доступ к люку: ручная сверка в разрезе"] : [],
       }));
     }

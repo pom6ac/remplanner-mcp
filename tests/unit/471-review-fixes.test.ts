@@ -8,10 +8,10 @@
 import "./helpers/tmp-home.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { parsePlanListing, compareCompactModels } from "../../src/variants.ts";
-import { summarizePlannerHtml, formatPlannerHtmlSummary } from "../../scripts/probes/468-html-summary.ts";
+import { summarizePlannerHtml, formatPlannerHtmlSummary } from "../../scripts/probes/471-readonly-check.ts";
 import { ServerContext } from "../../src/server/context.ts";
 import { projectTools } from "../../src/server/tools-projects.ts";
 import { variantTools } from "../../src/server/tools-variants.ts";
@@ -47,15 +47,15 @@ test("471 №1: белый список пробы — секрет не поп�
   assert.equal(summary.active_items, 1);
 });
 
-test("471 №1: проба 468 не печатает сырые теги/фрагменты, а только белый список", () => {
-  const src = readFileSync(join(ROOT, "scripts/probes/468-variants-planner-html.ts"), "utf8");
-  assert.ok(!/body tag/i.test(src), "проба печатает body-тег");
-  assert.ok(!/fragments \(/.test(src), "проба печатает фрагменты страницы");
-  assert.ok(!/planner\/new body:/.test(src), "проба печатает тело ответа");
-  assert.ok(src.includes("formatPlannerHtmlSummary"), "проба не использует белый список");
-  // проба 471 — тот же белый список
+test("471 №1: проба 471 не печатает сырые теги/фрагменты, а только белый список", () => {
   const src471 = readFileSync(join(ROOT, "scripts/probes/471-readonly-check.ts"), "utf8");
-  assert.ok(src471.includes("formatPlannerHtmlSummary"));
+  assert.ok(!/outerHTML/.test(src471), "проба печатает outerHTML");
+  assert.ok(!/planner\/new body:/.test(src471), "проба печатает тело ответа");
+  assert.ok(src471.includes("formatPlannerHtmlSummary"), "проба не использует белый список");
+  // разведочные пробы 468, печатавшие ответ сайта (477 blocker №1), удалены из репо
+  for (const gone of ["468-variants-scout.ts", "468-variants-planner-html.ts", "468-html-summary.ts"]) {
+    assert.ok(!existsSync(join(ROOT, "scripts/probes", gone)), `разведочная проба ${gone} осталась в репо`);
+  }
 });
 
 // ---------------------------------------------------------------- №2 парсер
