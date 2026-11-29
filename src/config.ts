@@ -34,6 +34,13 @@ export const BACKUPS_DIR = join(HOME_DIR, "backups");
  */
 export const PLANS_DIR = join(HOME_DIR, "plans");
 
+/**
+ * Этап 433: корень экспорта чертёжных файлов (project_export_pdf /
+ * project_export_png) — рядом с plans/renders. Пути out_path интерпретируются
+ * относительно этого каталога (та же политика B3/B4 — src/paths-root.ts).
+ */
+export const EXPORTS_DIR = join(HOME_DIR, "exports");
+
 /** Пауза между запросами к сайту, мс (≤ 30 запросов в минуту). */
 export const MIN_REQUEST_INTERVAL_MS = 2100;
 /** Минимальный интервал между сохранениями, мс (design §3: ≤ 1 сохранения в 5 с). */

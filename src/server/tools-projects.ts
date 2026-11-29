@@ -1,5 +1,5 @@
-import { constants as fsConstants, fstatSync, lstatSync, readSync, closeSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { constants as fsConstants, fstatSync, readSync, closeSync, lstatSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { SCENARIO_HINT, mmInt, mmPoint } from "./context.ts";
 import type { ServerContext } from "./context.ts";
@@ -7,6 +7,29 @@ import { ok, tool, type ToolDefLike as ToolDef } from "./toolkit.ts";
 import { McpError } from "../errors.ts";
 import { ensurePrivateDir, fsWriteCalls, inspectPath, writePrivateFile } from "../fs-safe.ts";
 import { PLANS_DIR } from "../config.ts";
+// Этап 433: политика корневого каталога — общий модуль (plans и exports),
+// перенесена из этого файла дословно (ревью 214/216/218/222/226 — тесты plans-root).
+import {
+  assertRootedDirStillInside,
+  planFileError,
+  resolveRootedPath,
+  fsCheckCalls,
+  shownPath,
+  type ResolvedRootedPath,
+} from "../paths-root.ts";
+import { PRO_TOOL_GROUPS, assertProToolAllowed } from "./pro.ts";
+import { exportEditorPdf, exportEditorPng, PRINTER_SHEET_KEYS } from "../export.ts";
+import { modelHash } from "../model/canonical.ts";
+import type { Page } from "playwright-core";
+
+/** Страница редактора для экспорта (EditorHandle.page; у моков без страницы — отказ). */
+function editorPage(editor: unknown): Page {
+  const page = (editor as { page?: Page }).page;
+  if (!page) {
+    throw new McpError("EDITOR_INCOMPATIBLE", "редактор не даёт страницу для экспорта (мок без page?)");
+  }
+  return page;
+}
 import type { Model } from "../model/types.ts";
 import { clearEntityCollections, replaceEntityCollections, MODEL_ENTITY_COLLECTIONS } from "../model/collections.ts";
 import { MAX_PLAN_FILE_BYTES, MAX_SERVICE_COMMENT_CHARS } from "../limits.ts";
@@ -34,304 +57,21 @@ const PLAN_MODEL_KEYS = new Set<string>([
   "v", "id", "plan_id", "total_height", "final", "rooms1", "rooms2", "floors", "plans",
 ]);
 
-/**
- * Путь для сообщения об ошибке (M3 ревью 150): абсолютный путь пользователя
- * наружу не идёт — только basename; относительный показывается как задан.
- */
-function shownPath(p: string): string {
-  return /^([A-Za-z]:[\\/]|\/)/.test(p) ? basename(p) : p;
-}
+export type ResolvedPlanPath = ResolvedRootedPath;
+export { fsCheckCalls };
 
-/**
- * Ожидаемые ошибки пользователя у файловых операций (M3 ревью 150): файл не
- * найден, нет доступа, это каталог, битый JSON, не тот формат — McpError с
- * понятным текстом, а не нейтральное «внутренняя ошибка: Error (ERR-…)».
- * Прочие ошибки пробрасываются как есть (неожиданные, сериализует errorToPayload).
- * Для export (m10 ревью 152) ENOENT/ENOTDIR — это отсутствующий каталог назначения,
- * а не файл: «путь не найден».
- */
-function planFileError(e: unknown, p: string, kind: "import" | "export" = "import"): McpError {
-  const shown = shownPath(p);
-  const code = e instanceof Error ? (e as NodeJS.ErrnoException).code : undefined;
-  if (code === "ENOENT" || code === "ENOTDIR") {
-    return kind === "export"
-      ? new McpError("NOT_FOUND", `путь не найден: ${shown}`)
-      : new McpError("NOT_FOUND", `файл не найден: ${shown}`);
-  }
-  if (code === "EACCES" || code === "EPERM") {
-    return new McpError("INVALID_ARGUMENT", `нет доступа к файлу: ${shown}`);
-  }
-  if (code === "EISDIR") {
-    return new McpError("INVALID_ARGUMENT", `путь указывает на каталог, а не файл: ${shown}`);
-  }
-  // ревью 214 №4: ожидаемые ошибки пользователя — понятный отказ, а не INTERNAL
-  if (code === "ENAMETOOLONG") {
-    return new McpError("INVALID_ARGUMENT", `слишком длинное имя пути: ${shown}`);
-  }
-  if (code === "EEXIST") {
-    return new McpError("INVALID_ARGUMENT", `файл или каталог с таким именем уже существует: ${shown}`);
-  }
-  if (code === "ELOOP") {
-    return new McpError("INVALID_ARGUMENT", `путь содержит символическую ссылку, операция отклонена: ${shown}`);
-  }
-  if (code === "ERR_INVALID_ARG_VALUE") {
-    return new McpError("INVALID_ARGUMENT", `недопустимое значение пути: ${shown}`);
-  }
-  if (e instanceof SyntaxError) {
-    return new McpError("INVALID_ARGUMENT", `файл не является JSON модели: ${shown}`);
-  }
-  if (e instanceof RangeError) {
-    return new McpError("INVALID_ARGUMENT", `JSON слишком глубоко вложен: ${shown}`);
-  }
-  return e as McpError;
-}
-
-/**
- * Ревью 222 №1 (регрессия против 633b9bb): realpath всего кандидата разрешал
- * ВСЕ символические ссылки существующего префикса — принимались внешняя ссылка
- * внутрь plans и внутренняя ссылка, заданная реальным путём. Теперь ссылки
- * разрешаются только в префиксе пути ДО корня: последние k компонентов
- * кандидата берутся лексически, где realpathSync(префикс без них) === realRoot.
- * Такого префикса нет — отказ «выходит за корень» (внешняя ссылка внутрь корня).
- * Хвост внутри корня проверяет прежний цикл lstat (symlink в хвосте — отказ,
- * как в #33), а операция идёт по join(realRoot, rel), а не по пути через
- * внешнюю ссылку. Позитив №15 (абсолютный путь через реальную цель
- * symlink-каталога состояния) и системные псевдонимы префикса
- * (/tmp → /private/tmp) продолжают работать.
- */
-const OUTSIDE_ROOT_MSG = (shown: string): string =>
-  `путь выходит за корень plans (.. и пути вне корня запрещены): ${shown}`;
-
-/**
- * B3 (аудит 65, решение пользователя): политика корневого каталога import/export.
- * `path` инструментов — путь ОТНОСИТЕЛЬНО корня plans (PLANS_DIR, рядом с
- * backups/renders). Абсолютный путь принимается, только если после resolve он
- * внутри корня. Отказ (INVALID_ARGUMENT) при: выходе за корень (`..`, абсолютный
- * путь вне корня, внешняя ссылка внутрь корня — ревью 222 №1), symlink в любом
- * существующем компоненте пути внутри корня,
- * на сам файл или на корень plans (отказ до любых mkdir/chmod — ревью 214 №1;
- * каталог состояния приложения symlink-ом быть может — ревью 216 №11),
- * расширении не `.plan`, пустом имени, нулевом
- * байте, пути вида `~/…` (подсказка «относительно каталога plans»). Корень
- * создаётся при первом использовании (0700, ensurePrivateDir). Каталог
- * состояния приложения может быть символической ссылкой — корень считается
- * от его реального пути (ревью 216 №11).
- */
-export type ResolvedPlanPath = {
-  /** абсолютный путь внутри реального корня plans: join(realRoot, relative) */
-  absolute: string;
-  /** путь относительно корня plans, как его задал пользователь (нормализован) */
-  relative: string;
-  /** realpath корня plans — для повторных TOCTOU-проверок перед операцией (ревью 214 №3) */
-  realRoot: string;
-};
-
-/**
- * Внутри ли p корня root (строго, сам корень — нет). Ревью 214 №5: `..` проверяется
- * с разделителем (`rel === ".."` или `rel.startsWith(".." + sep)`), иначе имя вида
- * `..kitchen.plan` внутри корня получает ложный отказ «выходит за корень».
- */
-const containsInside = (root: string, p: string): boolean => {
-  const rel = relative(root, p);
-  return rel !== "" && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
-};
-
-/**
- * Ревью 214 №1, уточнено ревью 216 №11 (решение координатора): корень plans
- * не может быть символической ссылкой — проверка lstat выполняется ДО
- * ensurePrivateDir: mkdir/chmod идут по ссылке и меняют внешний каталог ещё
- * до проверок пути (chmod 0700 на цели ссылки — побочный эффект даже при
- * отклонённом запросе). Каталог состояния приложения (REMPLANNER_HOME) быть
- * ссылкой МОЖЕТ — это доверенная настройка пользователя (как backups/renders
- * до корневой политики); корень plans считается от реального пути.
- */
-function rejectSymlinkRoots(): void {
-  try {
-    if (lstatSync(PLANS_DIR).isSymbolicLink()) {
-      throw new McpError("INVALID_ARGUMENT", "корень plans — символическая ссылка, операция отклонена");
-    }
-  } catch (e) {
-    if (e instanceof McpError) throw e;
-    // нет каталога — его создаст ensurePrivateDir; прочее (ENAMETOOLONG и т.п.) — как есть
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-  }
-}
-
+/** resolvePlanPath — корень plans, расширение .plan (этап 213/214; с этапа 433
+ *  общая политика живёт в src/paths-root.ts: тот же код обслуживает каталог
+ *  экспорта PDF/PNG). */
 export function resolvePlanPath(input: string): ResolvedPlanPath {
-  const shown = shownPath(input);
-  if (input.trim() === "") {
-    throw new McpError("INVALID_ARGUMENT", "путь к плану пустой");
-  }
-  if (input.includes("\0")) {
-    // ревью 214 №4: нулевой байт отклоняем явно, а не через INTERNAL
-    throw new McpError("INVALID_ARGUMENT", `путь содержит нулевой байт: ${shown}`);
-  }
-  if (/^~/.test(input)) {
-    // ревью 214 №6, расширено 216 №12: `~/x.plan` и `~user/x.plan` молча
-    // создавали каталог с именем `~`/`~user` в корне; отклоняем любой ведущий
-    // `~` с подсказкой, что путь задаётся относительно каталога plans
-    throw new McpError("INVALID_ARGUMENT", `путь должен быть относительно каталога plans (~ в начале пути не поддерживается): ${shown}`);
-  }
-  if (basename(input).toLowerCase() === ".plan") {
-    // ревью 214 №6: имя файла сравнивается без учёта регистра, как и расширение
-    throw new McpError("INVALID_ARGUMENT", "путь к плану без имени файла: " + shown);
-  }
-  if (!input.toLowerCase().endsWith(".plan")) {
-    throw new McpError("INVALID_ARGUMENT", `расширение файла плана должно быть .plan: ${shown}`);
-  }
-  // ревью 216 №9: подготовка корня plans (проверка symlink, mkdir, realpath) —
-  // те же ожидаемые ошибки пользователя (EACCES/EPERM/ENOTDIR/EEXIST), понятный
-  // INVALID_ARGUMENT вместо INTERNAL, как в d714539
-  let realRoot: string;
-  try {
-    rejectSymlinkRoots();
-    ensurePrivateDir(PLANS_DIR);
-    realRoot = realpathSync(PLANS_DIR);
-  } catch (e) {
-    if (e instanceof McpError) throw e;
-    // ревью 218 №16: причина на стадии подготовки — в самом корне plans, а не в
-    // запрошенном файле; единый текст без имени пути пользователя (и без
-    // абсолютного пути корня)
-    const code = (e as NodeJS.ErrnoException).code;
-    throw new McpError("INVALID_ARGUMENT", `каталог plans недоступен (${code ?? "ошибка файловой системы"})`);
-  }
-  // resolve принимает и относительный (к корню), и абсолютный вход;
-  // абсолютный вне корня сразу даёт rel с ".."
-  const candidate = resolve(PLANS_DIR, input);
-  // ревью 214 №5: containment через relative с разделителем (см. containsInside).
-  // Ревью 218 №15: если каталог состояния — symlink, абсолютный путь, заданный
-  // через реальную цель (realpath(HOME)/plans/…), указывает на тот же каталог —
-  // принимаем и по реальному корню, иначе ложный отказ «выходит за корень».
-  // Ревью 222 №1: ссылки за пределами корня разрешает подъём по префиксу
-  // (см. OUTSIDE_ROOT_MSG), внутри корня ссылок быть не должно — lstat ниже.
-  // Ревью 226 №1: совпадающих префиксов может быть несколько (ссылка внутри
-  // корня на сам корень, plans/sub/back → plans); берём САМЫЙ КОРОТКИЙ —
-  // тогда ссылка на сам корень остаётся в хвосте и ловится циклом lstat,
-  // как на 633b9bb
-  const insideLexical = containsInside(PLANS_DIR, candidate);
-  let rel: string;
-  let absolute: string;
-  if (insideLexical) {
-    rel = relative(PLANS_DIR, candidate);
-    absolute = candidate;
-  } else {
-    // ревью 222 №1: подъём по префиксу кандидата — ссылки разрешаются только
-    // ДО корня; хвост остаётся лексическим и проверяется циклом lstat ниже
-    let matchTail: string[] | undefined;
-    let tail: string[] = [];
-    let prefix = candidate;
-    for (;;) {
-      let real: string | undefined;
-      try {
-        real = realpathSync(prefix);
-      } catch (e) {
-        const code = (e as NodeJS.ErrnoException).code;
-        // ревью 222 №2: циклическая ссылка (ELOOP) и прочие ошибки ФС на
-        // существующем префиксе — понятный отказ, а не INTERNAL (сырое
-        // исключение уносило абсолютный путь в stderr сервера)
-        if (code !== "ENOENT" && code !== "ENOTDIR") {
-          throw new McpError("INVALID_ARGUMENT", OUTSIDE_ROOT_MSG(shown));
-        }
-      }
-      if (real !== undefined && real === realRoot) {
-        // совпадение запоминаем, подъём продолжается: более короткий (верхний)
-        // префикс оставит в хвосте больше компонентов — включая ссылки на сам
-        // корень — для цикла lstat
-        matchTail = [...tail];
-      }
-      const parent = dirname(prefix);
-      if (parent === prefix) {
-        // корень ФС: совпадений не было — путь вне корня; иначе берём хвост
-        // самого короткого совпадающего префикса
-        if (matchTail === undefined) {
-          throw new McpError("INVALID_ARGUMENT", OUTSIDE_ROOT_MSG(shown));
-        }
-        tail = matchTail;
-        break;
-      }
-      tail.push(basename(prefix));
-      prefix = parent;
-    }
-    rel = join(...tail.reverse());
-    absolute = join(realRoot, rel);
-  }
-  // symlink в любом существующем компоненте пути (от корня до файла) — отказ;
-  // несуществующий хвост пропускаем (его создаст export), ENOTDIR — как ENOENT
-  let deepest = insideLexical ? PLANS_DIR : realRoot;
-  for (const part of rel.split(sep)) {
-    const cur = join(deepest, part);
-    let st;
-    try {
-      st = lstatSync(cur);
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") break;
-      // ревью 214 №4: ENAMETOOLONG и подобные — понятный отказ
-      throw planFileError(e, input);
-    }
-    if (st.isSymbolicLink()) {
-      throw new McpError("INVALID_ARGUMENT", `путь содержит символическую ссылку, операция отклонена: ${shown}`);
-    }
-    deepest = cur;
-  }
-  // realpath каждого существующего компонента — внутри realpath корня
-  // (страховка от mount/symlink-трюков на уровне ФС)
-  let realDeepest: string;
-  try {
-    realDeepest = realpathSync(deepest);
-  } catch (e) {
-    throw planFileError(e, input);
-  }
-  if (realDeepest !== realRoot && !containsInside(realRoot, realDeepest)) {
-    throw new McpError("INVALID_ARGUMENT", `реальный путь выходит за корень plans: ${shown}`);
-  }
-  return { absolute, relative: rel, realRoot };
+  return resolveRootedPath(input, PLANS_DIR, { ext: ".plan", label: "plans" });
 }
 
-/**
- * Точка инъекции для тестов TOCTOU-обработчиков (ревью 218 №13): ESM-namespace
- * node:fs не патчится, тесты подменяют realpathSync здесь — подмена каталога
- * выполняется ровно между resolvePlanPath и проверкой в обработчике. Продовый
- * код поле не трогает; по умолчанию — системная функция.
- */
-export const fsCheckCalls: { realpathSync: typeof realpathSync } = { realpathSync };
-
-/**
- * Ревью 214 №3 (TOCTOU): между resolvePlanPath и операцией локальный процесс того
- * же пользователя мог подменить подкаталог на ссылку. Повторная проверка —
- * realpath каталога назначения всё ещё внутри реального корня. Отсутствующий
- * каталог назначения не пропускается (ревью 218 №14): проверяется realpath
- * ближайшего существующего предка — иначе export успел бы создать подкаталог
- * снаружи по подменённой ссылке (ensurePrivateDir идёт до второй проверки),
- * и снаружи оставался бы пустой каталог. Исчезновение самого корня (ENOENT на
- * realRoot) — отказ (ревью 222 №4): проверка поднимается к ближайшему
- * существующему предку, а его realpath уже вне корня — ответ «реальный путь
- * выходит за корень plans». Поведение fail-closed: пересоздание корня
- * посредине операции не допускается, операцию нужно повторить.
- */
-function assertDirStillInside(res: ResolvedPlanPath): void {
-  let probe = dirname(res.absolute);
-  for (;;) {
-    let real: string;
-    try {
-      real = fsCheckCalls.realpathSync(probe);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT" && probe !== res.realRoot) {
-        const parent = dirname(probe);
-        if (parent === probe) throw planFileError(e, res.relative);
-        probe = parent;
-        continue;
-      }
-      throw planFileError(e, res.relative);
-    }
-    if (real !== res.realRoot && !containsInside(res.realRoot, real)) {
-      throw new McpError("INVALID_ARGUMENT", `реальный путь выходит за корень plans: ${res.relative}`);
-    }
-    return;
-  }
+/** Ревью 214 №3: повторная TOCTOU-проверка корня (см. paths-root). */
+export function assertDirStillInside(res: ResolvedPlanPath): void {
+  assertRootedDirStillInside(res, "plans");
 }
-// ревью 216 №10: экспорт для тестов TOCTOU-слоя (подмена между resolve и операцией)
-export { assertDirStillInside };
+
 
 /** Флаг O_NOFOLLOW, если платформа его поддерживает (на Windows отсутствует — 0). */
 const O_NOFOLLOW = (fsConstants as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0;
@@ -428,6 +168,15 @@ export function readPlanFile(p: string, options: { maxBytes?: number; display?: 
 }
 
 export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
+  // Тарифный гейт PRO (этап 328, единый реестр src/server/pro.ts): экспорт
+  // чертежей PDF/PNG — PRO (coverage §3, проба 430d). Анонимный проект равен
+  // бесплатному тарифу (design §4), неизвестный тариф — бесплатный.
+  const exportProGroup = PRO_TOOL_GROUPS.find((g) => g.tools.includes("project_export_pdf"));
+  const proGate = async (tool: string): Promise<void> => {
+    if (!exportProGroup) throw new McpError("INTERNAL", `инструмент ${tool} отсутствует в реестре PRO (src/server/pro.ts)`);
+    await assertProToolAllowed(ctx, ctx.workspaceOrNull?.project ?? null, tool, exportProGroup.label);
+  };
+
   return {
     auth_status: tool(
       "Статус сессии remplanner: вошли ли в аккаунт, тариф (free/pro), режим (account/anon/offline), лимит проектов. " +
@@ -554,6 +303,101 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
           throw planFileError(e, resolved.relative, "export");
         }
         return ok({ path: resolved.absolute, relative_path: resolved.relative, scope, bytes: JSON.stringify(payload).length });
+      },
+    ),
+
+    // ---------- экспорт чертежей для бригады (этап 433; PRO — реестр pro.ts) ----------
+    //
+    // PDF: клиентский $Printer.on() (механика пробы 430d, отчёт 430 п.2) — рендер
+    // страниц SVG→jsPDF + ВРЕМЕННАЯ запись на сервер: чанки POST
+    // /setup/api/planner/pdf_file_api/, затем GET pdf_download (endpoint
+    // временный; после скачивания файл на сервере не остаётся). PNG — клиентский
+    // $Printer.png(), на сервер не пишет. Оба — PRO (coverage §3): на тарифе
+    // без PRO инструмент закрыт тарифным гейтом (код — только в pro.ts). Экспорт не меняет модель: sig до/после.
+
+    project_export_pdf: tool(
+      "Экспортировать PDF-альбом чертежей открытого проекта (для бригады). PRO-инструмент: на тарифе без PRO он недоступен (тарифный гейт). " +
+        "Листы — ключи $Printer.plans редактора (a, b, c, rooms, radiators, furniture, santeh, water, sockets, light, " +
+        "light_connections, warm_floor, conditioners, shield, security, ventilation, cables, floor, walls, ceiling, " +
+        "hydroisolation, isolation, plaster, floor_cap, projections); без sheets — ВСЕ НЕПУСТЫЕ листы (редактор сам " +
+        "помечает непустые). orientation: p (книжная, по умолчанию) | l (альбомная, A3). cover: {title, author} — титул " +
+        "обложки и автор (строки проверяются белым списком опасных строк — редактор вставляет их без экранирования). " +
+        "legends: false — убрать легенды листов (по умолчанию как в редакторе). " +
+        "ВНИМАНИЕ: PDF рендерится клиентски, но сайт ВРЕМЕННО записывает файл на сервер (POST pdf_file_api, GET " +
+        "pdf_download) — endpoint временный, после скачивания файл на сервере не остаётся. " +
+        "out_path — путь (.pdf) относительно каталога exports (~/.remplanner-mcp/exports, рядом с plans/renders); " +
+        "абсолютный — только внутри exports; .., ~/… и symlink запрещены; по умолчанию <object_id>-<дата>.pdf в exports. " +
+        "Редактор открывается сам (если не открыт). Экспорт не сохраняет и не меняет модель. " +
+        "Ответ: {path, relative_path, bytes, pages, sheets, suggested_filename}. Таймаут download — до 6 минут: PDF " +
+        "из всех листов может собираться несколько минут.",
+      {
+        sheets: z.array(z.enum(PRINTER_SHEET_KEYS as [string, ...string[]])).optional()
+          .describe("ключи листов $Printer.plans (по умолчанию — все непустые листы)"),
+        orientation: z.enum(["p", "l"]).optional().describe("p — книжная (по умолчанию), l — альбомная (A3)"),
+        cover: z.object({
+          title: z.string().min(1).max(120).optional().describe("титул обложки (по умолчанию «Альбом чертежей»)"),
+          author: z.string().min(1).max(120).optional().describe("автор на обложке"),
+        }).optional().describe("обложка/титульная страница"),
+        legends: z.boolean().optional().describe("легенды листов (по умолчанию как в редакторе; false — скрыть)"),
+        out_path: z.string().min(1).optional().describe(
+          "путь к файлу (.pdf) относительно каталога exports (~/.remplanner-mcp/exports), например 2026/kitchen.pdf; " +
+            "абсолютный — только внутри exports; .., ~/… и symlink запрещены",
+        ),
+      },
+      async (a) => {
+        const ws = ctx.workspace();
+        await proGate("project_export_pdf");
+        // экспорт не должен менять модель (sig до/после)
+        const before = modelHash(ws.model);
+        const editor = await ws.ensureEditor();
+        const res = await exportEditorPdf(editorPage(editor), {
+          sheets: a["sheets"] as string[] | undefined,
+          orientation: a["orientation"] as "p" | "l" | undefined,
+          cover: a["cover"] as { title?: string; author?: string } | undefined,
+          legends: a["legends"] as boolean | undefined,
+          out_path: a["out_path"] as string | undefined,
+        }, ws.project!.objectId);
+        if (modelHash(ws.model) !== before) {
+          throw new McpError("INTERNAL", "экспорт изменил рабочую модель (sig до/после расходится) — файл не отдаётся");
+        }
+        return ok({
+          path: res.path, relative_path: res.relative, bytes: res.bytes, pages: res.pages,
+          sheets: res.sheets, suggested_filename: res.suggested_filename,
+        });
+      },
+    ),
+
+    project_export_png: tool(
+      "Экспортировать PNG одного листа чертежа (клиентский $Printer.png(), на сервер не пишет). PRO-инструмент: на тарифе без PRO он недоступен (тарифный гейт). " +
+        "sheet — ключ листа $Printer.plans (a, b, c, rooms, radiators, … — см. project_export_pdf); без sheet — текущий лист редактора. " +
+        "out_path — путь (.png) относительно каталога exports (~/.remplanner-mcp/exports); абсолютный — только внутри exports; " +
+        ".., ~/… и symlink запрещены; по умолчанию <object_id>-<дата>.png в exports. " +
+        "Редактор открывается сам (если не открыт). Экспорт не сохраняет и не меняет модель. " +
+        "Ответ: {path, relative_path, bytes, sheets, png: {width, height}, suggested_filename}.",
+      {
+        sheet: z.enum(PRINTER_SHEET_KEYS as [string, ...string[]]).optional()
+          .describe("ключ листа $Printer.plans (по умолчанию — текущий лист редактора)"),
+        out_path: z.string().min(1).optional().describe(
+          "путь к файлу (.png) относительно каталога exports (~/.remplanner-mcp/exports); " +
+            "абсолютный — только внутри exports; .., ~/… и symlink запрещены",
+        ),
+      },
+      async (a) => {
+        const ws = ctx.workspace();
+        await proGate("project_export_png");
+        const before = modelHash(ws.model);
+        const editor = await ws.ensureEditor();
+        const res = await exportEditorPng(editorPage(editor), {
+          sheet: a["sheet"] as string | undefined,
+          out_path: a["out_path"] as string | undefined,
+        }, ws.project!.objectId);
+        if (modelHash(ws.model) !== before) {
+          throw new McpError("INTERNAL", "экспорт изменил рабочую модель (sig до/после расходится) — файл не отдаётся");
+        }
+        return ok({
+          path: res.path, relative_path: res.relative, bytes: res.bytes,
+          sheets: res.sheets, png: res.png, suggested_filename: res.suggested_filename,
+        });
       },
     ),
 

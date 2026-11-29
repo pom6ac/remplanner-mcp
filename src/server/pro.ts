@@ -85,6 +85,11 @@ export const PRO_TOOL_GROUPS: readonly ProToolGroup[] = [
   // 328-pro-anon.json ключи нижней панели не входят); сводные линии
   // (freelines/thick_lines/free_figures) — всё подменю этой кнопки
   { tools: ["freeline_add", "freeline_update", "thick_line_add", "thick_line_update", "figure_add", "figure_update"], editorKeys: ["freelines_opener (кнопка «Нарисовать элемент», класс is_pro; проба 375-sheets-ui)"], label: "«Нарисовать элемент» (свободные линии, толстые линии, фигуры)" },
+  // Этап 433: экспорт чертежей для бригады — PDF-альбом ($Printer.on, клиентский
+  // рендер + временный файл на сервере pdf_file_api/pdf_download) и PNG ($Printer.png,
+  // клиентский); проба 430d/отчёт 430 п.2, coverage §3 («PDF/PNG/SVG, DXF …» за PRO).
+  // PNG — та же кнопка печати (нижняя панель #save_as_png, is_pro).
+  { tools: ["project_export_pdf", "project_export_png"], editorKeys: ["pdf", "png (кнопки печати $Printer, is_pro; проба 430d)"], label: "экспорт чертежей (PDF/PNG)" },
   { tools: [...SHIELD_TOOLS], editorKeys: ["shield"], seniorOnly: true, label: "конструктор электрощитка" },
 ] as const;
 

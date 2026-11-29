@@ -3702,6 +3702,85 @@
    }
   },
   {
+   "name": "project_export_pdf",
+   "description": "Экспортировать PDF-альбом чертежей открытого проекта (для бригады). PRO-инструмент: на тарифе без PRO он недоступен (тарифный гейт). Листы — ключи $Printer.plans редактора (a, b, c, rooms, radiators, furniture, santeh, water, sockets, light, light_connections, warm_floor, conditioners, shield, security, ventilation, cables, floor, walls, ceiling, hydroisolation, isolation, plaster, floor_cap, projections); без sheets — ВСЕ НЕПУСТЫЕ листы (редактор сам помечает непустые). orientation: p (книжная, по умолчанию) | l (альбомная, A3). cover: {title, author} — титул обложки и автор (строки проверяются белым списком опасных строк — редактор вставляет их без экранирования). legends: false — убрать легенды листов (по умолчанию как в редакторе). ВНИМАНИЕ: PDF рендерится клиентски, но сайт ВРЕМЕННО записывает файл на сервер (POST pdf_file_api, GET pdf_download) — endpoint временный, после скачивания файл на сервере не остаётся. out_path — путь (.pdf) относительно каталога exports (~/.remplanner-mcp/exports, рядом с plans/renders); абсолютный — только внутри exports; .., ~/… и symlink запрещены; по умолчанию <object_id>-<дата>.pdf в exports. Редактор открывается сам (если не открыт). Экспорт не сохраняет и не меняет модель. Ответ: {path, relative_path, bytes, pages, sheets, suggested_filename}. Таймаут download — до 6 минут: PDF из всех листов может собираться несколько минут.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "sheets": {
+      "description": "ключи листов $Printer.plans (по умолчанию — все непустые листы)",
+      "type": "array",
+      "items": {
+       "type": "string",
+       "enum": [
+        "a",
+        "b",
+        "c",
+        "rooms",
+        "radiators",
+        "furniture",
+        "santeh",
+        "water",
+        "sockets",
+        "light",
+        "light_connections",
+        "warm_floor",
+        "conditioners",
+        "shield",
+        "security",
+        "ventilation",
+        "cables",
+        "floor",
+        "walls",
+        "ceiling",
+        "hydroisolation",
+        "isolation",
+        "plaster",
+        "floor_cap",
+        "projections"
+       ]
+      }
+     },
+     "orientation": {
+      "description": "p — книжная (по умолчанию), l — альбомная (A3)",
+      "type": "string",
+      "enum": [
+       "p",
+       "l"
+      ]
+     },
+     "cover": {
+      "description": "обложка/титульная страница",
+      "type": "object",
+      "properties": {
+       "title": {
+        "description": "титул обложки (по умолчанию «Альбом чертежей»)",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120
+       },
+       "author": {
+        "description": "автор на обложке",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120
+       }
+      }
+     },
+     "legends": {
+      "description": "легенды листов (по умолчанию как в редакторе; false — скрыть)",
+      "type": "boolean"
+     },
+     "out_path": {
+      "description": "путь к файлу (.pdf) относительно каталога exports (~/.remplanner-mcp/exports), например 2026/kitchen.pdf; абсолютный — только внутри exports; .., ~/… и symlink запрещены",
+      "type": "string",
+      "minLength": 1
+     }
+    },
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
    "name": "project_export_plan",
    "description": "Экспортировать текущую планировку в файл .plan (JSON сырой модели сайта в см). scope current — модель без обёртки, scope full — {model, saved_at}; в обеих ветках поля одинаковы, разница только в обёртке. path — путь ОТНОСИТЕЛЬНО корневого каталога plans (~/.remplanner-mcp/plans, рядом с backups/renders), например kitchen.plan или 2026/kitchen.plan; подкаталоги создаются сами. Абсолютный путь принимается, только если он внутри каталога plans. Выход за корень (..), символические ссылки (в любом компоненте пути и на сам корень plans), пути вида ~/…, расширение кроме .plan отклоняются. Файл можно позже импортировать project_import_plan.",
    "inputSchema": {
@@ -3724,6 +3803,52 @@
     "required": [
      "path"
     ],
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
+   "name": "project_export_png",
+   "description": "Экспортировать PNG одного листа чертежа (клиентский $Printer.png(), на сервер не пишет). PRO-инструмент: на тарифе без PRO он недоступен (тарифный гейт). sheet — ключ листа $Printer.plans (a, b, c, rooms, radiators, … — см. project_export_pdf); без sheet — текущий лист редактора. out_path — путь (.png) относительно каталога exports (~/.remplanner-mcp/exports); абсолютный — только внутри exports; .., ~/… и symlink запрещены; по умолчанию <object_id>-<дата>.png в exports. Редактор открывается сам (если не открыт). Экспорт не сохраняет и не меняет модель. Ответ: {path, relative_path, bytes, sheets, png: {width, height}, suggested_filename}.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "sheet": {
+      "description": "ключ листа $Printer.plans (по умолчанию — текущий лист редактора)",
+      "type": "string",
+      "enum": [
+       "a",
+       "b",
+       "c",
+       "rooms",
+       "radiators",
+       "furniture",
+       "santeh",
+       "water",
+       "sockets",
+       "light",
+       "light_connections",
+       "warm_floor",
+       "conditioners",
+       "shield",
+       "security",
+       "ventilation",
+       "cables",
+       "floor",
+       "walls",
+       "ceiling",
+       "hydroisolation",
+       "isolation",
+       "plaster",
+       "floor_cap",
+       "projections"
+      ]
+     },
+     "out_path": {
+      "description": "путь к файлу (.png) относительно каталога exports (~/.remplanner-mcp/exports); абсолютный — только внутри exports; .., ~/… и symlink запрещены",
+      "type": "string",
+      "minLength": 1
+     }
+    },
     "$schema": "http://json-schema.org/draft-07/schema#"
    }
   },

@@ -17,6 +17,8 @@ const EXPECTED_TOOLS = [
   // §7.1
   "auth_status", "project_list", "project_create", "project_open", "project_save",
   "project_rename", "project_export_plan", "project_import_plan", "project_clear",
+  // этап 433: экспорт чертежей для бригады (PRO)
+  "project_export_pdf", "project_export_png",
   "floor_list", "plan_list", "undo", "redo", "editor_status",
   // §7.2
   "wall_add", "walls_add_polyline", "room_add_rect", "room_add_polygon", "wall_update",
