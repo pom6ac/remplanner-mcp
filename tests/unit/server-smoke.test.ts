@@ -96,6 +96,8 @@ const EXPECTED_TOOLS = [
   "model_get", "model_validate", "render_plan",
   // этап 458 (ревью 455 №6): аудит планировки только для чтения, без записи и сети
   "audit_layout",
+  // этап 470 (P2): проверка комплектности готового PDF-альбома, read-only
+  "album_check",
 ];
 
 async function start(): Promise<Client> {
