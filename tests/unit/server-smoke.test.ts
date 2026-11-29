@@ -96,6 +96,8 @@ const EXPECTED_TOOLS = [
   "model_get", "model_validate", "render_plan",
   // этап 458 (ревью 455 №6): аудит планировки только для чтения, без записи и сети
   "audit_layout",
+  // этап 470 (P2): проверка комплектности готового PDF-альбома, read-only
+  "album_check",
   // 468 (P1): варианты планировок и межлистовая координация
   "variant_list", "variant_compare", "coordination_check",
 ];

@@ -126,6 +126,14 @@ export type RootedPathOptions = {
   ext: string;
   /** имя корня для текстов ошибок ("plans", "exports") */
   label: string;
+  /**
+   * Создавать ли корень (mkdir 0700 + chmod). По умолчанию true — пишущие
+   * инструменты. Для read-only инструментов (album_check) — false: чтение
+   * отсутствующего файла не должно создавать каталог exports и менять права
+   * существующего и родительского каталога состояния (ревью 474 №2) — это
+   * побочный эффект, противоречащий readOnlyHint.
+   */
+  create?: boolean;
 };
 
 /**
@@ -158,11 +166,13 @@ export function resolveRootedPath(input: string, root: string, opts: RootedPathO
     throw new McpError("INVALID_ARGUMENT", `расширение файла должно быть ${ext}: ${shown}`);
   }
   // ревью 216 №9: подготовка корня (проверка symlink, mkdir 0700, realpath) —
-  // те же ожидаемые ошибки пользователя, понятный INVALID_ARGUMENT вместо INTERNAL
+  // те же ожидаемые ошибки пользователя, понятный INVALID_ARGUMENT вместо INTERNAL.
+  // Ревью 474 №2: read-only режим (create: false) — только проверки, без
+  // mkdir/chmod: чтение отсутствующего файла не создаёт каталог и не чинит права.
   let realRoot: string;
   try {
     rejectSymlinkRoots(root, label);
-    ensurePrivateDir(root);
+    if (opts.create !== false) ensurePrivateDir(root);
     realRoot = realpathSync(root);
   } catch (e) {
     if (e instanceof McpError) throw e;

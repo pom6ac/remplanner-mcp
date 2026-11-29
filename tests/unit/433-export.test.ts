@@ -17,6 +17,7 @@ import { EXPORTS_DIR } from "../../src/config.ts";
 import { McpError } from "../../src/errors.ts";
 import { buildServer } from "../../src/server.ts";
 import { ServerContext } from "../../src/server/context.ts";
+import { freshHome } from "./helpers/fresh-home.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const FIXTURE = join(ROOT, "tests/fixtures/anon-rect-4000x3000.json");
@@ -69,36 +70,50 @@ test("433: pngInfo — синтетический IHDR: сигнатура и р
 // ---------- пути экспорта (корень exports, та же политика B3/B4) ----------
 
 test("433: resolveExportPath — по умолчанию <object_id>-<дата>.pdf в exports (0700)", () => {
-  const res = resolveExportPath(undefined, "pdf", "1234567");
-  assert.ok(res.absolute.startsWith(EXPORTS_DIR), "в каталоге exports");
-  assert.match(res.absolute, /1234567-\d{4}-\d{2}-\d{2}T.*\.pdf$/);
-  assert.equal(statSync(EXPORTS_DIR).mode & 0o777, 0o700, "корень exports 0700");
-  rmSync(join(EXPORTS_DIR), { recursive: true, force: true });
+  // этап 481: тест работает в СВОЁМ временном HOME; очистке подлежит только
+  // созданное им (файл + собственный HOME), общий корень не удаляется
+  const home = freshHome();
+  try {
+    const res = resolveExportPath(undefined, "pdf", "1234567");
+    assert.ok(res.absolute.startsWith(EXPORTS_DIR), "в каталоге exports");
+    assert.match(res.absolute, /1234567-\d{4}-\d{2}-\d{2}T.*\.pdf$/);
+    assert.equal(statSync(EXPORTS_DIR).mode & 0o777, 0o700, "корень exports 0700");
+    rmSync(res.absolute, { force: true });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("433: resolveExportPath — относительный и абсолютный внутри exports принимаются", () => {
-  const rel = resolveExportPath("2026/kitchen.pdf", "pdf", "1");
-  assert.equal(rel.relative, join("2026", "kitchen.pdf"));
-  assert.ok(rel.absolute.startsWith(EXPORTS_DIR));
-  const abs = resolveExportPath(join(EXPORTS_DIR, "x.png"), "png", "1");
-  assert.equal(abs.absolute, join(EXPORTS_DIR, "x.png"));
-  rmSync(EXPORTS_DIR, { recursive: true, force: true });
+  const home = freshHome();
+  try {
+    const rel = resolveExportPath("2026/kitchen.pdf", "pdf", "1");
+    assert.equal(rel.relative, join("2026", "kitchen.pdf"));
+    assert.ok(rel.absolute.startsWith(EXPORTS_DIR));
+    const abs = resolveExportPath(join(EXPORTS_DIR, "x.png"), "png", "1");
+    assert.equal(abs.absolute, join(EXPORTS_DIR, "x.png"));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("433: resolveExportPath — отказ: .., ~/…, не то расширение, symlink", () => {
-  assert.equal(codeOf(tryResolve("../x.pdf", "pdf")), "INVALID_ARGUMENT");
-  assert.equal(codeOf(tryResolve("~/x.pdf", "pdf")), "INVALID_ARGUMENT");
-  assert.equal(codeOf(tryResolve("x.pdf", "png")), "INVALID_ARGUMENT");
-  assert.equal(codeOf(tryResolve("x.png", "pdf")), "INVALID_ARGUMENT");
-  assert.equal(codeOf(tryResolve(".pdf", "pdf")), "INVALID_ARGUMENT");
-  // symlink-компонент внутри exports — отказ
+  const home = freshHome();
   const outside = mkdtempSync(join(tmpdir(), "433-out-"));
-  mkdirSync(EXPORTS_DIR, { recursive: true });
-  symlinkSync(outside, join(EXPORTS_DIR, "link"));
-  assert.equal(codeOf(tryResolve("link/x.pdf", "pdf")), "INVALID_ARGUMENT");
-  rmSync(join(EXPORTS_DIR, "link"));
-  rmSync(EXPORTS_DIR, { recursive: true, force: true });
-  rmSync(outside, { recursive: true, force: true });
+  try {
+    assert.equal(codeOf(tryResolve("../x.pdf", "pdf")), "INVALID_ARGUMENT");
+    assert.equal(codeOf(tryResolve("~/x.pdf", "pdf")), "INVALID_ARGUMENT");
+    assert.equal(codeOf(tryResolve("x.pdf", "png")), "INVALID_ARGUMENT");
+    assert.equal(codeOf(tryResolve("x.png", "pdf")), "INVALID_ARGUMENT");
+    assert.equal(codeOf(tryResolve(".pdf", "pdf")), "INVALID_ARGUMENT");
+    // symlink-компонент внутри exports — отказ
+    mkdirSync(EXPORTS_DIR, { recursive: true });
+    symlinkSync(outside, join(EXPORTS_DIR, "link"));
+    assert.equal(codeOf(tryResolve("link/x.pdf", "pdf")), "INVALID_ARGUMENT");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
 
   function tryResolve(input: string, ext: "pdf" | "png"): unknown {
     try {
