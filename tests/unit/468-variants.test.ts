@@ -44,7 +44,7 @@ test("assertPlanInListing: plan в списке — молчит; не в спи
 });
 
 test("assertPlanInListing: список не распознан — проверка ничего не доказывает", () => {
-  assertPlanInListing({ plans: [], complete: false }, "333333", "1"); // не бросает
+  assertPlanInListing({ plans: [], complete: false, partial: false }, "333333", "1"); // не бросает
 });
 
 // ---------------------------------------------------------------- сравнение
@@ -128,7 +128,8 @@ test("compare: неоднозначность — два кандидата в �
   b.items = [item("c2", "chair", 1050, 1000), item("c3", "chair", 950, 1000)]; // оба в допуске 100 мм
   const rep = compareCompactModels(a, b, { tolerance_mm: 100 });
   const f = cat(rep, "furniture");
-  assert.equal(f.ambiguous.length, 1);
+  // 471 (ревью 469 №7): неоднозначность симметрична — помечены обе стороны
+  assert.equal(f.ambiguous.length, 3);
   assert.ok(rep.summary.has_ambiguous);
 });
 

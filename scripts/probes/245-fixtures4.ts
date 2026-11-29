@@ -87,7 +87,7 @@ async function main(): Promise<void> {
   const resp = page.waitForResponse((r) => r.url().includes("/save/"), { timeout: 30000 }).catch(() => null);
   await page.evaluate(() => { const w: any = window as any; try { w.project.localSave(); } catch { /* */ } w.project.save(false, true); });
   const r = await resp;
-  console.log("save:", r ? (await r.text()).slice(0, 80) : "none");
+  { const t = r ? await r.text() : ""; let ok = false; try { ok = JSON.parse(t).result === "success"; } catch { /* не JSON */ } console.log("save:", r ? `result_success=${ok} bytes=${t.length}` : "none"); }
   await page.waitForTimeout(5500);
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => (window as any).WALLS && (window as any).$Project, null, { timeout: 60000 });

@@ -4,7 +4,7 @@ import { STATE_PATH, STATE_ANON_PATH, CACHE_DIR } from "../config.ts";
 import { TOOL_COORD_LIMIT_MM } from "../limits.ts";
 import { McpError, errorToPayload } from "../errors.ts";
 import { loadSession, hasLiveCookies, type SessionState } from "../session.ts";
-import { createAnonProject, loadModel, renameProject, checkStatus, type ClientPageInfo, type LoadedModel } from "../api.ts";
+import { createAnonProject, loadModel, renameProject, checkStatus, fetchPlannerPage, type ClientPageInfo, type LoadedModel } from "../api.ts";
 import { openEditor, type EditorHandle } from "../editor/adapter.ts";
 import { loadCachedTools, fetchTools, extractToolsBundleName, applyToolFixes, searchTools, toToolEntry, type ToolsBundle, type ToolEntry } from "../catalog.ts";
 import { Workspace, type WorkspaceDeps, type EditorLike, type OpenProject } from "../workspace.ts";
@@ -76,8 +76,12 @@ export class ServerContext {
    *  используется: authStatus в офлайне возвращает инжектированный тариф. */
   private readonly offlineTariff: ClientPageInfo["tariff"] | null;
   private readonly offlineAnon: boolean;
+  /** Подменяемый источник страницы /planner/ (тесты 471: подмена GET). */
+  private readonly plannerPageFn: (session: SessionState, objectId: string, planId?: string) => Promise<string>;
+  /** Подменяемый источник моделей GET /setup/api/planner/ (тесты 471). */
+  private readonly loadModelFn: (session: SessionState, objectId: string, planId: string) => Promise<LoadedModel>;
 
-  constructor(options: { offlineFixture?: string; deps?: Partial<WorkspaceDeps>; status?: (session: SessionState) => Promise<ClientPageInfo>; tools?: ToolsBundle; offlineTariff?: ClientPageInfo["tariff"]; offlineAnon?: boolean } = {}) {
+  constructor(options: { offlineFixture?: string; deps?: Partial<WorkspaceDeps>; status?: (session: SessionState) => Promise<ClientPageInfo>; tools?: ToolsBundle; offlineTariff?: ClientPageInfo["tariff"]; offlineAnon?: boolean; plannerPage?: (session: SessionState, objectId: string, planId?: string) => Promise<string>; loadModel?: (session: SessionState, objectId: string, planId: string) => Promise<LoadedModel> } = {}) {
     this.depsOverride = options.deps ?? null;
     this.fixturePath = options.offlineFixture ?? null;
     this.mode = options.offlineFixture ? "offline" : "anon";
@@ -87,6 +91,18 @@ export class ServerContext {
     this.toolsBundle = options.tools ?? null;
     this.offlineTariff = options.offlineTariff ?? null;
     this.offlineAnon = options.offlineAnon ?? false;
+    this.plannerPageFn = options.plannerPage ?? ((session, objectId, planId) => fetchPlannerPage(session, objectId, planId));
+    this.loadModelFn = options.loadModel ?? ((session, objectId, planId) => loadModel(session, objectId, planId));
+  }
+
+  /** Страница /planner/ (GET, только чтение): единая точка с тест-инъекцией (471). */
+  plannerPage(session: SessionState, objectId: string, planId?: string): Promise<string> {
+    return this.plannerPageFn(session, objectId, planId);
+  }
+
+  /** Модель планировки (GET, только чтение): единая точка с тест-инъекцией (471). */
+  loadPlanModel(session: SessionState, objectId: string, planId: string): Promise<LoadedModel> {
+    return this.loadModelFn(session, objectId, planId);
   }
 
   session(): SessionState {

@@ -7,8 +7,8 @@ import { z } from "zod";
 import { ok, tool } from "./toolkit.ts";
 import type { ServerContext } from "./context.ts";
 import { McpError } from "../errors.ts";
-import { loadModel, fetchPlannerPage } from "../api.ts";
 import { parseModelImport } from "../model/import-schema.ts";
+import { toModel } from "../model/canonical.ts";
 import { compactModel, type CompactModel } from "../model/compact.ts";
 import {
   parsePlanListing, assertPlanInListing, compareCompactModels,
@@ -36,21 +36,43 @@ export function variantTools(ctx: ServerContext): Record<string, import("./toolk
 
   /** Перечень планировок объекта: страница /planner/ (GET) → parsePlanListing. */
   const listingOf = async (objectId: string): Promise<{ listing: PlanListing; html_bytes: number }> => {
-    const html = await fetchPlannerPage(session(), objectId);
+    const html = await ctx.plannerPage(session(), objectId);
     return { listing: parsePlanListing(html), html_bytes: html.length };
   };
 
-  /** Компактная модель планировки по GET (только чтение). */
-  const compactOf = async (objectId: string, planId: string): Promise<CompactModel> => {
-    const loaded = await loadModel(session(), objectId, planId);
-    if (loaded.data_empty) {
+  /**
+   * Компактная модель планировки по GET (только чтение).
+   * Различение случаев (ревью 469 №4):
+   *  - подтверждённый перечнем пустой вариант (новая/очищенная модель) —
+   *    валидная пустая модель, открывается без ошибки;
+   *  - пустой ответ БЕЗ подтверждения привязки — недостаток данных (NOT_FOUND):
+   *    сайт молча отдаёт пустую data на неверный plan_id (проба 468-1);
+   *  - несовпадение пары id в ответе с запрошенной — NOT_FOUND.
+   */
+  const compactOf = async (objectId: string, planId: string, opts: { confirmed?: boolean } = {}): Promise<{ compact: CompactModel; raw: Record<string, unknown> }> => {
+    const loaded = await ctx.loadPlanModel(session(), objectId, planId);
+    if (loaded.object_id !== objectId || (loaded.plan_id !== "" && loaded.plan_id !== planId)) {
       throw new McpError(
         "NOT_FOUND",
-        `планировка ${planId} объекта ${objectId} вернулась пустой (save_id ${loaded.save_id}) — вероятна неверная привязка plan_id; проверьте variant_list`,
+        `сервер вернул пару object/plan ${loaded.object_id}/${loaded.plan_id} вместо запрошенной ${objectId}/${planId} — привязка plan_id не подтверждена`,
+        { details: { object_id: objectId, plan_id: planId, returned_plan_id: loaded.plan_id } },
+      );
+    }
+    if (loaded.data_empty) {
+      if (opts.confirmed) {
+        // подтверждённый пустой вариант: новая или очищенная модель (workspace.ts)
+        return { compact: compactModel(toModel({})), raw: {} };
+      }
+      throw new McpError(
+        "NOT_FOUND",
+        `планировка ${planId} объекта ${objectId} вернулась пустой (save_id ${loaded.save_id}), привязка plan_id не подтверждена перечнем — сайт молча отдаёт пустую модель на неверный plan_id; проверьте variant_list`,
         { details: { object_id: objectId, plan_id: loaded.plan_id, save_id: loaded.save_id } },
       );
     }
-    return compactModel(parseModelImport(loaded.model) as never);
+    // штатная нормализация коллекций (ревью 469 №8): модель без опущенных
+    // коллекций старого фонда не роняет компактизацию
+    const model = toModel(parseModelImport(loaded.model) as never);
+    return { compact: compactModel(model), raw: loaded.model };
   };
 
   return {
@@ -70,10 +92,13 @@ export function variantTools(ctx: ServerContext): Record<string, import("./toolk
           object_id: objectId,
           plans: listing.plans,
           complete: listing.complete,
+          partial: listing.partial,
           source: "planner_html (GET /planner/, только чтение)",
           note: listing.complete
             ? "plan_id планировки — второй аргумент project_open; plan_list перечисляет листы отображения, не варианты"
-            : "перечень планировок в разметке страницы не распознан — это «нет данных», а не доказательство отсутствия вариантов",
+            : listing.partial
+              ? "элементы перечня найдены вне распознанного контейнера — перечень ЧАСТИЧНЫЙ («нет данных»), не доказательство отсутствия вариантов"
+              : "перечень планировок в разметке страницы не распознан — это «нет данных», а не доказательство отсутствия вариантов",
           ...(listing.complete ? {} : { html_bytes }),
         });
       },
@@ -102,8 +127,16 @@ export function variantTools(ctx: ServerContext): Record<string, import("./toolk
         const { listing } = await listingOf(objectId);
         assertPlanInListing(listing, objectId, planA);
         assertPlanInListing(listing, objectId, planB);
-        const [a, b] = await Promise.all([compactOf(objectId, planA), compactOf(objectId, planB)]);
-        const report: VariantCompareReport = compareCompactModels(a, b, { tolerance_mm: args["tolerance_mm"] as number });
+        // подтверждённые перечнем варианты: пустая модель валидна (№4 ревью 469)
+        const [a, b] = await Promise.all([
+          compactOf(objectId, planA, { confirmed: listing.complete }),
+          compactOf(objectId, planB, { confirmed: listing.complete }),
+        ]);
+        const report: VariantCompareReport = compareCompactModels(a.compact, b.compact, {
+          tolerance_mm: args["tolerance_mm"] as number,
+          raw_a: a.raw,
+          raw_b: b.raw,
+        });
         return ok({ ...report, object_id: objectId, plan_a: planA, plan_b: planB });
       },
       { readOnlyHint: true, openWorldHint: true },

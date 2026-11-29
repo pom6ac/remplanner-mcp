@@ -32,7 +32,7 @@ const cm = await page.evaluate(() => {
   const el: any = document.querySelector("#cm-ruler");
   return el ? el.outerHTML.slice(0, 4000) : null;
 });
-console.log("cm-ruler html:", cmHtml(cm));
+console.log("cm-ruler html:", cm ? `found bytes=${cm.length}` : "not_found"); // сырой DOM наружу не печатается (471)
 function cmHtml(s: string | null) { return s; }
 writeOut("113-cm-ruler", cm);
 await browser.close();
