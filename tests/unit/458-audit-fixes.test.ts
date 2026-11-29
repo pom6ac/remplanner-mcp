@@ -104,12 +104,16 @@ test("458 №2: второй стол в полосе прохода — кон�
   const m = model((mm) => {
     (mm.items as Record<string, unknown>)["tbl2"] = { id: "tbl2", name: "dining_table", pc: { x: 200, y: 205 }, angle: 0, width: 40, height: 40, self_height: 80, plan: { furniture: 1 }, id_room: "kit" };
   });
-  const rep = run(survey(), [ONE], m);
+  // стул chr1 контуром пересекает оба стола: без явной привязки он не
+  // исключается из препятствий (этап 461, ревью №2), поэтому привязка задана
+  const bound: SurveyEntry = { kind: "chair_position", id: "cp-chr1", source: "замер", date: "2026-11-20", element: "tbl1", chair: "chr1", side: "y+", offset_mm: 0, seat_width_mm: 400 };
+  const rep = run(survey([FRIDGE_DOOR, PMM_DOOR, bound]), [ONE], m);
   const chair = find(rep, CHAIR, "one");
   assert.equal(chair.status, "conflict");
   assert.deepEqual(chair.fact, { value: 100, unit: "mm" });
   assert.ok(chair.objects.includes("tbl2"), `в объектах нет tbl2: ${chair.objects.join(", ")}`);
   assert.match(chair.explanation, /tbl2/);
+  assert.ok(!rep.results.some((r) => r.key.includes("chair_binding")), "при явной привязке запроса принадлежности быть не должно");
 });
 
 // ---------------------------------------------------------------- №3

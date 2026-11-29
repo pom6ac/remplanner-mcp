@@ -56,6 +56,40 @@ export function wallPoly(from: [number, number], to: [number, number], thickness
 }
 
 /**
+ * Пересечение выпуклых многоугольников (метод разделяющей оси). Пустой или
+ * вырожденный многоугольник не пересекается ни с чем.
+ */
+export function polysIntersect(a: Poly, b: Poly): boolean {
+  if (a.length < 3 || b.length < 3) return false;
+  const axesOf = (p: Poly): Vec[] =>
+    p.map((v, i) => {
+      const w = p[(i + 1) % p.length]!;
+      const ex = w.x - v.x;
+      const ey = w.y - v.y;
+      const len = Math.hypot(ex, ey);
+      return len === 0 ? { x: 0, y: 0 } : { x: -ey / len, y: ex / len };
+    });
+  for (const ax of [...axesOf(a), ...axesOf(b)]) {
+    let aMin = Infinity;
+    let aMax = -Infinity;
+    let bMin = Infinity;
+    let bMax = -Infinity;
+    for (const p of a) {
+      const d = p.x * ax.x + p.y * ax.y;
+      aMin = Math.min(aMin, d);
+      aMax = Math.max(aMax, d);
+    }
+    for (const p of b) {
+      const d = p.x * ax.x + p.y * ax.y;
+      bMin = Math.min(bMin, d);
+      bMax = Math.max(bMax, d);
+    }
+    if (aMax < bMin || bMax < aMin) return false;
+  }
+  return true;
+}
+
+/**
  * Система стороны side предмета: (lateral, outward) — lateral вдоль грани,
  * outward — наружу от грани. Возвращает функцию «точка плана → (lat, out)»
  * и координату грани по outward, а также полуширину грани по lateral.

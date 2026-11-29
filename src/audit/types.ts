@@ -138,12 +138,16 @@ export type SurveyRevisionAccess = SurveyBase & {
  * seat_width_mm с центром, смещённым на offset_mm от середины грани
  * вдоль неё. Не задана — полоса берётся по стульям модели у этой стороны;
  * нет и их — вся грань стола (как было до этапа 458).
+ * chair (этап 461, ревью №2) — site_id стула модели, к которому относится
+ * запись: явная привязка стула к столу, когда по геометрии она неоднозначна.
  */
 export type SurveyChairPosition = SurveyBase & {
   kind: "chair_position";
   side: Side;
   offset_mm: number;
   seat_width_mm: number;
+  /** Явная привязка к стулу модели (site_id), если запись описывает конкретный стул. */
+  chair?: string;
 };
 
 export type SurveyEntry =

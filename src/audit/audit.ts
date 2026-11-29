@@ -8,7 +8,7 @@ import type { Model } from "../model/types.ts";
 import { pointInPolygon } from "../model/geometry.ts";
 import { roomPolygons } from "../model/rooms.ts";
 import { McpError } from "../errors.ts";
-import { clearanceAhead, doorZone, framePoly, sideAxes, toLocal, wallPoly, type Frame, type Poly } from "./geometry.ts";
+import { clearanceAhead, doorZone, framePoly, polysIntersect, sideAxes, toLocal, wallPoly, type Frame, type Poly } from "./geometry.ts";
 import { auditModelInput } from "./model-input.ts";
 import { validateScenarios, validateSurvey } from "./validate.ts";
 import {
@@ -146,33 +146,62 @@ function passageClearance(table: CompactItem, side: Side, pullout: number, obsta
 }
 
 /**
- * Полосы прохода за стулом (этап 458, ревью №1): положение стула из обмера
- * (chair_position) — авторитетно; иначе — по стульям модели у этой стороны;
- * нет ни того ни другого — вся грань стола (прежнее поведение).
+ * Полосы прохода за стулом (этапы 458, 461). Положение стула из обмера
+ * (chair_position) — авторитетно, учитываются ВСЕ записи одной стороны
+ * (этап 461, ревью №1): каждая запись — полоса, расчёт по худшему просвету;
+ * порядок записей вывод не определяет. Пересекающиеся полосы одной стороны —
+ * взаимоисключающие обмеры: расчёт не выполняется, «unknown» с запросом.
+ * Иначе — стулья модели у этой стороны; нет ни того ни другого — вся грань
+ * стола (прежнее поведение).
  */
 type Band = { band?: { from: number; to: number }; label: string; source?: string };
 
-function chairBands(table: CompactItem, side: Side, ownChairs: CompactItem[], survey: SurveyRecord): Band[] {
-  const cp = (entriesOf(survey, "chair_position", table.site_id) as SurveyChairPosition[]).find((e) => e.side === side);
-  if (cp) {
-    return [{
+type BandSource = { need: string; sources: string[] };
+
+function chairBands(table: CompactItem, side: Side, ownChairs: CompactItem[], survey: SurveyRecord): { bands: Band[]; conflict: BandSource | null } {
+  const cps = (entriesOf(survey, "chair_position", table.site_id) as SurveyChairPosition[]).filter((e) => e.side === side);
+  if (cps.length > 0) {
+    const bands = cps.map((cp) => ({
       band: { from: cp.offset_mm - cp.seat_width_mm / 2, to: cp.offset_mm + cp.seat_width_mm / 2 },
-      label: "боковое положение стула из обмера", source: `survey:${cp.id}`,
-    }];
-  }
-  if (ownChairs.length === 0) return [{ label: "вся грань стола (положение стула не задано)" }];
-  const ax = sideAxes(frameOf(table), side);
-  return ownChairs.map((c) => {
-    const poly = framePoly(frameOf(c));
-    let lo = Infinity;
-    let hi = -Infinity;
-    for (const p of poly) {
-      const l = ax.project(p).lat;
-      lo = Math.min(lo, l);
-      hi = Math.max(hi, l);
+      label: "боковое положение стула из обмера",
+      source: `survey:${cp.id}`,
+    }));
+    for (let i = 0; i < cps.length; i++) {
+      for (let j = i + 1; j < cps.length; j++) {
+        const a = bands[i]!.band!;
+        const b = bands[j]!.band!;
+        if (a.from < b.to - 1e-6 && b.from < a.to - 1e-6) {
+          return {
+            bands,
+            conflict: {
+              need: `записи chair_position ${cps[i]!.id} и ${cps[j]!.id} задают пересекающиеся полосы положения стула на стороне ${side} стола ${table.site_id} (${Math.round(a.from)}…${Math.round(a.to)} и ${Math.round(b.from)}…${Math.round(b.to)} мм) — взаимоисключающие обмеры: уточнить, обе ли записи верны, или оставить одну`,
+              sources: [`survey:${cps[i]!.id}`, `survey:${cps[j]!.id}`],
+            },
+          };
+        }
+      }
     }
-    return { band: { from: lo, to: hi }, label: `стул ${c.site_id} (модель)` };
-  });
+    return { bands, conflict: null };
+  }
+  if (ownChairs.length === 0) return { bands: [{ label: "вся грань стола (положение стула не задано)" }], conflict: null };
+  const ax = sideAxes(frameOf(table), side);
+  return {
+    bands: ownChairs
+      // стулья у проверяемой стороны, а не со всех сторон (этап 461, ревью №2)
+      .filter((c) => ax.project({ x: c.x_mm, y: c.y_mm }).out > 0)
+      .map((c) => {
+        const poly = framePoly(frameOf(c));
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (const p of poly) {
+          const l = ax.project(p).lat;
+          lo = Math.min(lo, l);
+          hi = Math.max(hi, l);
+        }
+        return { band: { from: lo, to: hi }, label: `стул ${c.site_id} (модель)`, source: undefined };
+      }),
+    conflict: null,
+  };
 }
 
 /** Худший просвет по всем полосам стула. null — во всех полосах препятствий нет. */
@@ -191,31 +220,44 @@ function worstClearance(table: CompactItem, side: Side, pull: number, obstacles:
 }
 
 /**
- * Подтверждён ли чистовым обмером контур стола со стороны прохода (этап 458,
- * ревью №1 и №8). Релевантный размер: для сторон y± — глубина, для x± —
- * ширина. Чистовой обмер есть и противоречит модели (за сценарным допуском
- * kitchen.dimension_tolerance_mm) — статус прохода по модели не выдаётся:
- * «unknown» с сохранённой модельной оценкой. Допуск не задан в профиле —
- * тоже «unknown» (два профиля могут задать разные допуски одному замеру).
+ * Подтверждён ли чистовым обмером контур стола со стороны прохода (этапы 458,
+ * 461; ревью №1 и №8). Релевантный размер: для сторон y± — глубина, для x± —
+ * ширина. Учитываются ВСЕ чистовые обмеры этого размера (этап 461, ревью №1):
+ * записи, противоречащие друг другу, — «unknown» с запросом согласования;
+ * согласующиеся между собой, но противоречащие модели — тоже «unknown» с
+ * сохранённой модельной оценкой. Допуск не задан в профиле — «unknown»
+ * (два профиля могут задать разные допуски одному замеру).
  */
-function passageSurveyConfirm(table: CompactItem, side: Side, survey: SurveyRecord, sc: ScenarioProfile): { ok: true } | { ok: false; surveyId: string; explanation: string; needs: string[] } {
+function passageSurveyConfirm(table: CompactItem, side: Side, survey: SurveyRecord, sc: ScenarioProfile): { ok: true } | { ok: false; surveyIds: string[]; explanation: string; needs: string[] } {
   const q: "width" | "depth" = side.startsWith("y") ? "depth" : "width";
-  const dim = (entriesOf(survey, "dimension", table.site_id) as SurveyDimension[]).find((d) => d.quantity === q && d.state === "finish");
-  if (!dim) return { ok: true };
+  const dims = (entriesOf(survey, "dimension", table.site_id) as SurveyDimension[]).filter((d) => d.quantity === q && d.state === "finish");
+  if (dims.length === 0) return { ok: true };
   const model = q === "width" ? table.width_mm : table.depth_mm;
   const what = q === "width" ? "ширина" : "глубина";
   const tol = sc.kitchen?.dimension_tolerance_mm;
+  const ids = dims.map((d) => d.id);
+  const values = dims.map((d) => d.value_mm);
+  const listed = `${values.join(" / ")} мм (записи ${ids.join(", ")})`;
   if (tol === undefined) {
     return {
-      ok: false, surveyId: dim.id,
-      explanation: `Чистовой обмер ${what} стола ${dim.value_mm} мм (запись ${dim.id}) не сверен с модельными ${model} мм — сценарный допуск сравнения не задан.`,
+      ok: false, surveyIds: ids,
+      explanation: `Чистовой обмер ${what} стола ${listed} не сверен с модельными ${model} мм — сценарный допуск сравнения не задан.`,
       needs: [`сценарный допуск сравнения «модель ↔ чистовой обмер» (kitchen.dimension_tolerance_mm) в профиле «${sc.label}»`],
     };
   }
-  if (Math.abs(model - dim.value_mm) <= tol) return { ok: true };
+  const spread = Math.max(...values) - Math.min(...values);
+  if (spread > tol) {
+    return {
+      ok: false, surveyIds: ids,
+      explanation: `Чистовые обмеры ${what} стола противоречат друг другу: ${listed}, разнос ${Math.round(spread)} мм больше допуска ${tol} мм — контур стола не подтверждён, оценка прохода по модели не выдаётся.`,
+      needs: [`согласовать записи чистового обмера ${what} стола ${table.site_id} (${ids.join(", ")}): значения расходятся больше допуска — оставить подтверждённую или перемерить`],
+    };
+  }
+  const diverged = dims.filter((d) => Math.abs(model - d.value_mm) > tol);
+  if (diverged.length === 0) return { ok: true };
   return {
-    ok: false, surveyId: dim.id,
-    explanation: `Чистовой обмер ${what} стола ${dim.value_mm} мм (запись ${dim.id}) противоречит модели ${model} мм (допуск ${tol} мм): грань стола может быть смещена, оценка прохода по модели не подтверждена.`,
+    ok: false, surveyIds: diverged.map((d) => d.id),
+    explanation: `Чистовой обмер ${what} стола ${listed} противоречит модели ${model} мм (допуск ${tol} мм): грань стола может быть смещена, оценка прохода по модели не подтверждена.`,
     needs: [`подтвердить контур стола ${table.site_id} (${what}): чистовой обмер или обновлённая модель`],
   };
 }
@@ -293,19 +335,58 @@ function kitchenChecks(cm: CompactModel, survey: SurveyRecord, scenarios: Scenar
     return { results, inventory };
   }
 
-  // №2: из препятствий исключается только текущий стол и его стулья (сценария);
-  // чужие столы и стулья остаются препятствиями
-  const isChairOf = (table: CompactItem, c: CompactItem): boolean => {
-    const f = frameOf(table);
-    const l = toLocal(f, { x: c.x_mm, y: c.y_mm });
-    return Math.abs(l.x) <= f.hw + 400 && Math.abs(l.y) <= f.hd + 400;
-  };
+  // №2 (этапы 458, 461): из препятствий исключаются только текущий стол и
+  // его стулья. Свой стул — тот, что явно назван в chair_position.chair,
+  // либо однозначный по геометрии: контур стула пересекает контур ровно
+  // одного стола. Стул у двух столов без явной привязки не исключается
+  // из препятствий ни у одного из них (худший случай) и даёт «unknown»
+  // с запросом привязки — молчаливый выбор стола запрещён.
+  const explicitChairOf = new Map<string, string>();
+  const conflictingExplicit = new Set<string>();
+  for (const cp of entriesOf(survey, "chair_position") as SurveyChairPosition[]) {
+    if (!cp.chair) continue;
+    const prev = explicitChairOf.get(cp.chair);
+    if (prev !== undefined && prev !== cp.element) conflictingExplicit.add(cp.chair);
+    else explicitChairOf.set(cp.chair, cp.element);
+  }
+  const tablePolys = new Map(tables.map((t) => [t.site_id, framePoly(frameOf(t))]));
+  const chairWindows = new Map<string, string[]>();
+  for (const c of chairs) {
+    const cp = framePoly(frameOf(c));
+    chairWindows.set(c.site_id, tables.filter((t) => polysIntersect(tablePolys.get(t.site_id)!, cp)).map((t) => t.site_id));
+  }
+  const ambiguousChairs = new Set(
+    chairs
+      .filter((c) => conflictingExplicit.has(c.site_id) || (!explicitChairOf.has(c.site_id) && chairWindows.get(c.site_id)!.length > 1))
+      .map((c) => c.site_id),
+  );
+  const ownChairsOf = (table: CompactItem): CompactItem[] =>
+    chairs.filter((c) => {
+      if (ambiguousChairs.has(c.site_id)) return false;
+      const ex = explicitChairOf.get(c.site_id);
+      if (ex !== undefined) return ex === table.site_id;
+      const win = chairWindows.get(c.site_id)!;
+      return win.length === 1 && win[0] === table.site_id;
+    });
 
   for (const table of tables) {
     const room = roomLabel(table);
-    // №2: препятствия — отдельно для каждого стола
-    const own = new Set<string>([table.site_id, ...chairs.filter((c) => isChairOf(table, c)).map((c) => c.site_id)]);
+    // №2: препятствия — отдельно для каждого стола; неоднозначные стулья остаются препятствиями
+    const ownChairs = ownChairsOf(table);
+    const own = new Set<string>([table.site_id, ...ownChairs.map((c) => c.site_id)]);
     const base = staticObstacles(cm, own, survey);
+    for (const cid of ambiguousChairs) {
+      const win = chairWindows.get(cid)!;
+      results.push(result({
+        key: `kitchen.passage.${table.site_id}.chair_binding.${cid}`, scenario: null,
+        check: "Кухня: принадлежность стула столу", section: "manual", status: "unknown", room,
+        objects: [table.site_id, cid], sources: ["model"],
+        explanation: win.length > 1
+          ? `Стул ${cid} контуром пересекает несколько столов (${win.join(", ")}); из препятствий он не исключён (худший случай), но расчёт прохода без привязки не подтверждён.`
+          : `Стул ${cid} назван в записях chair_position за разными столами — явная привязка противоречива; из препятствий он не исключён (худший случай).`,
+        needs: [`указать принадлежность стула ${cid}: запись chair_position с chair: «${cid}» и element — site_id одного стола`],
+      }));
+    }
     for (const sc of scenarios) {
       const k = sc.kitchen ?? {};
       const keyBase = `kitchen.passage.${table.site_id}`;
@@ -351,38 +432,49 @@ function kitchenChecks(cm: CompactModel, survey: SurveyRecord, scenarios: Scenar
         const min = k.min_passage_mm!;
         const pull = k.chair_pullout_mm!;
         const crit: Criterion = { op: ">=", value: min, unit: "mm" };
-        const ownChairs = chairs.filter((c) => isChairOf(table, c));
-        const bands = chairBands(table, side, ownChairs, survey);
-        const pc = worstClearance(table, side, pull, base, bands);
-        if (!pc) {
-          results.push(result({
-            key: `${key}.chair`, scenario: sc.id, check: `Кухня: проход за выдвинутым стулом (сторона ${side})`, section: "geometry", status: "unknown",
-            room, objects: [table.site_id], criterion: crit, sources: ["model", `profile:${sc.id}`],
-            explanation: "В направлении прохода в модели нет ни стены, ни предмета: контур помещения не замкнут.",
-            needs: [`контур кухни со стороны ${side} стола ${table.site_id}: стена или мебель по обмеру`],
-          }));
-          continue;
-        }
-        const conf = passageSurveyConfirm(table, side, survey, sc);
-        const bandNote = ` Полоса прохода за стулом: ${pc.bandLabel}${pc.bandSource ? ` (${pc.bandSource})` : ""}.`;
-        const modelNote = `Стол ${table.width_mm}×${table.depth_mm} мм (модель), стул выдвинут на ${pull} мм; свободно ${Math.round(pc.clearance)} мм до «${pc.limit.what}», требуется ≥ ${min} мм. Положения — по модели, не по обмеру.${bandNote}`;
-        results.push(result({
-          key: `${key}.chair`, scenario: sc.id, check: `Кухня: проход за выдвинутым стулом (сторона ${side})`, section: "geometry",
-          status: !conf.ok ? "unknown" : pc.clearance >= min ? "pass" : "conflict",
-          room, objects: [table.site_id, pc.limit.id], fact: mm(pc.clearance), criterion: crit,
-          sources: ["model", `profile:${sc.id}`, ...(pc.bandSource ? [pc.bandSource] : []), ...(!conf.ok ? [`survey:${conf.surveyId}`] : [])],
-          explanation: !conf.ok ? `${modelNote} ${conf.explanation}` : modelNote,
-          needs: !conf.ok ? conf.needs : [],
-        }));
-
-        // открытые створки
         const requested = k.open_doors;
         const doorApps = requested ? appliances.filter((a) => requested.includes(a.site_id)) : appliances;
+        const { bands, conflict: bandConflict } = chairBands(table, side, ownChairs, survey);
+        if (bandConflict) {
+          // №1 (этап 461): взаимоисключающие обмеры положения стула — расчёт
+          // не выполняется, «unknown» с запросом уточнения; выбор первой
+          // записи запрещён
+          results.push(result({
+            key: `${key}.chair`, scenario: sc.id, check: `Кухня: проход за выдвинутым стулом (сторона ${side})`, section: "geometry", status: "unknown",
+            room, objects: [table.site_id], criterion: crit, sources: ["model", `profile:${sc.id}`, ...bandConflict.sources],
+            explanation: bandConflict.need,
+            needs: [bandConflict.need],
+          }));
+        } else {
+          const pc = worstClearance(table, side, pull, base, bands);
+          if (!pc) {
+            results.push(result({
+              key: `${key}.chair`, scenario: sc.id, check: `Кухня: проход за выдвинутым стулом (сторона ${side})`, section: "geometry", status: "unknown",
+              room, objects: [table.site_id], criterion: crit, sources: ["model", `profile:${sc.id}`],
+              explanation: "В направлении прохода в модели нет ни стены, ни предмета: контур помещения не замкнут.",
+              needs: [`контур кухни со стороны ${side} стола ${table.site_id}: стена или мебель по обмеру`],
+            }));
+          } else {
+            const conf = passageSurveyConfirm(table, side, survey, sc);
+            const bandNote = ` Полоса прохода за стулом: ${pc.bandLabel}${pc.bandSource ? ` (${pc.bandSource})` : ""}.`;
+            const modelNote = `Стол ${table.width_mm}×${table.depth_mm} мм (модель), стул выдвинут на ${pull} мм; свободно ${Math.round(pc.clearance)} мм до «${pc.limit.what}», требуется ≥ ${min} мм. Положения — по модели, не по обмеру.${bandNote}`;
+            results.push(result({
+              key: `${key}.chair`, scenario: sc.id, check: `Кухня: проход за выдвинутым стулом (сторона ${side})`, section: "geometry",
+              status: !conf.ok ? "unknown" : pc.clearance >= min ? "pass" : "conflict",
+              room, objects: [table.site_id, pc.limit.id], fact: mm(pc.clearance), criterion: crit,
+              sources: ["model", `profile:${sc.id}`, ...bands.flatMap((b) => (b.source ? [b.source] : [])).sort(), ...(!conf.ok ? conf.surveyIds.map((id) => `survey:${id}`) : [])],
+              explanation: !conf.ok ? `${modelNote} ${conf.explanation}` : modelNote,
+              needs: !conf.ok ? conf.needs : [],
+            }));
+          }
+        }
+
+        // открытые створки
         if (doorApps.length === 0 && (requested === undefined || requested.length === 0)) {
           results.push(result({
             key: `${key}.doors`, scenario: sc.id, check: `Кухня: проход при открытых створках техники (сторона ${side})`, section: "geometry", status: "not_applicable",
             room, objects: [table.site_id], sources: ["model", `profile:${sc.id}`],
-            explanation: "В кухне модели нет холодильника/ПММ/духовки (или профиль не открывает ни одну створку).",
+            explanation: "В кухне модели нет холодильника/ПММ/духовки, или профиль явно открывает ни одну створку (open_doors: []).",
           }));
           continue;
         }
@@ -390,6 +482,15 @@ function kitchenChecks(cm: CompactModel, survey: SurveyRecord, scenarios: Scenar
           const dk = `${key}.door.${app.site_id}`;
           const check = `Кухня: проход за стулом при открытой створке ${app.name} (сторона ${side})`;
           const ev = evalDoor(app, survey);
+          if (bandConflict) {
+            results.push(result({
+              key: dk, scenario: sc.id, check, section: "geometry", status: "unknown",
+              room, objects: [table.site_id, app.site_id], criterion: crit, sources: ["model", `profile:${sc.id}`, ...bandConflict.sources],
+              explanation: bandConflict.need,
+              needs: [bandConflict.need],
+            }));
+            continue;
+          }
           if (ev.kind === "missing") {
             results.push(result({
               key: dk, scenario: sc.id, check, section: "geometry", status: "unknown",
@@ -399,14 +500,26 @@ function kitchenChecks(cm: CompactModel, survey: SurveyRecord, scenarios: Scenar
             }));
             continue;
           }
-          const combos = ev.polys.flatMap((v) =>
-            bands.map((b) => ({
-              hinge: v.hinge,
-              bandLabel: b.label,
-              bandSource: b.source,
-              r: passageClearance(table, side, pull, [...base, { id: app.site_id, poly: v.poly, what: `открытая створка ${app.name} ${app.site_id}` }], b.band),
-            })));
-          if (combos.some((v) => v.r === null)) {
+          // №1 (этап 461): сначала худшая полоса при каждом варианте навески,
+          // затем сравнение вариантов навески — иначе при известной навеске
+          // смешение полос давало «unknown» с запросом уже известной навески
+          const variants: Array<{ hinge: string; clearance: number; limit: Obstacle }> = [];
+          let openContour = false;
+          for (const v of ev.polys) {
+            const obs: Obstacle[] = [...base, { id: app.site_id, poly: v.poly, what: `открытая створка ${app.name} ${app.site_id}` }];
+            let worstBand: { clearance: number; limit: Obstacle } | null = null;
+            for (const b of bands) {
+              const r = passageClearance(table, side, pull, obs, b.band);
+              if (!r) {
+                openContour = true;
+                break;
+              }
+              if (!worstBand || r.clearance < worstBand.clearance) worstBand = { clearance: r.clearance, limit: r.limit };
+            }
+            if (openContour) break;
+            variants.push({ hinge: v.hinge, clearance: worstBand!.clearance, limit: worstBand!.limit });
+          }
+          if (openContour) {
             results.push(result({
               key: dk, scenario: sc.id, check, section: "geometry", status: "unknown",
               room, objects: [table.site_id, app.site_id], criterion: crit, sources: ["model", `profile:${sc.id}`, `survey:${ev.entry.id}`],
@@ -415,20 +528,22 @@ function kitchenChecks(cm: CompactModel, survey: SurveyRecord, scenarios: Scenar
             }));
             continue;
           }
-          const vals = combos.map((v) => ({ hinge: v.hinge, c: v.r!.clearance, limit: v.r!.limit }));
-          const worst = vals.reduce((a, b) => (b.c < a.c ? b : a));
-          const allPass = vals.every((v) => v.c >= min);
-          const allFail = vals.every((v) => v.c < min);
+          const conf = passageSurveyConfirm(table, side, survey, sc);
+          const worst = variants.reduce((a, b) => (b.clearance < a.clearance ? b : a));
+          const allPass = variants.every((v) => v.clearance >= min);
+          const allFail = variants.every((v) => v.clearance < min);
+          const hingeUnset = ev.entry.swing === "hinged" && !ev.entry.hinge;
           const status: AuditStatus = !conf.ok ? "unknown" : allPass ? "pass" : allFail ? "conflict" : "unknown";
-          const hingeNote = ev.entry.swing === "hinged" && !ev.entry.hinge
-            ? ` Сторона навески не задана — проверены оба варианта: ${vals.map((v) => `${v.hinge}: ${Math.round(v.c)} мм`).join(", ")}.`
+          const hingeNote = hingeUnset
+            ? ` Сторона навески не задана — проверены оба варианта: ${variants.map((v) => `${v.hinge}: ${Math.round(v.clearance)} мм`).join(", ")}.`
             : "";
           results.push(result({
             key: dk, scenario: sc.id, check, section: "geometry", status,
             room, objects: [table.site_id, app.site_id, ...(worst.limit.id !== app.site_id ? [worst.limit.id] : [])],
-            fact: mm(worst.c), criterion: crit, sources: ["model", `profile:${sc.id}`, `survey:${ev.entry.id}`, ...(!conf.ok ? [`survey:${conf.surveyId}`] : [])],
-            explanation: `Стул выдвинут на ${pull} мм, створка ${app.site_id} (${ev.entry.swing === "drop" ? "откидная" : `распашная ${ev.entry.open_angle_deg}°`}, полотно ${ev.entry.leaf_mm} мм, ${ev.entry.source}); наименьший просвет ${Math.round(worst.c)} мм до «${worst.limit.what}», требуется ≥ ${min} мм.${hingeNote}${bandNote}${!conf.ok ? ` ${conf.explanation}` : ""}`,
-            needs: status === "unknown" && conf.ok ? [`сторона навески створки ${app.site_id} (hinge: min/max)`] : !conf.ok ? conf.needs : [],
+            fact: mm(worst.clearance), criterion: crit,
+            sources: ["model", `profile:${sc.id}`, `survey:${ev.entry.id}`, ...bands.flatMap((b) => (b.source ? [b.source] : [])).sort(), ...(!conf.ok ? conf.surveyIds.map((id) => `survey:${id}`) : [])],
+            explanation: `Стул выдвинут на ${pull} мм, створка ${app.site_id} (${ev.entry.swing === "drop" ? "откидная" : `распашная ${ev.entry.open_angle_deg}°`}, полотно ${ev.entry.leaf_mm} мм, ${ev.entry.source}); наименьший просвет ${Math.round(worst.clearance)} мм до «${worst.limit.what}», требуется ≥ ${min} мм.${hingeNote}${!conf.ok ? ` ${conf.explanation}` : ""}`,
+            needs: !conf.ok ? conf.needs : status === "unknown" && hingeUnset ? [`сторона навески створки ${app.site_id} (hinge: min/max)`] : [],
           }));
         }
       }
@@ -560,39 +675,41 @@ function bathroomChecks(cm: CompactModel, survey: SurveyRecord, rooms: string[],
 function gravityCheck(it: CompactItem, role: ItemRole, room: string, risers: CompactItem[], pipes: CompactPipe[], survey: SurveyRecord): AuditResult {
   const drainPipes = pipes.filter((p) => p.type === "drainage_pipe");
   const outlet = (entriesOf(survey, "elevation", it.site_id) as SurveyElevation[]).find((e) => e.role === "outlet");
-  // Врезка (этап 458, ревью №4): явная связь в обмере (route_length.riser) или
-  // однозначная связь на плане (труба прибора ведёт к одному стояку).
-  // Первая попавшаяся запись не берётся: несколько кандидатов — «unknown»,
-  // порядок записей обмера вывод не определяет.
+  // Врезка (этапы 458, 461; ревью №4): выбор по явной привязке
+  // (route_length.riser) или однозначной связи на плане (труба прибора
+  // ведёт к одному стояку); затем ищется отметка inlet выбранного стояка.
+  // Отметки у «чужих» стояков выбор не определяют: без явной или
+  // однозначной связи — «unknown» с запросом ID врезки, порядок записей
+  // обмера вывод не определяет.
   const inletOf = (rid: string): SurveyElevation | undefined =>
     (entriesOf(survey, "elevation", rid) as SurveyElevation[]).find((e) => e.role === "inlet");
   const linked = risers.filter((r) => drainPipes.some((p) => p.connected.includes(r.site_id)));
   const riserPool = linked.length > 0 ? linked : risers;
-  const candidates = riserPool
-    .map((r) => ({ riser: r, e: inletOf(r.site_id) }))
-    .filter((x): x is { riser: CompactItem; e: SurveyElevation } => x.e !== undefined);
   const route = (entriesOf(survey, "route_length", it.site_id) as SurveyRouteLength[])[0];
   const eng = (entriesOf(survey, "engineer_param", it.site_id) as SurveyEngineerParam[])[0];
   let inlet: SurveyElevation | undefined;
   let inletRiser: string | undefined;
   const ambiguity: string[] = [];
   if (route?.riser !== undefined) {
-    const cand = candidates.find((c) => c.riser.site_id === route.riser);
-    if (cand) {
-      inlet = cand.e;
-      inletRiser = cand.riser.site_id;
-    } else if (risers.some((r) => r.site_id === route.riser)) {
-      // стояк назван явно, отметки врезки на нём нет — конкретный запрос ниже
+    if (risers.some((r) => r.site_id === route.riser)) {
       inletRiser = route.riser;
+      inlet = inletOf(route.riser);
     } else {
       ambiguity.push(`в обмере указана врезка «${route.riser}» (route_length.riser), но стояк с таким site_id в модели помещения ${room} не найден`);
     }
-  } else if (candidates.length === 1) {
-    const only = candidates[0]!;
-    inlet = only.e;
-    inletRiser = only.riser.site_id;
-  } else if (candidates.length > 1) {
-    ambiguity.push(`врезка неоднозначна: отметки inlet есть у нескольких стояков (${candidates.map((c) => c.riser.site_id).join(", ")}) — указать конечную врезку (route_length.riser) и её отметку`);
+  } else if (linked.length === 1) {
+    inletRiser = linked[0]!.site_id;
+    inlet = inletOf(inletRiser);
+  } else if (linked.length > 1) {
+    ambiguity.push(`врезка неоднозначна: трасса прибора ${it.site_id} на плане связана с несколькими стояками (${linked.map((r) => r.site_id).join(", ")}) — указать конечную врезку (route_length.riser) и её отметку`);
+  } else if (risers.length === 1) {
+    inletRiser = risers[0]!.site_id;
+    inlet = inletOf(inletRiser);
+  } else if (risers.length > 1) {
+    const marked = risers.filter((r) => inletOf(r.site_id) !== undefined);
+    ambiguity.push(marked.length > 0
+      ? `врезка неоднозначна: в помещении ${room} стояки ${risers.map((r) => r.site_id).join(", ")}, связь прибора ${it.site_id} со стояком на плане не нарисована, отметки inlet есть у ${marked.map((r) => r.site_id).join(", ")} — указать конечную врезку (route_length.riser) и её отметку`
+      : `врезка не определена: в помещении ${room} стояки ${risers.map((r) => r.site_id).join(", ")}, связь прибора ${it.site_id} со стояком на плане не нарисована — указать конечную врезку (route_length.riser) и её отметку`);
   }
   const riserNames = riserPool.length > 0 ? ` ${riserPool.map((r) => r.site_id).join("/")}` : " (стояк в модели помещения не найден)";
   const needs: string[] = [...ambiguity];

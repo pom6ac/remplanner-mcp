@@ -131,12 +131,15 @@ function entry(raw: unknown, path: string): SurveyEntry {
       };
     case "revision_access":
       return { ...b, kind, access: oneOf(r["access"], ["open", "hatch", "closed", "none_present"], `${path}.access`) };
-    case "chair_position":
-      return {
+    case "chair_position": {
+      const chair = r["chair"] === undefined ? undefined : str(r["chair"], `${path}.chair`, 128);
+      const core = {
         ...b, kind, side: oneOf(r["side"], SIDES, `${path}.side`),
         offset_mm: num(r["offset_mm"], `${path}.offset_mm`),
         seat_width_mm: num(r["seat_width_mm"], `${path}.seat_width_mm`, { minExclusive: 0 }),
       };
+      return chair === undefined ? core : { ...core, chair };
+    }
   }
   fail(`${path}.kind`, "неподдержанный тип записи");
 }
@@ -196,7 +199,13 @@ export function validateScenarios(raw: unknown): ScenarioProfile[] {
         kit.chair_sides = strArray(k["chair_sides"], `scenarios[${i}].kitchen.chair_sides`).map((s, j) =>
           oneOf(s, SIDES, `scenarios[${i}].kitchen.chair_sides[${j}]`));
       }
-      if (k["open_doors"] !== undefined) kit.open_doors = strArray(k["open_doors"], `scenarios[${i}].kitchen.open_doors`);
+      if (k["open_doors"] !== undefined) {
+        const od = k["open_doors"];
+        if (!Array.isArray(od)) fail(`scenarios[${i}].kitchen.open_doors`, "ожидается массив строк");
+        // Пустой список допустим только здесь (этап 461, ревью №3): это явное
+        // «проверять без открытых створок», а не отсутствие проверки.
+        kit.open_doors = od.map((v, j) => str(v, `scenarios[${i}].kitchen.open_doors[${j}]`, 128));
+      }
       const dtol = optNum(k["dimension_tolerance_mm"], `scenarios[${i}].kitchen.dimension_tolerance_mm`, { minExclusive: 0 });
       if (dtol !== undefined) kit.dimension_tolerance_mm = dtol;
       sc.kitchen = kit;
