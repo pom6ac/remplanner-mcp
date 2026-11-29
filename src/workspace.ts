@@ -11,6 +11,7 @@ import { MODEL_ENTITY_COLLECTIONS, PUBLIC_COLLECTION_KEYS } from "./model/collec
 import { modelCounts, modelIsContentEmpty, modelHash, toModel, type ModelCounts } from "./model/canonical.ts";
 import { assertModelSafeForEditor, findUnsafeEditorStrings, type UnsafeStringHit } from "./model/strings.ts";
 import { runSave, type SaveHost, type SaveOutcome } from "./save/orchestration.ts";
+import { isPageDirty } from "./export.ts";
 
 // Канонические помощники переехали в src/model/canonical.ts, тип SaveOutcome —
 // в src/save/orchestration.ts (C2); реэкспорт — чтобы импорты из workspace.ts
@@ -939,6 +940,24 @@ export class Workspace {
    */
   async save(options: { force?: boolean } = {}): Promise<SaveOutcome> {
     return runSave(this.saveHost(), options);
+  }
+
+  /**
+   * Ревью 443 №1/№2: подготовка редактора для экспорта — вызывается ТОЛЬКО под
+   * withExportLock. Если текущая страница помечена «загрязнённой» (неопределённое
+   * завершение прошлого экспорта: таймаут download, сбой после запуска рендера,
+   * неудачное восстановление настроек) — редактор штатно закрывается, и
+   * prepareEditor открывает его заново: на новой странице late-download старого
+   * заказа не имеет подписчиков и не может завершить новый заказ.
+   */
+  async prepareExportEditor(): Promise<{ editor: EditorLike; seen: Record<string, number> }> {
+    if (this.editorInternal !== null) {
+      const page = (this.editorInternal as { page?: unknown }).page;
+      if (page && isPageDirty(page as never)) {
+        await this.close();
+      }
+    }
+    return this.prepareEditor();
   }
 
   /**

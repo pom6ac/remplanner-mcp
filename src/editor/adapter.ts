@@ -805,10 +805,17 @@ export const OLD_PLAN_NAMES: Readonly<Record<string, string>> = Object.freeze({
  * когда навигации нет (ревью 436 №6: для ключей $Printer класс по новому имени
  * не находится — сначала data-plan/класс по старому имени).
  *
+ * Ревью 443 №4: аргумент может передаваться объектом { sheet, clickOnly } —
+ * clickOnly запрещает запасной setPlanName (он присваивает plan/plans/plan_group
+ * и «подтверждает» собственное присваивание, допуская печать со старыми слоями).
+ * Так вызывает экспорт PNG; общий адаптер рендера передаёт строку — прежнее
+ * поведение с запасным путём сохранено.
+ *
  * ВАЖНО: функция сериализуется в страницу БЕЗ модульной области видимости —
  * все константы (соответствие имён) объявлены внутри тела.
  */
-export function switchSheetInPage(name: string): "click" | "setPlanName" | null {
+export function switchSheetInPage(name: string | { sheet: string; clickOnly?: boolean }): "click" | "setPlanName" | null {
+  const arg = typeof name === "string" ? { sheet: name, clickOnly: false } : { sheet: name.sheet, clickOnly: name.clickOnly === true };
   // Соответствие новых имён листов $Printer старым именам навигации
   // ($Project.getOldPlanName бандла 429; прочие имена совпадают).
   const oldNames: Record<string, string> = {
@@ -825,7 +832,7 @@ export function switchSheetInPage(name: string): "click" | "setPlanName" | null 
   // не может добавить ветку селектора или выбрать чужой элемент; схема листа
   // (SHEET_NAME_PATTERN) дополнительно отсекает такие значения на границе
   // инструментов.
-  const old = oldNames[name] ?? name;
+  const old = oldNames[arg.sheet] ?? arg.sheet;
   const wanted = `plan_${old}`;
   const items = document.querySelectorAll(".groups_navi_item");
   for (const el of items) {
@@ -835,10 +842,11 @@ export function switchSheetInPage(name: string): "click" | "setPlanName" | null 
       return "click";
     }
   }
+  if (arg.clickOnly) return null;
   const w = window as unknown as { $Project?: { setPlanName?: (n: string) => void } };
   if (w.$Project && typeof w.$Project.setPlanName === "function") {
     try {
-      w.$Project.setPlanName(name);
+      w.$Project.setPlanName(arg.sheet);
       return "setPlanName";
     } catch {
       /* не критично */

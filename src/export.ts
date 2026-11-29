@@ -26,6 +26,22 @@ import { switchSheetInPage } from "./editor/adapter.ts";
 // окончательного выбора листов, а подписка на download стоит ДО on()
 // (ревью 436 №1: двойной on() = два цикла рендера и два download).
 //
+// Ревью 443 (fix-2, исправления):
+// №1 — неопределённое завершение экспорта (таймаут download, сбой после запуска
+//      рендера, неудачное восстановление настроек) помечает СТРАНИЦУ «загрязнённой»:
+//      следующий экспорт её не переиспользует, а штатно закрывает редактор и
+//      открывает заново (Workspace.prepareExportEditor) — поздний download
+//      старого заказа не может попасть в новый заказ;
+// №2 — блокировка уровня MCP-обработчика (withExportLock по workspace): охватывает
+//      подготовку (normalize/restore/draw), оба снимка, запуск $Printer, ожидание
+//      download и восстановление настроек — подготовка второго экспорта не меняет
+//      страницу во время первого;
+// №3 — умолчание листов сохраняет штатный отбор КОНКРЕТНЫХ щитов
+//      (shield.shields[id] из getPlans_Current — только наполненные щиты) внутри
+//      on(), дополняя только недостающие профильные листы;
+// №4 — PNG подтверждает переход листа только штатным кликом пункта меню
+//      (без запасного setPlanName — он подтверждает собственное присваивание).
+//
 // Ревью 436 (исправления):
 // №1 — умолчание листов: редакторская эвристика (getPlans_Current) дополняется
 //      профильными сущностями рабочей модели MCP (старый фонд radiator_old /
@@ -266,6 +282,48 @@ async function exclusivePage<T>(page: Page, op: (epoch: number) => Promise<T>): 
   }
 }
 
+// ---------- ревью 443 №1/№2: блокировка уровня обработчика и «загрязнённые» страницы ----------
+
+/**
+ * Ревью 443 №2: блокировка уровня MCP-обработчика (ключ — workspace): охватывает
+ * ВСЮ операцию экспорта — подготовку (normalize/restore/draw в prepareEditor),
+ * оба снимка (pageEditDigest), запуск $Printer, ожидание download и восстановление
+ * настроек. Мьютекс страницы (exclusivePage) начинается позже — подготовка второго
+ * экспорта не должна менять страницу, пока первый ждёт download.
+ */
+const exportLocks = new WeakMap<object, Promise<unknown>>();
+
+export async function withExportLock<T>(key: object, op: () => Promise<T>): Promise<T> {
+  const prev = exportLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  exportLocks.set(key, prev.catch(() => {}).then(() => gate));
+  await prev.catch(() => {});
+  try {
+    return await op();
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Ревью 443 №1: страницы с неопределённым завершением экспорта (таймаут download,
+ * сбой после запуска рендера, неудачное восстановление настроек). Следующий экспорт
+ * такую страницу не переиспользует: Workspace.prepareExportEditor штатно закрывает
+ * редактор и открывает заново — на НОВОЙ странице late-download старого заказа
+ * не имеет подписчиков и не может завершить новый заказ (бандл: обработчик успеха
+ * GET вызывает saveAs и off при таймауте GET до 12e5 мс).
+ */
+const dirtyPages = new WeakSet<object>();
+
+export function markPageDirty(page: Page): void {
+  dirtyPages.add(page);
+}
+
+export function isPageDirty(page: Page): boolean {
+  return dirtyPages.has(page);
+}
+
 // ---------- ревью 436 №4: снимок/восстановление настроек $Printer ----------
 
 /** Поля $Printer, которые трогают обработчик PDF и $Printer.png() (класс
@@ -339,9 +397,15 @@ async function printerOff(page: Page): Promise<void> {
   }).catch(() => {});
 }
 
-/** Снимок настроек $Printer (до операции) — JSON-сериализуемые поля. */
-async function snapshotPrinter(page: Page): Promise<Record<string, unknown> | null> {
-  return page.evaluate((fields: string[]) => {
+/**
+ * Снимок настроек $Printer (до операции) — JSON-сериализуемые поля.
+ * Ревью 443 follow-up: неудачный снимок — отказ ДО любых изменений страницы
+ * (раньше неудача молча давала null и экспорт шёл без возможности вернуть
+ * настройки). После preflight $Printer существует, поэтому null/undefined —
+ * тоже сбой чтения состояния.
+ */
+async function snapshotPrinter(page: Page): Promise<Record<string, unknown>> {
+  const snap = await page.evaluate((fields: string[]) => {
     const P = (window as unknown as { $Printer?: Record<string, unknown> }).$Printer;
     if (!P) return null;
     const snap: Record<string, unknown> = {};
@@ -350,21 +414,35 @@ async function snapshotPrinter(page: Page): Promise<Record<string, unknown> | nu
       try { snap[f] = v === undefined ? undefined : JSON.parse(JSON.stringify(v)); } catch { snap[f] = undefined; }
     }
     return snap;
-  }, [...PRINTER_STATE_FIELDS]).catch(() => null);
+  }, [...PRINTER_STATE_FIELDS]).catch((e) => {
+    throw new McpError("SITE_ERROR", `не удалось снять настройки $Printer до экспорта — страница не изменялась, повторите: ${String((e as Error).message).slice(0, 200)}`);
+  });
+  if (snap === null || typeof snap !== "object") {
+    throw new McpError("SITE_ERROR", "не удалось снять настройки $Printer до экспорта ($Printer не читается) — страница не изменялась");
+  }
+  return snap;
 }
 
-/** Восстановление настроек $Printer после операции (ревью 436 №4: png() ставит
- *  hideLegends=1 и масштабирование, PDF — ориентацию/обложку; без
- *  восстановления настройки протекают в следующий заказ). */
-async function restorePrinter(page: Page, snap: Record<string, unknown> | null): Promise<void> {
-  if (snap === null) return;
-  await page.evaluate((arg: { fields: string[]; snap: Record<string, unknown> }) => {
-    const P = (window as unknown as { $Printer?: Record<string, unknown> }).$Printer;
-    if (!P) return;
-    for (const f of arg.fields) {
-      try { P[f] = arg.snap[f]; } catch { /* поле только для чтения — не критично */ }
-    }
-  }, { fields: [...PRINTER_STATE_FIELDS], snap }).catch(() => {});
+/**
+ * Восстановление настроек $Printer после операции (ревью 436 №4: png() ставит
+ * hideLegends=1 и масштабирование, PDF — ориентацию/обложку; без
+ * восстановления настройки протекают в следующий заказ).
+ * Ревью 443 follow-up: неудача восстановления больше не глотается — вызывающая
+ * сторона помечает страницу «загрязнённой» (false = не переиспользовать).
+ */
+async function restorePrinter(page: Page, snap: Record<string, unknown>): Promise<boolean> {
+  try {
+    await page.evaluate((arg: { fields: string[]; snap: Record<string, unknown> }) => {
+      const P = (window as unknown as { $Printer?: Record<string, unknown> }).$Printer;
+      if (!P) return;
+      for (const f of arg.fields) {
+        try { P[f] = arg.snap[f]; } catch { /* поле только для чтения — не критично */ }
+      }
+    }, { fields: [...PRINTER_STATE_FIELDS], snap });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Активный лист страницы (глобальная переменная plan бандла — в «новых»
@@ -502,7 +580,8 @@ export async function exportEditorPdf(
     // preflight: PDF держит гард пустого проекта (minor 11)
     await printerPreflight(page, "pdf");
 
-    // №4: снимок настроек до любых изменений; восстановление — в finally
+    // №4: снимок настроек до любых изменений; сбой снимка — отказ ДО изменения
+    // страницы (ревью 443 follow-up)
     const snap = await snapshotPrinter(page);
     // подписка на download ДО on() (событие не теряется); предикат эпохи
     // изолирует поздние события после таймаута (№7)
@@ -510,6 +589,10 @@ export async function exportEditorPdf(
       timeout: timeoutMs,
       predicate: () => pageOps.get(page)?.epoch === epoch,
     }).catch(() => null);
+    // ревью 443 №1: любая неудача после preflight (включая таймаут download и
+    // сбой восстановления настроек) — страница «загрязнена»: следующий экспорт
+    // закроет редактор и откроет заново (Workspace.prepareExportEditor)
+    let failed = true;
     try {
       // №1/№4/№5: один evaluate — явные умолчания, выбор листов, флаг
       // развёрток, затем единственный on() (он запускает цикл рендера)
@@ -524,9 +607,10 @@ export async function exportEditorPdf(
       }) => {
         const P = (window as unknown as {
           $Printer: Record<string, unknown> & {
-            plans: { n: number; sys: string; print: boolean; is_custom_plan?: boolean }[];
+            plans: { n: number; sys: string; print: boolean; is_custom_plan?: boolean; shields?: Record<string, unknown> }[];
             on: () => void;
             getPlans_Current?: () => void;
+            getPlans_Checked?: () => void;
           };
         }).$Printer;
         // №4: явные умолчания (конструктор Printer) — настройки предыдущего
@@ -549,12 +633,29 @@ export async function exportEditorPdf(
         }
         if (a.legends !== null) P.hideLegends = a.legends ? 0 : 1;
         P.projections = a.projections;
+        let shieldPlan: { sys: string; print: boolean; shields?: Record<string, unknown> } | undefined;
+        let shieldSel: Record<string, unknown> | null = null;
         if (a.requested === null) {
           // №1: эвристика редактора по текущей модели страницы (вызов метода
           // напрямую — без on(), чтобы не запускать рендер)
           P.plans.forEach((p) => { p.print = false; });
           if (typeof P.getPlans_Current === "function") P.getPlans_Current();
           const editorPicked = P.plans.filter((p) => p.print).map((p) => p.sys);
+          // ревью 443 №3: штатный отбор КОНКРЕТНЫХ щитов — getPlans_Current
+          // выставляет shields[id]=1 только для НАПОЛНЕННЫХ щитов (бандл 769:
+          // цикл SHIELDS в конце getPlans_Current). on() сбрасывает
+          // plan.shields={}, а getPlans_Checked восстанавливает только print —
+          // при пустой карте в plansFinal включаются ВСЕ щиты (лишняя пустая
+          // страница). Сохраняем отбор до on() и возвращаем его ВНУТРИ on()
+          // (обёртка getPlans_Checked ниже).
+          shieldPlan = P.plans.find((p) => p.sys === "shield") as
+            | { sys: string; print: boolean; shields?: Record<string, unknown> }
+            | undefined;
+          shieldSel = shieldPlan?.shields !== undefined
+            && shieldPlan.shields !== null
+            && Object.keys(shieldPlan.shields).length > 0
+            ? { ...shieldPlan.shields }
+            : null;
           const union = [...new Set([...editorPicked, ...a.extra])];
           const numbers: number[] = [];
           for (const key of union) {
@@ -573,7 +674,19 @@ export async function exportEditorPdf(
           P.allPlans = 0;
           P.checkedPages = numbers;
         }
-        P.on();
+        if (shieldSel !== null && shieldPlan !== undefined && typeof P.getPlans_Checked === "function") {
+          // ревью 443 №3: временная обёртка getPlans_Checked возвращает
+          // штатный отбор щитов ВНУТРИ on() — после восстановления print и
+          // ДО построения plansFinal (расширение листа щита по экземплярам).
+          const nativeChecked = P.getPlans_Checked;
+          P.getPlans_Checked = function () {
+            nativeChecked.call(P);
+            shieldPlan!.shields = shieldSel!;
+          };
+          try { P.on(); } finally { P.getPlans_Checked = nativeChecked; }
+        } else {
+          P.on();
+        }
         const selected = (P.plansFinal as { sys: string; print: boolean }[] | undefined ?? [])
           .filter((p) => p.print)
           .map((p) => p.sys);
@@ -589,6 +702,10 @@ export async function exportEditorPdf(
         author: author ?? null,
         legends: args.legends ?? null,
       });
+      // дедупликация на стороне хоста (plansFinal может содержать копии листа
+      // щита с одним sys — по экземпляру на щит, ревью 443 №3); массив из
+      // vm-контекста разворачивается в массив хоста
+      const selectedSheets = [...new Set(setup.selected as string[])];
 
       const download = await dlPromise;
       if (download === null) {
@@ -596,8 +713,9 @@ export async function exportEditorPdf(
         await isolateLateDownload(page, args.isolateMs ?? 15_000);
         throw new McpError("TIMEOUT", `редактор не отдал PDF за ${Math.round(timeoutMs / 1000)} с (download не получен)`, {
           hint: "повторите; при повторении проверьте, что проект открыт (project_open) и страница редактора активна; " +
-            "прогон 430c показал: 0 запросов pdf_file_api = выбор листов не сработал",
-          details: { checked_pages: setup.checkedPages, sheets: setup.selected, net, timeout_ms: timeoutMs },
+            "прогон 430c показал: 0 запросов pdf_file_api = выбор листов не сработал; следующему экспорту редактор " +
+            "будет открыт заново — поздний файл старого заказа не попадёт в новый",
+          details: { checked_pages: [...new Set(setup.checkedPages as number[])], sheets: selectedSheets, net, timeout_ms: timeoutMs },
         });
       }
 
@@ -613,18 +731,22 @@ export async function exportEditorPdf(
           details: { bytes: buf.length, suggested_filename: download.suggestedFilename() },
         });
       }
+      failed = false;
       return {
         dest,
         buffer: buf,
         pages: pdfPageCount(buf),
-        sheets: setup.selected.length > 0 ? setup.selected : (requested ?? []),
+        sheets: selectedSheets.length > 0 ? selectedSheets : (requested ?? []),
         suggested_filename: download.suggestedFilename(),
       };
     } finally {
       // №4/№7: возврат редактора из режима печати и восстановление настроек —
-      // при любом исходе (успех, отказ, таймаут)
+      // при любом исходе (успех, отказ, таймаут). Ревью 443 №1/follow-up:
+      // неудача восстановления помечает страницу «загрязнённой» — настройки
+      // могли остаться изменёнными, страница не переиспользуется.
       await printerOff(page);
-      await restorePrinter(page, snap);
+      const restored = await restorePrinter(page, snap);
+      if (failed || !restored) markPageDirty(page);
     }
   });
 }
@@ -636,6 +758,14 @@ export async function exportEditorPdf(
  * Файл НЕ пишется — publishExport после проверок (minor 8).
  */
 export async function exportEditorPng(page: Page, args: ExportPngArgs, objectId: string): Promise<ExportPrepared> {
+  // лист валидируется ДО блокировки страницы (аргументная ошибка не должна
+  // помечать страницу «загрязнённой»)
+  if (args.sheet !== undefined && !PRINTER_SHEET_KEYS.includes(args.sheet)) {
+    throw new McpError("INVALID_ARGUMENT", `неизвестный лист: ${args.sheet}`, {
+      hint: "ключи — из $Printer.plans бандла; полный список в details.valid_sheets",
+      details: { valid_sheets: PRINTER_SHEET_KEYS },
+    });
+  }
   const dest = resolveExportPath(args.out_path, "png", objectId);
   const timeoutMs = args.timeoutMs ?? PNG_TIMEOUT_MS;
 
@@ -643,27 +773,29 @@ export async function exportEditorPng(page: Page, args: ExportPngArgs, objectId:
     // preflight БЕЗ гарда пустого проекта (minor 11: png() его не имеет)
     await printerPreflight(page, "png");
 
+    // №4: сбой снимка — отказ до изменения страницы (ревью 443 follow-up)
     const snap = await snapshotPrinter(page);
     // подписка до запуска png(); предикат эпохи (№7)
     const dlPromise: Promise<Download | null> = page.waitForEvent("download", {
       timeout: timeoutMs,
       predicate: () => pageOps.get(page)?.epoch === epoch,
     }).catch(() => null);
+    // ревью 443 №1: неудача операции — страница «загрязнена»
+    let failed = true;
     try {
       // лист: переключение до png() — редактор рисует текущий план.
-      // №6: навигация страницы использует СТАРЫЕ имена листов (switchSheetInPage
-      // учитывает getOldPlanName бандла).
+      // №6: навигация страницы использует СТАРЫЕ имена листов. Ревью 443 №4:
+      // для PNG подтверждением служит ТОЛЬКО штатный клик по пункту меню —
+      // запасной setPlanName подтверждает собственное присваивание (plan/plans/
+      // plan_group) и допускает печать со старыми слоями, поэтому здесь он
+      // запрещён (clickOnly); общий адаптер рендера сохраняет прежнее поведение.
       let sheetKey: string | null = null;
       if (args.sheet !== undefined) {
-        if (!PRINTER_SHEET_KEYS.includes(args.sheet)) {
-          throw new McpError("INVALID_ARGUMENT", `неизвестный лист: ${args.sheet}`, {
-            hint: "ключи — из $Printer.plans бандла; полный список в details.valid_sheets",
-            details: { valid_sheets: PRINTER_SHEET_KEYS },
+        const done = await page.evaluate(switchSheetInPage, { sheet: args.sheet, clickOnly: true }).catch(() => null);
+        if (done !== "click") {
+          throw new McpError("INVALID_ARGUMENT", `пункт меню листа «${args.sheet}» не найден в навигации редактора — PNG переключает лист только штатным кликом`, {
+            hint: "проверьте ключ листа (details.valid_sheets); переход через $Project.setPlanName не используется — он включает не все слои листа",
           });
-        }
-        const done = await page.evaluate(switchSheetInPage, args.sheet).catch(() => null);
-        if (done === null) {
-          throw new McpError("INVALID_ARGUMENT", `лист плана «${args.sheet}» не найден в навигации редактора`);
         }
         // №6: сверка активного листа после штатного переключения
         const cur = await waitActivePlan(page, args.sheet, 5000);
@@ -690,7 +822,8 @@ export async function exportEditorPng(page: Page, args: ExportPngArgs, objectId:
       if (download === null) {
         await isolateLateDownload(page, args.isolateMs ?? 15_000);
         throw new McpError("TIMEOUT", `редактор не отдал PNG за ${Math.round(timeoutMs / 1000)} с (download не получен)`, {
-          hint: "повторите; проверьте, что страница редактора активна и не показывает модальное окно",
+          hint: "повторите; проверьте, что страница редактора активна и не показывает модальное окно; " +
+            "следующему экспорту редактор будет открыт заново — поздний файл старого заказа не попадёт в новый",
           details: { sheet: sheetKey, timeout_ms: timeoutMs },
         });
       }
@@ -709,6 +842,7 @@ export async function exportEditorPng(page: Page, args: ExportPngArgs, objectId:
           details: { bytes: buf.length, suggested_filename: download.suggestedFilename() },
         });
       }
+      failed = false;
       return {
         dest,
         buffer: buf,
@@ -720,8 +854,10 @@ export async function exportEditorPng(page: Page, args: ExportPngArgs, objectId:
     } finally {
       // №4: png() сам возвращает viewbox/слои, но hideLegends/scaleBy*/fontScale
       // остаётся изменённым — восстанавливаем настройки (off() не зовём:
-      // cache.plan не установлен, setPlanName(undefined) сломал бы лист)
-      await restorePrinter(page, snap);
+      // cache.plan не установлен, setPlanName(undefined) сломал бы лист).
+      // Ревью 443 №1/follow-up: неудача восстановления — страница «загрязнена».
+      const restored = await restorePrinter(page, snap);
+      if (failed || !restored) markPageDirty(page);
     }
   });
 }

@@ -224,11 +224,12 @@ test("433: полный путь — схема: sheets=[] и неизвестн
 function stubPageNoDownload(): Page {
   return {
     evaluate: async (fn: unknown, arg?: unknown) => {
-      // preflight → состояние; setup/on → результат; printerOff → undefined
+      // preflight → состояние; setup/on → результат; снимок/оф/сеть → заглушки
       if (typeof fn === "function") {
         const src = String(fn);
         if (src.includes("$Printer") && src.includes("checkedPages")) return { checkedPages: [9, 8, 5], selected: ["sockets", "water", "radiators"] };
         if (src.includes("hasPrinter") || src.includes("isEmpty")) return { hasPrinter: true, hasProject: true, isEmpty: false };
+        if (src.includes("const snap")) return {}; // снимок настроек $Printer (443 follow-up: теперь обязателен)
         if (src.includes("performance")) return { pdf_file_api: 0, pdf_download: 0 };
         return undefined;
       }

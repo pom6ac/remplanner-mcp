@@ -6,14 +6,14 @@
 // №5 (флаг projections), №6 (старые имена навигации), №7 (мьютекс страницы и
 // эпоха download), №10 (целостность PNG и фактический лист), №11 (гард пустого
 // проекта только у PDF). minor 8 — механика pageEditDigest.
+// Фейковая страница — tests/unit/helpers/fake-printer-page.ts (общая с 445).
 import "./helpers/tmp-home.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync, mkdtempSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync, mkdtempSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { Page } from "playwright-core";
 import {
   exportEditorPdf, exportEditorPng, extraSheetsForOldFund, pageEditDigestInPage,
   pngInfo, publishExport, resolveExportPath, type ExportPrepared,
@@ -21,199 +21,9 @@ import {
 import { EXPORTS_DIR } from "../../src/config.ts";
 import { McpError } from "../../src/errors.ts";
 import { fsCheckCalls } from "../../src/paths-root.ts";
+import { fakeDownload, makeFakePage, pdfBuf, pngBuf, type FakeDownload } from "./helpers/fake-printer-page.ts";
 
 const codeOf = (e: unknown): string => (e instanceof McpError ? e.code : `не McpError: ${String(e)}`);
-
-// ---------- фейковая страница редактора (vm-контекст с window) ----------
-
-type FakeDownload = { name: string; buffer: Buffer; path: () => Promise<string>; suggestedFilename: () => string };
-
-function fakeDownload(name: string, buffer: Buffer): FakeDownload {
-  const file = join(tmpdir(), `437-dl-${name.replace(/[^a-z0-9_.-]/gi, "_")}`);
-  writeFileSync(file, buffer);
-  return { name, buffer, path: async () => file, suggestedFilename: () => name };
-}
-
-/** Планы $Printer.plans бандла (класс Printer, конструктор). */
-function bundlePlans(): { n: number; sys: string; print: boolean }[] {
-  return [
-    { n: 1, sys: "a", print: false }, { n: 2, sys: "b", print: false }, { n: 3, sys: "c", print: false },
-    { n: 4, sys: "rooms", print: false }, { n: 5, sys: "radiators", print: false },
-    { n: 6, sys: "furniture", print: false }, { n: 7, sys: "santeh", print: false },
-    { n: 8, sys: "water", print: false }, { n: 9, sys: "sockets", print: false },
-    { n: 10, sys: "light", print: false }, { n: 11, sys: "light_connections", print: false },
-    { n: 12, sys: "warm_floor", print: false }, { n: 13, sys: "conditioners", print: false },
-    { n: 24, sys: "shield", print: false }, { n: 23, sys: "security", print: false },
-    { n: 22, sys: "ventilation", print: false }, { n: 14, sys: "cables", print: false },
-    { n: 15, sys: "floor", print: false }, { n: 16, sys: "walls", print: false },
-    { n: 17, sys: "ceiling", print: false }, { n: 18, sys: "hydroisolation", print: false },
-    { n: 19, sys: "isolation", print: false }, { n: 20, sys: "plaster", print: false },
-    { n: 21, sys: "floor_cap", print: false }, { n: 0, sys: "projections", print: false },
-  ];
-}
-
-type FakePageOptions = {
-  /** Стартовое состояние $Printer (сохранённые настройки пользователя). */
-  printer?: Record<string, unknown>;
-  /** Эвристика редактора (getPlans_Current): ключи листов, которые бандл
-   *  помечает по модели СТРАНИЦЫ (в тесте — без старого фонда). */
-  editorPicks?: string[];
-  walls?: number;
-  pillars?: number;
-  /** Глобальный plan страницы (активный лист). */
-  plan?: string;
-  /** Стены/предметы страницы для pageEditDigest. */
-  pageWalls?: Record<string, Record<string, unknown>>;
-  pageItems?: Record<string, { props?: unknown }>;
-  /** Хук после setup-evaluate (подмена каталога во время ожидания download). */
-  afterSetup?: () => void;
-  /** Скачать ли download и когда; очередь (по одному на операцию), по исчерпании
-   *  — дефолт по типу операции. autoDownload:false — эмит только вручную. */
-  downloads?: FakeDownload[];
-  autoDownload?: boolean;
-  /** Задержка каждого evaluate (мс) — для теста мьютекса. */
-  evaluateDelayMs?: number;
-  /** Учёт параллельности evaluate. */
-  counter?: { inFlight: number; maxInFlight: number };
-};
-
-function makeFakePage(opts: FakePageOptions): Page & { __emit: (d: FakeDownload) => void; __printer: () => Record<string, unknown> } {
-  const printer: Record<string, unknown> = {
-    orientation: "p", address: "", author: "", cover: "", coverTitle: "", coverTitleFontSize: 72,
-    titles: {}, hideLegends: 0, allPlans: 0, checkedPages: [], projections: 0, splitCables: false,
-    printEmptyPage: 0, commonScale: 0, scaleByTerritories: 0, scaleByComments: 0, scaleByRulers: 0,
-    scaleByOuterItems: 0, scaleByFigures: 0, scaleByPictures: 0, fontScale: "auto", fontSize: "auto",
-    dx: 0, dy: 0, drawingParams: {},
-    plans: bundlePlans(),
-    plansFinal: [] as { sys: string; print: boolean }[],
-    onCount: 0,
-    ...(opts.printer ?? {}),
-  };
-  const w: Record<string, unknown> = {
-    $Printer: printer,
-    WALLS: { length: () => opts.walls ?? 3 },
-    PILLARS: { length: () => opts.pillars ?? 0 },
-    plan: opts.plan ?? "a",
-    ...(opts.pageWalls ? { WALLS: { length: () => Object.keys(opts.pageWalls!).length, ...opts.pageWalls } } : {}),
-    ...(opts.pageItems ? { ITEMS: opts.pageItems } : {}),
-    $Project: {
-      setPlanName: (n: string) => { w["plan"] = n; },
-    },
-  };
-  // getPlans_Current — эвристика бандла (в тесте: помечает editorPicks без старого фонда)
-  (printer as { getPlans_Current?: () => void })["getPlans_Current"] = () => {
-    const picks = new Set(opts.editorPicks ?? ["a"]);
-    for (const p of printer.plans as { n: number; sys: string; print: boolean }[]) p.print = picks.has(p.sys);
-  };
-  (printer as { on?: () => void })["on"] = () => {
-    printer["onCount"] = ((printer["onCount"] as number) ?? 0) + 1;
-    const log = (printer["onLog"] as Record<string, unknown>[]) ?? [];
-    log.push({
-      allPlans: printer["allPlans"],
-      checkedPages: [...(printer["checkedPages"] as number[])],
-      projections: printer["projections"],
-      cover: printer["cover"],
-      coverTitle: printer["coverTitle"],
-      author: printer["author"],
-      hideLegends: printer["hideLegends"],
-      orientation: printer["orientation"],
-    });
-    printer["onLog"] = log;
-    const plans = printer.plans as { n: number; sys: string; print: boolean }[];
-    for (const p of plans) p.print = false;
-    const checked = printer.checkedPages as number[];
-    const all = printer.allPlans as number;
-    if (all === 1 && String(checked[0]) === "0") {
-      (printer as { getPlans_Current?: () => void }).getPlans_Current?.();
-    } else {
-      for (const p of plans) if (checked.includes(p.n)) p.print = true;
-    }
-    // on(): projections flag добавляет projections (бандл 769)
-    if ((printer["projections"] as number) === 1) {
-      for (const p of plans) if (p.sys === "projections") p.print = true;
-    }
-    printer["plansFinal"] = plans.filter((p) => p.print).map((p) => ({ ...p }));
-  };
-  (printer as { off?: () => void })["off"] = () => { printer["offCount"] = ((printer["offCount"] as number) ?? 0) + 1; };
-  (printer as { png?: () => void })["png"] = () => {
-    // бандл: png() ставит hideLegends=1 и масштабирование, не восстанавливает
-    printer["pngCount"] = ((printer["pngCount"] as number) ?? 0) + 1;
-    printer["hideLegends"] = 1;
-    printer["scaleByTerritories"] = 2;
-    printer["commonScale"] = 0;
-    printer["fontScale"] = "none";
-  };
-
-  const waiters: Array<{ predicate?: (d: unknown) => boolean; resolve: (d: FakeDownload) => void; timer: NodeJS.Timeout }> = [];
-  const sandbox = { window: w, document: { querySelectorAll: () => [] }, performance: { getEntriesByType: () => [] } };
-  const runInPage = <T,>(fn: (...a: unknown[]) => T, arg?: unknown): T => {
-    const context = vm.createContext({ ...sandbox, __arg__: arg });
-    return vm.runInContext(`(${fn.toString()})(__arg__)`, context, { timeout: 5000 }) as T;
-  };
-  let onCountSeen = 0;
-  let pngSeen = 0;
-  const dlQueue = [...(opts.downloads ?? [])];
-  const page = {
-    evaluate: async (fn: unknown, arg?: unknown) => {
-      const c = opts.counter;
-      if (c) { c.inFlight++; c.maxInFlight = Math.max(c.maxInFlight, c.inFlight); }
-      try {
-        if (opts.evaluateDelayMs) await new Promise((r) => setTimeout(r, opts.evaluateDelayMs));
-        const result = runInPage(fn as (...a: unknown[]) => unknown, arg);
-        // эмуляция бандла: после запуска on()/png() редактор отдаёт download
-        const nowOn = (printer["onCount"] as number) ?? 0;
-        const nowPng = (printer["pngCount"] as number) ?? 0;
-        const pngRan = nowPng > pngSeen;
-        if (nowOn > onCountSeen || pngRan) {
-          onCountSeen = nowOn;
-          pngSeen = nowPng;
-          await opts.afterSetup?.();
-          setTimeout(() => {
-            if (opts.autoDownload === false) return;
-            // один download за операцию: очередь или дефолт по типу операции
-            const next = dlQueue.shift() ?? fakeDownload(pngRan ? "plan.png" : "export.pdf", pngRan ? pngBuf() : pdfBuf(1));
-            page.__emit(next);
-          }, 20);
-        }
-        return result;
-      } finally {
-        if (c) c.inFlight--;
-      }
-    },
-    waitForEvent: (event: string, o: { timeout?: number; predicate?: (d: unknown) => boolean } = {}) =>
-      new Promise<FakeDownload>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("timeout")), o.timeout ?? 60000);
-        waiters.push({ predicate: o.predicate, resolve: (d) => { clearTimeout(timer); resolve(d); }, timer });
-      }),
-    __emit: (d: FakeDownload) => {
-      // событие получают ТОЛЬКО ожидающие с истинным предикатом (эпоха)
-      const idx = waiters.findIndex((w2) => !w2.predicate || w2.predicate(d) === true);
-      if (idx >= 0) {
-        const w2 = waiters.splice(idx, 1)[0]!;
-        w2.resolve(d);
-      }
-    },
-    __printer: () => printer,
-  } as unknown as Page & { __emit: (d: FakeDownload) => void; __printer: () => Record<string, unknown> };
-  return page;
-}
-
-const pdfBuf = (pages = 1): Buffer =>
-  Buffer.from("%PDF-1.4\n" + Array.from({ length: pages }, () => "1 0 obj<</Type/Page>>endobj\n").join("") + "%%EOF", "latin1");
-
-/** Целый PNG: подпись + IHDR + IEND. */
-function pngBuf(width = 100, height = 80): Buffer {
-  const head = Buffer.alloc(8 + 25);
-  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(head, 0);
-  head.writeUInt32BE(13, 8);
-  head.write("IHDR", 12, "latin1");
-  head.writeUInt32BE(width, 16);
-  head.writeUInt32BE(height, 20);
-  const tail = Buffer.alloc(12);
-  tail.writeUInt32BE(0, 0);
-  tail.write("IEND", 4, "latin1");
-  return Buffer.concat([head, tail]);
-}
 
 // ---------- №1: умолчание листов по профильным сущностям ----------
 
@@ -397,6 +207,9 @@ test("437 №3: подмена каталога во время ожидания
   const outside = mkdtempSync(join(tmpdir(), "437-out-"));
   const outsideFile = join(outside, "keep.txt");
   writeFileSync(outsideFile, "данные");
+  // ревью 443 follow-up: начальный режим отличим от приватного (0755) — сравнение
+  // ловит и лишний chmod(0700), а не только состав файлов
+  chmodSync(outside, 0o755);
   const beforeMode = statSync(outside).mode & 0o777;
 
   mkdirSync(EXPORTS_DIR, { recursive: true });
