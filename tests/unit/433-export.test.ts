@@ -69,9 +69,9 @@ test("433: pngInfo — синтетический IHDR: сигнатура и р
 // ---------- пути экспорта (корень exports, та же политика B3/B4) ----------
 
 test("433: resolveExportPath — по умолчанию <object_id>-<дата>.pdf в exports (0700)", () => {
-  const res = resolveExportPath(undefined, "pdf", "7887657");
+  const res = resolveExportPath(undefined, "pdf", "1234567");
   assert.ok(res.absolute.startsWith(EXPORTS_DIR), "в каталоге exports");
-  assert.match(res.absolute, /7887657-\d{4}-\d{2}-\d{2}T.*\.pdf$/);
+  assert.match(res.absolute, /1234567-\d{4}-\d{2}-\d{2}T.*\.pdf$/);
   assert.equal(statSync(EXPORTS_DIR).mode & 0o777, 0o700, "корень exports 0700");
   rmSync(join(EXPORTS_DIR), { recursive: true, force: true });
 });
@@ -242,7 +242,7 @@ function stubPageNoDownload(): Page {
 
 test("433: download не получен — TIMEOUT с подсказкой и диагностикой сети", async () => {
   await assert.rejects(
-    exportEditorPdf(stubPageNoDownload(), { sheets: ["sockets", "water", "radiators"], timeoutMs: 100 }, "7887657"),
+    exportEditorPdf(stubPageNoDownload(), { sheets: ["sockets", "water", "radiators"], timeoutMs: 100 }, "1234567"),
     (e: McpError) => {
       assert.equal(e.code, "TIMEOUT");
       assert.match(e.message, /download не получен/);

@@ -1,4 +1,5 @@
-// 430-readonly-sig: контрольный GET пользовательского проекта (7886243/999030) —
+// 430-readonly-sig: контрольный GET READONLY-проекта (REMPLANNER_PROBE_READONLY_ID и
+// REMPLANNER_PROBE_READONLY_PLAN_ID из env, отказ без них — как в остальных пробах) —
 // только чтение, один GET в конце этапа 430 (правило задания). Печатает sig и
 // сверяет с эталоном readonly-ref-<hash>.json (roGuard-канон); записей нет.
 import { ServerContext } from "../../src/server/context.ts";
