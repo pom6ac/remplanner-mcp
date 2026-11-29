@@ -112,10 +112,9 @@ try {
   // sig (canon) модели сервера ДО экспортов
   const before: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
 
-  // Открытие БЕЗ render_plan: экспорт обязан сам синхронизировать страницу (№2)
+  // Открытие БЕЗ render_plan: экспорт обязан сам синхронизировать страницу (№2).
+  // Гард плана — после первого экспорта (редактор открывается лениво).
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
-  await assertEditorPlanMatch(editorOf(), ids.planId);
-  check(true, "открытие dev-объекта без render_plan + гард плана");
 
   // === №1: PDF всех листов (без sheets) — старый фонд попадает в альбом ===
   console.log("=== №1: PDF всех листов (без sheets; умолчание по рабочей модели) ===");
@@ -130,6 +129,8 @@ try {
   const sheets1 = (pdf1["sheets"] ?? []) as string[];
   check(sheets1.includes("radiators"), `№1: лист radiators выбран (старый фонд radiator_old): ${JSON.stringify(sheets1)}`);
   check(sheets1.includes("water"), `№1: лист water выбран (вводы воды): ${JSON.stringify(sheets1)}`);
+  await assertEditorPlanMatch(editorOf(), ids.planId);
+  check(true, "гард плана после первого экспорта (редактор открыт)");
 
   await delay(3000);
 
