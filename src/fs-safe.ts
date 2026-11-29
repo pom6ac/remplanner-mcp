@@ -80,7 +80,8 @@ export const fsWriteCalls: {
   openSync: typeof openSync;
   writeSync: typeof writeSync;
   renameSync: typeof renameSync;
-} = { openSync, writeSync, renameSync };
+  chmodSync: typeof chmodSync;
+} = { openSync, writeSync, renameSync, chmodSync };
 
 /** uid текущего процесса (undefined — платформа без uid); подменяется в тестах. */
 export const fsOwnerCalls: { getuid: () => number | undefined } = {
@@ -129,10 +130,16 @@ export function writePrivateFile(path: string, data: string | Buffer): void {
     }
     closeSync(fd);
     fd = null;
-    chmodSync(tmp, PRIVATE_FILE_MODE);
+    // Ревью 443 follow-up: права завершаются на ВРЕМЕННОМ файле до rename —
+    // после замены отказ уже не вернуть (файл заменён).
+    fsWriteCalls.chmodSync(tmp, PRIVATE_FILE_MODE);
     fsWriteCalls.renameSync(tmp, path);
-    // rename подменяет существующий файл целиком, но на случай внешних прав — chmod.
-    chmodSync(path, PRIVATE_FILE_MODE);
+    // chmod по имени — только починка внешних изменений (например, внешний
+    // chmod между rename и проверкой); права у файла уже 0600 от tmp, поэтому
+    // сбой здесь НЕ возвращает отказ после состоявшейся замены (ревью 443).
+    try {
+      fsWriteCalls.chmodSync(path, PRIVATE_FILE_MODE);
+    } catch { /* права уже выставлены на tmp до rename */ }
   } catch (e) {
     if (fd !== null) {
       try { closeSync(fd); } catch { /* уже закрыт */ }

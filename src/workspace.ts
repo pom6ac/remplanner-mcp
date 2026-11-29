@@ -11,6 +11,7 @@ import { MODEL_ENTITY_COLLECTIONS, PUBLIC_COLLECTION_KEYS } from "./model/collec
 import { modelCounts, modelIsContentEmpty, modelHash, toModel, type ModelCounts } from "./model/canonical.ts";
 import { assertModelSafeForEditor, findUnsafeEditorStrings, type UnsafeStringHit } from "./model/strings.ts";
 import { runSave, type SaveHost, type SaveOutcome } from "./save/orchestration.ts";
+import { isPageDirty } from "./export.ts";
 
 // Канонические помощники переехали в src/model/canonical.ts, тип SaveOutcome —
 // в src/save/orchestration.ts (C2); реэкспорт — чтобы импорты из workspace.ts
@@ -101,7 +102,7 @@ function cloneWallLabel(cloneWalls: ReadonlyArray<{ id: string; p1: Point; p2: P
 export type EditorLike = {
   objectId: string;
   planId: string;
-  normalize(model: Record<string, unknown>, waitMs?: number): Promise<NormalizeResult>;
+  normalize(model: Record<string, unknown>, waitMs?: number, opts?: { suppressCookiePlan?: boolean }): Promise<NormalizeResult>;
   save(timeoutMs?: number): Promise<EditorSaveResult>;
   renderPng(options?: RenderOptions): Promise<Buffer>;
   /** Раскладка развёрток комнаты (этап 406); у старых моков может отсутствовать. */
@@ -942,18 +943,41 @@ export class Workspace {
   }
 
   /**
-   * Рендер плана (дефект 1, отчёт 11): перед скриншотом в редактор синхронизируется
-   * ВСЯ каноническая модель workspace (стены, проёмы, предметы) — тот же
-   * restore→draw→copy, что перед сохранением. Если счётчики объектов, которые
-   * видит редактор, расходятся с моделью — RENDER_OUT_OF_SYNC, картинка не отдаётся.
-   * В ответе — ревизия: хэш модели и счётчики объектов.
+   * Ревью 443 №1/№2: подготовка редактора для экспорта — вызывается ТОЛЬКО под
+   * withExportLock. Если текущая страница помечена «загрязнённой» (неопределённое
+   * завершение прошлого экспорта: таймаут download, сбой после запуска рендера,
+   * неудачное восстановление настроек) — редактор штатно закрывается, и
+   * prepareEditor открывает его заново: на новой странице late-download старого
+   * заказа не имеет подписчиков и не может завершить новый заказ.
+   * M1 (448): pngSheet — заданный лист экспорта PNG; подготовка подавляет
+   * автоматический переход редактора на лист из cookie (do_change_plan:false в
+   * обоих restore inject.js), чтобы отложенный change_group не занял навигацию
+   * перед штатным кликом и не вернул прежний лист после него.
    */
-  async renderPlan(options: RenderOptions & { dir?: string } = {}): Promise<RenderedPlan> {
+  async prepareExportEditor(opts: { pngSheet?: string } = {}): Promise<{ editor: EditorLike; seen: Record<string, number> }> {
+    if (this.editorInternal !== null) {
+      const page = (this.editorInternal as { page?: unknown }).page;
+      if (page && isPageDirty(page as never)) {
+        await this.close();
+      }
+    }
+    return this.prepareEditor({ suppressCookiePlan: opts.pngSheet !== undefined });
+  }
+
+  /**
+   * Ревью 436 №2: подготовка редактора перед операцией, которая должна видеть
+   * ТЕКУЩУЮ модель (рендер, экспорт PDF/PNG) — та же подготовка/сверка, что в
+   * renderPlan (счётчики, осевые отрезки стен), но без снимка и без записи на
+   * сайт. ensureEditor только открывает/возвращает страницу: после локальных
+   * правок (apply без save) страница отстаёт от рабочей модели — без этой
+   * сверки экспорт выгружает устаревшую рабочую копию.
+   */
+  async prepareEditor(opts: { suppressCookiePlan?: boolean } = {}): Promise<{ editor: EditorLike; seen: Record<string, number> }> {
     const editor = await this.ensureEditor();
     const expected = modelCounts(this.modelInternal!);
     const prepared = structuredClone(this.modelInternal!);
     prepareForRestore(prepared);
-    const norm = await editor.normalize(prepared as unknown as Record<string, unknown>);
+    const norm = await editor.normalize(prepared as unknown as Record<string, unknown>, undefined, opts);
     if ((norm.rooms ?? []).length > 0) this.roomsCache = norm.rooms!;
     // Счётчики «что видит редактор»: walls/openings/items/pillars/rigels — из
     // отчёта адаптера (after), остальные коллекции — из нормализованной модели,
@@ -991,11 +1015,24 @@ export class Workspace {
       if (seen[pub] !== expected[pub]) mismatch.push(`${pub}: в модели ${expected[pub]}, в редакторе ${seen[pub]}`);
     }
     if (mismatch.length > 0) {
-      throw new McpError("RENDER_OUT_OF_SYNC", `редактор показывает не текущую модель (${mismatch.join(", ")}) — картинка не отдаётся`, {
-        hint: "повторите render_plan; при повторении сверитесь с model_get и model_validate",
+      throw new McpError("RENDER_OUT_OF_SYNC", `редактор показывает не текущую модель (${mismatch.join(", ")}) — операция не выполняется`, {
+        hint: "повторите операцию; при повторении сверьтесь с model_get и model_validate",
         details: { workspace: expected, editor: seen },
       });
     }
+    return { editor, seen };
+  }
+
+  /**
+   * Рендер плана (дефект 1, отчёт 11): перед скриншотом в редактор синхронизируется
+   * ВСЯ каноническая модель workspace (стены, проёмы, предметы) — тот же
+   * restore→draw→copy, что перед сохранением. Если счётчики объектов, которые
+   * видит редактор, расходятся с моделью — RENDER_OUT_OF_SYNC, картинка не отдаётся.
+   * В ответе — ревизия: хэш модели и счётчики объектов.
+   */
+  async renderPlan(options: RenderOptions & { dir?: string } = {}): Promise<RenderedPlan> {
+    const { editor, seen } = await this.prepareEditor();
+    const expected = modelCounts(this.modelInternal!);
     const res = await renderPlanToFile(editor, {
       ...options,
       itemIds: itemIdsForSheet(this.modelInternal!, options.sheet ?? "init"),
@@ -1012,7 +1049,6 @@ export class Workspace {
     };
     return { ...res, revision };
   }
-
   /**
    * Раскладка развёрток комнаты (этап 406, room_prs_layout): oid линий
    * развёрток назначает настоящий код редактора (ROOMS2[id].createEdgesPrs()

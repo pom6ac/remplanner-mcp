@@ -83,7 +83,8 @@ export type EditorHandle = {
   planId: string;
   compat: CompatInfo;
   page: Page;
-  normalize(model: Record<string, unknown>, waitMs?: number): Promise<NormalizeResult>;
+  normalize(model: Record<string, unknown>, waitMs?: number, opts?: { suppressCookiePlan?: boolean }): Promise<NormalizeResult>;
+  /** Раскладка развёрток комнаты (этап 406); у старых моков может отсутствовать. */
   save(timeoutMs?: number): Promise<EditorSaveResult>;
   renderPng(options?: RenderOptions): Promise<Buffer>;
   /** Раскладка развёрток комнаты настоящим кодом редактора (этап 406). */
@@ -352,7 +353,7 @@ export function buildHandle(
     planId: expectedPlanId,
     compat,
     page,
-    async normalize(model, waitMs = 1200): Promise<NormalizeResult> {
+    async normalize(model, waitMs = 1200, opts?: { suppressCookiePlan?: boolean }): Promise<NormalizeResult> {
       failIfUnsafe();
       // ревью 378 №14/№15: граница передачи модели в Chromium — restore ниже
       // исполняет CustomPlans.restore → addIconToPage (innerHTML имени листа,
@@ -382,7 +383,7 @@ export function buildHandle(
         if (attempt > 0) await page.waitForTimeout(1200);
         await page.evaluate((arg) => {
           (window as unknown as { __remplanner_arg?: unknown }).__remplanner_arg = arg;
-        }, { model, waitMs });
+        }, { model, waitMs, noChangePlan: opts?.suppressCookiePlan === true });
         const res = (await page.evaluate(PAGE.restoreDrawCopy)) as
           | { restoreError: string; copy?: Record<string, unknown> }
           | (Omit<NormalizeResult, "model"> & { copy: Record<string, unknown> });
@@ -782,30 +783,71 @@ export async function renderPlan(page: Page, options: RenderOptions): Promise<Bu
 }
 
 /**
- * Тело переключения листа — единственная реализация (ревью v0.1.1 №6), исполняется
- * через page.evaluate. Клик по навигации (.groups_navi_item.plan_<имя>) — путь
- * пользователя: он включает видимость слоёв листа (живая проба 17: после
- * $Project.setPlanName("furniture") предметы остаются display:none, после клика
- * по навигации — рисуются). setPlanName — запасной путь, когда навигации нет.
+ * Соответствие имён листов $Printer (новые имена) и навигации страницы (старые
+ * имена, атрибут data-plan): $Project.getOldPlanName бандла 429 —
+ * {a:"init",b:"break_walls",c:"create_walls",water:"waterplan",
+ * plaster:"shtukaturka",floor_cap:"styazhka"}, прочие имена совпадают.
  */
-export function switchSheetInPage(name: string): "click" | "setPlanName" | null {
+export const OLD_PLAN_NAMES: Readonly<Record<string, string>> = Object.freeze({
+  a: "init",
+  b: "break_walls",
+  c: "create_walls",
+  water: "waterplan",
+  plaster: "shtukaturka",
+  floor_cap: "styazhka",
+});
+
+/**
+ * Тело переключения листа — единственная реализация (ревью v0.1.1 №6), исполняется
+ * через page.evaluate. Клик по навигации (.groups_navi_item, атрибут data-plan со
+ * СТАРЫМ именем листа) — путь пользователя: он включает видимость слоёв листа
+ * (живая проба 17: после $Project.setPlanName("furniture") предметы остаются
+ * display:none, после клика по навигации — рисуются). setPlanName — запасной путь,
+ * когда навигации нет (ревью 436 №6: для ключей $Printer класс по новому имени
+ * не находится — сначала data-plan/класс по старому имени).
+ *
+ * Ревью 443 №4: аргумент может передаваться объектом { sheet, clickOnly } —
+ * clickOnly запрещает запасной setPlanName (он присваивает plan/plans/plan_group
+ * и «подтверждает» собственное присваивание, допуская печать со старыми слоями).
+ * Так вызывает экспорт PNG; общий адаптер рендера передаёт строку — прежнее
+ * поведение с запасным путём сохранено.
+ *
+ * ВАЖНО: функция сериализуется в страницу БЕЗ модульной области видимости —
+ * все константы (соответствие имён) объявлены внутри тела.
+ */
+export function switchSheetInPage(name: string | { sheet: string; clickOnly?: boolean }): "click" | "setPlanName" | null {
+  const arg = typeof name === "string" ? { sheet: name, clickOnly: false } : { sheet: name.sheet, clickOnly: name.clickOnly === true };
+  // Соответствие новых имён листов $Printer старым именам навигации
+  // ($Project.getOldPlanName бандла 429; прочие имена совпадают).
+  const oldNames: Record<string, string> = {
+    a: "init",
+    b: "break_walls",
+    c: "create_walls",
+    water: "waterplan",
+    plaster: "shtukaturka",
+    floor_cap: "styazhka",
+  };
   // B6 (аудит 65): имя листа не конкатенируется в CSS-селектор — перебираем
-  // элементы навигации и сравниваем ТОКЕН classList точно (classList.contains
-  // сопоставляет целый токен). Значение вида "x, #unrelated" не может добавить
-  // ветку селектора или выбрать чужой элемент; схема листа (SHEET_NAME_PATTERN)
-  // дополнительно отсекает такие значения на границе инструментов.
-  const wanted = `plan_${name}`;
+  // элементы навигации и сравниваем ТОКЕН classList и data-plan точно
+  // (classList.contains сопоставляет целый токен). Значение вида "x, #unrelated"
+  // не может добавить ветку селектора или выбрать чужой элемент; схема листа
+  // (SHEET_NAME_PATTERN) дополнительно отсекает такие значения на границе
+  // инструментов.
+  const old = oldNames[arg.sheet] ?? arg.sheet;
+  const wanted = `plan_${old}`;
   const items = document.querySelectorAll(".groups_navi_item");
   for (const el of items) {
-    if (el.classList.contains(wanted)) {
+    const dp = (el as HTMLElement).dataset ? (el as HTMLElement).dataset["plan"] : undefined;
+    if (dp === old || el.classList.contains(wanted)) {
       (el as HTMLElement).click();
       return "click";
     }
   }
+  if (arg.clickOnly) return null;
   const w = window as unknown as { $Project?: { setPlanName?: (n: string) => void } };
   if (w.$Project && typeof w.$Project.setPlanName === "function") {
     try {
-      w.$Project.setPlanName(name);
+      w.$Project.setPlanName(arg.sheet);
       return "setPlanName";
     } catch {
       /* не критично */
