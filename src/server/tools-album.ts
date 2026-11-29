@@ -6,10 +6,11 @@
 // а не наличие кнопки экспорта: состав листов, обязательные атрибуты листов
 // (штамп/номер, легенда, размеры), отдельный список «в альбоме remplanner нет —
 // дополнить вручную» и ревизию файла. Читает только локальный файл; на сайт, в
-// редактор и в модель не ходит. Граница корня — resolveRootedPath; он создаёт
-// каталог exports при отсутствии (mkdir 0700) — это настроечный каталог
-// состояния, данных инструмент не пишет.
+// редактор и в модель не ходит. Граница корня — resolveRootedPath с create:
+// false (ревью 474 №2): чтение ничего не создаёт и не меняет права каталогов
+// состояния; отсутствующий файл/каталог — понятная ошибка, а не mkdir.
 import { z } from "zod";
+import { join } from "node:path";
 import { EXPORTS_DIR } from "../config.ts";
 import { compactModel } from "../model/compact.ts";
 import { auditModelInput } from "../audit/model-input.ts";
@@ -37,10 +38,14 @@ export function albumTools() {
         model: z.looseObject({}).describe("Сырая модель редактора (см), как в .plan / project_export_plan, или конверт {model: …} — по ней строится чек-лист применимости листов"),
       },
       async (args) => {
-        const resolved = resolveRootedPath(String(args["path"]), EXPORTS_DIR, { ext: ".pdf", label: "exports" });
+        // ревью 474 №2: read-only инструмент — без создания exports и chmod
+        // (create: false): отсутствующий файл/каталог даёт ошибку, а не побочный эффект
+        const resolved = resolveRootedPath(String(args["path"]), EXPORTS_DIR, { ext: ".pdf", label: "exports", create: false });
         assertRootedDirStillInside(resolved, "exports");
         const model = auditModelInput(args["model"]);
-        const { buf, revision } = readAlbumFile(resolved.absolute, resolved.relative);
+        // путь строится от realpath корня: absolute сохраняет префикс пользователя
+        // (например, /var → /private/var), а граница проверяется от realRoot
+        const { buf, revision } = readAlbumFile(join(resolved.realRoot, resolved.relative), resolved.relative, { rootDir: resolved.realRoot });
         const pdf = extractPdfText(buf);
         const report = checkAlbum(pdf, compactModel(model), { ...revision, path: resolved.relative });
         return ok(report);

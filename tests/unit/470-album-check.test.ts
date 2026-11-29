@@ -202,7 +202,6 @@ test("470: атрибуты — штамп/номер, легенда, разм�
 
 test("470: обложка альбома — не лист, штамп not_applicable", () => {
   const rep = check(buildAlbum([{ texts: ["Альбом 4711", "remplanner-mcp, 2026"] }, ...fullAlbumPages()]));
-  console.error("DBGCOVER:", JSON.stringify(rep.pages.slice(0,2)), JSON.stringify(extractPdfText(buildAlbum([{ texts: ["Альбом 4711", "remplanner-mcp, 2026"] }, ...fullAlbumPages()])).pages[0]!.pieces));
   const cover = rep.pages.find((p) => p.page === 1);
   assert.equal(cover!.kind, "cover");
   const attr = rep.attributes.find((a) => a.page === 1);

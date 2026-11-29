@@ -9,8 +9,14 @@
 // scripts/probes 470, отчёт .orca-reports/470-p2.md).
 //
 // Это НЕ общий PDF-парсер: поддержано то, что реально встречается в альбомах
-// remplanner (jsPDF) и в синтетических фикстурах тестов. Всё прочее — откат
-// к latin1/ошибке «не читается», без молчаливой лжи.
+// remplanner (jsPDF) и в синтетических фикстурах тестов. Всё прочее —
+// диагностируемый отказ или неизвестный результат, без молчаливой лжи.
+//
+// Бюджеты разбора (ревью 474 №1): распакованный объём каждого потока и всего
+// документа, объём декодированного текста, число записей CMap и прерываемый
+// дедлайн ограничены; превышение — INVALID_ARGUMENT. Недекодируемый поток
+// (ошибка фильтра) не читается как текст: страница помечается decode_errors,
+// проверки по ней дают unknown, а не ложный вердикт.
 import { inflateRawSync, inflateSync } from "node:zlib";
 import { McpError } from "../errors.ts";
 
@@ -23,6 +29,12 @@ export type PdfPageText = {
   pieces: string[];
   /** BaseFont-имена использованных шрифтов (диагностика). */
   fonts_used: string[];
+  /**
+   * Число показов текста и потоков содержимого, декодированных с ошибкой
+   * (код вне ToUnicode, недекодируемый CMap или поток фильтра). 0 — текст
+   * страницы извлечён полностью и без неопределённостей.
+   */
+  decode_errors: number;
 };
 
 export type PdfText = {
@@ -35,6 +47,66 @@ type PdfObj = { dict: string; stream: Buffer | null };
 
 /** Максимум на файл PDF в памяти парсера (альбом ~0.5 МБ, запас ×100). */
 const MAX_PDF_BYTES = 50 * 1024 * 1024;
+
+/** Лимиты разбора PDF (ревью 474 №1): можно сузить в тестах и вызывающим кодом. */
+export type PdfParseLimits = {
+  /** Лимит исходного файла (дубль гарда file.ts — для CLI-входа без file.ts). */
+  maxFileBytes?: number;
+  /** Лимит распакованного объёма ОДНОГО потока. */
+  maxStreamBytes?: number;
+  /** Лимит суммарного распакованного объёма потоков документа. */
+  maxTotalStreamBytes?: number;
+  /** Лимит суммарного декодированного текста, символов. */
+  maxTextChars?: number;
+  /** Лимит числа записей одного ToUnicode CMap. */
+  maxCmapEntries?: number;
+  /** Дедлайн разбора, мс. */
+  deadlineMs?: number;
+};
+
+const DEFAULT_LIMITS: Required<PdfParseLimits> = {
+  maxFileBytes: MAX_PDF_BYTES,
+  maxStreamBytes: 64 * 1024 * 1024,
+  maxTotalStreamBytes: 256 * 1024 * 1024,
+  maxTextChars: 16 * 1024 * 1024,
+  maxCmapEntries: 200_000,
+  deadlineMs: 15_000,
+};
+
+/** Бюджет разбора: счётчики объёмов и дедлайн; превышение — INVALID_ARGUMENT. */
+type ParseBudget = {
+  limits: Required<PdfParseLimits>;
+  totalStreamBytes: number;
+  textChars: number;
+  deadline: number;
+};
+
+function budgetFail(detail: string): never {
+  throw new McpError("INVALID_ARGUMENT", `PDF не разобран: ${detail}`);
+}
+
+function addStream(b: ParseBudget, n: number): void {
+  b.totalStreamBytes += n;
+  if (b.totalStreamBytes > b.limits.maxTotalStreamBytes) {
+    budgetFail(`суммарный распакованный объём потоков превысил лимит ${b.limits.maxTotalStreamBytes} байт`);
+  }
+}
+
+function addText(b: ParseBudget, n: number): void {
+  b.textChars += n;
+  if (b.textChars > b.limits.maxTextChars) {
+    budgetFail(`суммарный объём декодированного текста превысил лимит ${b.limits.maxTextChars} символов`);
+  }
+}
+
+/** Проверка дедлайна на границе шага разбора (ревью 474 №1: прерываемый дедлайн). */
+function tick(b: ParseBudget): void {
+  if (Date.now() >= b.deadline) budgetFail(`не уложился в дедлайн разбора ${b.limits.deadlineMs} мс`);
+}
+
+function safeInt(v: number): number | null {
+  return Number.isSafeInteger(v) && v >= 0 ? v : null;
+}
 
 /** Строка литерала PDF с раскрытием escape-последовательностей → байты. */
 function literalBytes(raw: string): number[] {
@@ -70,13 +142,25 @@ function hexBytes(raw: string): number[] {
 
 type FontInfo = {
   base: string;
-  /** Код → текст; ключи > 255 означают двухбайтовые коды. */
+  /** Код → текст; ширина кода — codeBytes. */
   cmap: Map<number, string> | null;
-  /** Часть ключей cmap выше 255 (двухбайтовые коды глифов). */
-  twoByte: boolean;
+  /** Ширина кода в байтах: из hex-размера ключей ToUnicode или Identity-H. */
+  codeBytes: 1 | 2;
+  /** Поток ToUnicode не декодирован — текст этим шрифтом неизвестен. */
+  cmapFailed: boolean;
 };
 
-function parseCmap(text: string): Map<number, string> {
+function emptyFont(base: string, codeBytes: 1 | 2 = 1, cmapFailed = false): FontInfo {
+  return { base, cmap: null, codeBytes, cmapFailed };
+}
+
+/**
+ * Разобрать ToUnicode CMap. Ширина кода берётся из hex-размера КЛЮЧЕЙ (кодовое
+ * пространство), а не из максимального числового значения: подмножество шрифта
+ * с кодами 0001… даёт 4 hex-цифры → двухбайтовый код (ревью 474 №4).
+ * Число записей ограничено бюджетом, границы диапазонов проверяются.
+ */
+function parseCmap(text: string, b: ParseBudget): { map: Map<number, string>; codeBytes: 1 | 2 } {
   const map = new Map<number, string>();
   const utf16 = (hex: string): string => {
     let out = "";
@@ -84,24 +168,42 @@ function parseCmap(text: string): Map<number, string> {
     for (let i = 0; i + 3 < h.length; i += 4) out += String.fromCharCode(parseInt(h.slice(i, i + 4), 16));
     return out;
   };
-  for (const b of text.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
-    for (const p of b[1]!.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) map.set(parseInt(p[1]!, 16), utf16(p[2]!));
-  }
-  for (const b of text.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
-    for (const p of b[1]!.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
-      const lo = parseInt(p[1]!, 16);
-      const hi = parseInt(p[2]!, 16);
-      if (hi < lo || hi - lo > 65535) continue;
-      const base = parseInt(p[3]!, 16);
-      for (let c = lo; c <= hi; c++) map.set(c, String.fromCharCode(base + c - lo));
+  const put = (code: number, dst: string): void => {
+    if (map.size >= b.limits.maxCmapEntries) {
+      budgetFail(`ToUnicode CMap превышает лимит ${b.limits.maxCmapEntries} записей`);
     }
-    for (const p of b[1]!.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[([\s\S]*?)\]/g)) {
-      const lo = parseInt(p[1]!, 16);
+    map.set(code, dst);
+  };
+  let maxKeyHex = 0;
+  for (const m of text.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
+    for (const p of m[1]!.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
+      const code = safeInt(parseInt(p[1]!, 16));
+      if (code === null) continue;
+      maxKeyHex = Math.max(maxKeyHex, p[1]!.length);
+      put(code, utf16(p[2]!));
+    }
+  }
+  for (const m of text.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
+    for (const p of m[1]!.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
+      const lo = safeInt(parseInt(p[1]!, 16));
+      const hi = safeInt(parseInt(p[2]!, 16));
+      const base = safeInt(parseInt(p[3]!, 16));
+      if (lo === null || hi === null || base === null) continue;
+      maxKeyHex = Math.max(maxKeyHex, p[1]!.length);
+      // целочисленные границы (ревью 474 №1): диапазон ограничен, база — Unicode
+      if (hi < lo || hi - lo > 65535 || base > 0x10ffff || base + (hi - lo) > 0x10ffff) continue;
+      for (let c = lo; c <= hi; c++) put(c, String.fromCharCode(base + c - lo));
+    }
+    for (const p of m[1]!.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[([\s\S]*?)\]/g)) {
+      const lo = safeInt(parseInt(p[1]!, 16));
+      if (lo === null) continue;
+      maxKeyHex = Math.max(maxKeyHex, p[1]!.length);
       const dsts = [...p[3]!.matchAll(/<([0-9A-Fa-f]+)>/g)].map((x) => utf16(x[1]!));
-      dsts.forEach((dst, i) => map.set(lo + i, dst));
+      dsts.forEach((dst, i) => put(lo + i, dst));
     }
   }
-  return map;
+  const codeBytes: 1 | 2 = maxKeyHex > 2 ? 2 : 1;
+  return { map, codeBytes };
 }
 
 /** Сбалансированный блок << … >> от позиции start (индекс "/"). Возвращает конец ">>". */
@@ -131,38 +233,68 @@ function dictAfter(s: string, keyIdx: number, objs: Map<number, PdfObj>): string
   return end === -1 ? null : rest.slice(inline, end + 2);
 }
 
-function fontInfo(num: number, objs: Map<number, PdfObj>): FontInfo {
-  const obj = objs.get(num);
-  if (!obj) return { base: "?", cmap: null, twoByte: false };
-  const base = obj.dict.match(/\/BaseFont\s*\/([^\s/>]+)/)?.[1] ?? "?";
-  const toU = obj.dict.match(/\/ToUnicode\s+(\d+)\s+0\s+R\b/);
-  if (!toU) return { base, cmap: null, twoByte: false };
-  const src = objs.get(Number(toU[1]));
-  if (!src?.stream) return { base, cmap: null, twoByte: false };
-  const cmap = parseCmap(streamText(src));
-  let twoByte = false;
-  for (const key of cmap.keys()) if (key > 0xff) { twoByte = true; break; }
-  return { base, cmap, twoByte };
+/**
+ * Шрифт по ссылке. CMap-потоки разбираются один раз на шрифт (кэш по номеру
+ * объекта — ревью 474 №1: повторные ссылки не переразбирают CMap).
+ */
+function fontInfo(num: number, objs: Map<number, PdfObj>, cache: Map<number, FontInfo>, b: ParseBudget): FontInfo {
+  const cached = cache.get(num);
+  if (cached) return cached;
+  // отсутствующий объект — редкий путь, в кэш не пишем
+  const build = (): FontInfo => {
+    const obj = objs.get(num);
+    if (!obj) return emptyFont("?");
+    const base = obj.dict.match(/\/BaseFont\s*\/([^\s/>]+)/)?.[1] ?? "?";
+    // Identity-H — двухбайтовые CID-коды даже без ToUnicode
+    const identity = /Identity-[HV]/.test(base);
+    const codeBytes: 1 | 2 = identity ? 2 : 1;
+    const toU = obj.dict.match(/\/ToUnicode\s+(\d+)\s+0\s+R\b/);
+    if (!toU) return emptyFont(base, codeBytes);
+    const src = objs.get(Number(toU[1]));
+    if (!src?.stream) return emptyFont(base, codeBytes);
+    const data = streamBuf(src, b);
+    if (!data.ok) return emptyFont(base, codeBytes, true);
+    try {
+      const { map, codeBytes: width } = parseCmap(data.data.toString("latin1"), b);
+      return { base, cmap: map, codeBytes: width, cmapFailed: false };
+    } catch (e) {
+      if (e instanceof McpError) throw e;
+      return emptyFont(base, codeBytes, true);
+    }
+  };
+  const info = build();
+  cache.set(num, info);
+  return info;
 }
 
-/** Данные потока, распакованные по /Filter (FlateDecode), иначе как есть. */
-function streamBuf(obj: PdfObj): Buffer {
+/** Данные потока: результат фильтра, либо ok=false (без чтения сырых байт как текста). */
+type StreamData = { data: Buffer; ok: true } | { data: null; ok: false; error: string };
+
+/** Распаковка потока по /Filter с лимитом на поток и на документ (ревью 474 №1).
+ * Превышение лимита распакованного объёма — жёсткий отказ (атака ресурсами);
+ * ошибка декодирования — неизвестный результат (ok=false), без чтения сырых байт. */
+function streamBuf(obj: PdfObj, b: ParseBudget): StreamData {
   const buf = obj.stream ?? Buffer.alloc(0);
   const filter = obj.dict.match(/\/Filter\s*\/?(\w+)/)?.[1];
-  if (filter === "FlateDecode") {
-    for (const fn of [inflateSync, inflateRawSync]) {
-      try {
-        return fn(buf);
-      } catch {
-        // следующий вариант / как есть
+  if (filter !== "FlateDecode") return { data: buf, ok: true };
+  const cap = b.limits.maxStreamBytes;
+  const inflate = (fn: typeof inflateSync): Buffer | null => {
+    try {
+      return fn(buf, { maxOutputLength: cap });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE") {
+        budgetFail(`распакованный поток превышает лимит ${cap} байт (возможна zip-бомба)`);
       }
+      return null;
     }
+  };
+  // бюджет проверяется ВНЕ try: отказ по лимиту не маскируется под ошибку фильтра
+  const out = inflate(inflateSync) ?? inflate(inflateRawSync);
+  if (out === null) {
+    return { data: null, ok: false, error: "поток не декодируется (FlateDecode)" };
   }
-  return buf;
-}
-
-function streamText(obj: PdfObj): string {
-  return streamBuf(obj).toString("latin1");
+  addStream(b, out.length);
+  return { data: out, ok: true };
 }
 
 function objectRefs(block: string): number[] {
@@ -185,13 +317,14 @@ function streamKeyword(s: string, from: number, to: number): number {
  * Скан линейный: секция stream…endstream пропускается целиком, иначе сжатые
  * бинарные данные дают фантомные "N G obj"/"endobj" внутри потока (на реальном
  * альбоме 470: объект 5 «находился» внутри потока объекта 4 — страницы без
- * содержимого).
+ * содержимого). Дедлайн проверяется на каждом объекте.
  */
-function parseObjects(s: string, buf: Buffer): Map<number, PdfObj> {
+function parseObjects(s: string, buf: Buffer, b: ParseBudget): Map<number, PdfObj> {
   const objs = new Map<number, PdfObj>();
   const re = /(\d+)\s+\d+\s+obj\b/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(s)) !== null) {
+    tick(b);
     const num = Number(m[1]);
     const bodyStart = m.index + m[0].length;
     let pos = bodyStart;
@@ -231,7 +364,7 @@ function parseObjects(s: string, buf: Buffer): Map<number, PdfObj> {
 }
 
 /** Страницы в порядке дерева (Catalog → Pages → Kids, рекурсивно); сбой дерева — по номерам объектов. */
-function collectPageNums(objs: Map<number, PdfObj>): number[] {
+function collectPageNums(objs: Map<number, PdfObj>, b: ParseBudget): number[] {
   const pages: number[] = [];
   const visited = new Set<number>();
   const walk = (num: number): void => {
@@ -248,6 +381,7 @@ function collectPageNums(objs: Map<number, PdfObj>): number[] {
   };
   let root: number | null = null;
   for (const [num, obj] of objs) {
+    tick(b);
     if (/\/Type\s*\/Catalog\b/.test(obj.dict)) {
       root = Number(obj.dict.match(/\/Pages\s+(\d+)\s+0\s+R\b/)?.[1] ?? NaN);
       if (Number.isNaN(root)) root = null;
@@ -257,7 +391,7 @@ function collectPageNums(objs: Map<number, PdfObj>): number[] {
   if (root !== null) walk(root);
   if (pages.length === 0) {
     // откат: все объекты-страницы по порядку номеров (плоское дерево jsPDF)
-    for (const [num, obj] of [...objs.entries()].sort((a, b) => a[0] - b[0])) {
+    for (const [num, obj] of [...objs.entries()].sort((a, b2) => a[0] - b2[0])) {
       if (/\/Type\s*\/Page\b/.test(obj.dict)) pages.push(num);
     }
   }
@@ -267,25 +401,46 @@ function collectPageNums(objs: Map<number, PdfObj>): number[] {
 const CONTENT_TOK =
   /\/(\w+)\s+[-\d.]+\s+Tf\b|\(((?:[^()\\]|\\.)*)\)\s*(Tj|')\b|<([0-9A-Fa-f\s]*)>\s*Tj\b|\[([\s\S]*?)\]\s*TJ\b/g;
 
-function decodeBytes(bytes: number[], font: FontInfo | null): string {
-  if (!font || !font.cmap) return bytes.map((b) => String.fromCharCode(b)).join("");
-  let out = "";
-  for (let i = 0; i < bytes.length; i++) {
-    const b1 = bytes[i]!;
-    if (font.twoByte && i + 1 < bytes.length) {
-      const mapped = font.cmap.get((b1 << 8) | bytes[i + 1]!);
-      if (mapped !== undefined) {
-        out += mapped;
-        i++;
-        continue;
-      }
-    }
-    out += font.cmap.get(b1) ?? (b1 >= 32 && b1 < 127 ? String.fromCharCode(b1) : "\uFFFD");
+/**
+ * Декодирование байтов показа текста. Ширина кода — codeBytes шрифта (из
+ * кодового пространства ToUnicode / Identity-H), а не максимальный числовой
+ * ключ (ревью 474 №4: код 0001 в двухбайтовом codespace больше не распадается
+ * на «�» + символ). Неуверенность (код вне CMap, недекодируемый CMap, не-ASCII
+ * без CMap) — явная: uncertain=true, а не молчаливая ложь.
+ */
+function decodeBytes(bytes: number[], font: FontInfo | null): { text: string; uncertain: boolean } {
+  if (!font || font.cmapFailed) return { text: "", uncertain: true };
+  if (!font.cmap) {
+    // без ToUnicode: ASCII читается как есть; прочее — неизвестно
+    for (const byte of bytes) if (byte < 32 || byte > 126) return { text: "", uncertain: true };
+    return { text: bytes.map((b2) => String.fromCharCode(b2)).join(""), uncertain: false };
   }
-  return out;
+  let out = "";
+  let uncertain = false;
+  const step = font.codeBytes;
+  for (let i = 0; i < bytes.length; i += step) {
+    if (step === 2 && i + 1 >= bytes.length) {
+      // нечётный хвост двухбайтовой последовательности
+      uncertain = true;
+      break;
+    }
+    const code = step === 2 ? (bytes[i]! << 8) | bytes[i + 1]! : bytes[i]!;
+    const mapped = font.cmap.get(code);
+    if (mapped !== undefined) {
+      out += mapped;
+      continue;
+    }
+    if (step === 1 && bytes[i]! >= 32 && bytes[i]! < 127) {
+      out += String.fromCharCode(bytes[i]!);
+      continue;
+    }
+    out += "\uFFFD";
+    uncertain = true;
+  }
+  return { text: out, uncertain };
 }
 
-function pageFonts(pageDict: string, objs: Map<number, PdfObj>): Map<string, FontInfo> {
+function pageFonts(pageDict: string, objs: Map<number, PdfObj>, cache: Map<number, FontInfo>, b: ParseBudget): Map<string, FontInfo> {
   const fonts = new Map<string, FontInfo>();
   const resourcesKey = pageDict.search(/\/Resources\b/);
   if (resourcesKey === -1) return fonts;
@@ -299,46 +454,56 @@ function pageFonts(pageDict: string, objs: Map<number, PdfObj>): Map<string, Fon
   const entryRe = /\/(\w+)\s+(\d+)\s+0\s+R\b|\/(\w+)\s*(<<)/g;
   let m: RegExpExecArray | null;
   while ((m = entryRe.exec(fontBlock)) !== null) {
-    if (m[1]) fonts.set(m[1], fontInfo(Number(m[2]), objs));
+    if (m[1]) fonts.set(m[1], fontInfo(Number(m[2]), objs, cache, b));
     else if (m[3]) {
       const start = fontBlock.indexOf("<<", m.index);
       const end = dictEnd(fontBlock, start);
       if (end !== -1) {
         const inline = fontBlock.slice(start, end + 2);
         const base = inline.match(/\/BaseFont\s*\/([^\s/>]+)/)?.[1] ?? "?";
-        fonts.set(m[3], { base, cmap: null, twoByte: false });
+        fonts.set(m[3], emptyFont(base, /Identity-[HV]/.test(base) ? 2 : 1));
       }
     }
   }
   return fonts;
 }
 
-function pageContentNums(pageDict: string, objs: Map<number, PdfObj>): Buffer[] {
+/** Потоки содержимого страницы; недекодируемые помечаются (не читаются как текст). */
+function pageContentNums(pageDict: string, objs: Map<number, PdfObj>, b: ParseBudget): StreamData[] {
   const key = pageDict.search(/\/Contents\b/);
   if (key === -1) return [];
   const rest = pageDict.slice(key);
   const ref = rest.match(/\/Contents\s+(\d+)\s+0\s+R\b/);
   if (ref) {
     const obj = objs.get(Number(ref[1]));
-    return obj?.stream ? [streamBuf(obj)] : [];
+    return obj?.stream ? [streamBuf(obj, b)] : [];
   }
   const arr = rest.match(/\/Contents\s*\[([^\]]*)\]/);
   if (!arr) return [];
-  const out: Buffer[] = [];
+  const out: StreamData[] = [];
   for (const num of objectRefs(arr[1]!)) {
     const obj = objs.get(num);
-    if (obj?.stream) out.push(streamBuf(obj));
+    if (obj?.stream) out.push(streamBuf(obj, b));
   }
   return out;
 }
 
 /**
  * Извлечь текст страниц. Бросает McpError("INVALID_ARGUMENT"), если это не PDF
- * (нет заголовка) или страницы не найдены (файл повреждён/усечён).
+ * (нет заголовка), страницы не найдены (файл повреждён/усечён) или превышен
+ * бюджет разбора (объём потоков/текста/CMap, дедлайн). Недекодируемые потоки и
+ * показы текста НЕ бросают: страница получает decode_errors > 0 — вызывающая
+ * сторона честно показывает unknown (ревью 474 №1, №4).
  */
-export function extractPdfText(buf: Buffer): PdfText {
-  if (buf.length > MAX_PDF_BYTES) {
-    throw new McpError("INVALID_ARGUMENT", `PDF слишком большой (${buf.length} байт, лимит ${MAX_PDF_BYTES})`);
+export function extractPdfText(buf: Buffer, limits: PdfParseLimits = {}): PdfText {
+  const b: ParseBudget = {
+    limits: { ...DEFAULT_LIMITS, ...limits },
+    totalStreamBytes: 0,
+    textChars: 0,
+    deadline: Date.now() + (limits.deadlineMs ?? DEFAULT_LIMITS.deadlineMs),
+  };
+  if (buf.length > b.limits.maxFileBytes) {
+    throw new McpError("INVALID_ARGUMENT", `PDF слишком большой (${buf.length} байт, лимит ${b.limits.maxFileBytes})`);
   }
   const head = buf.subarray(0, 1024).toString("latin1");
   const version = head.match(/%PDF-(\d+\.\d+)/)?.[1] ?? null;
@@ -346,28 +511,41 @@ export function extractPdfText(buf: Buffer): PdfText {
     throw new McpError("INVALID_ARGUMENT", "файл не является PDF: нет заголовка %PDF-");
   }
   const s = buf.toString("latin1");
-  const objs = parseObjects(s, buf);
-  const pageNums = collectPageNums(objs);
+  const objs = parseObjects(s, buf, b);
+  const pageNums = collectPageNums(objs, b);
   if (pageNums.length === 0) {
     throw new McpError("INVALID_ARGUMENT", "файл не читается как PDF: страницы не найдены (файл повреждён, усечён или это не PDF)");
   }
+  const fontCache = new Map<number, FontInfo>();
   const pages: PdfPageText[] = [];
   for (const [i, num] of pageNums.entries()) {
+    tick(b);
     const obj = objs.get(num)!;
     const media = obj.dict.match(/\/MediaBox\s*\[\s*([^\]]*?)\s*\]/)?.[1];
     const mediaBox = media
       ? (media.split(/\s+/).slice(0, 4).map(Number) as [number, number, number, number])
       : null;
-    const fonts = pageFonts(obj.dict, objs);
+    const fonts = pageFonts(obj.dict, objs, fontCache, b);
     const pieces: string[] = [];
+    let decodeErrors = 0;
     const fontsUsed = new Set<string>();
-    for (const content of pageContentNums(obj.dict, objs)) {
-      const data = content.toString("latin1");
+    for (const content of pageContentNums(obj.dict, objs, b)) {
+      if (!content.ok) {
+        // недекодируемый поток: сырые байты НЕ читаются как текст (ревью 474 №1)
+        decodeErrors++;
+        continue;
+      }
+      const data = content.data.toString("latin1");
       let current: FontInfo | null = null;
       const tok = CONTENT_TOK;
       tok.lastIndex = 0;
       let t: RegExpExecArray | null;
+      let sinceTick = 0;
       while ((t = tok.exec(data)) !== null) {
+        if (++sinceTick >= 1024) {
+          tick(b);
+          sinceTick = 0;
+        }
         if (t[1]) {
           current = fonts.get(t[1]) ?? null;
           if (current) fontsUsed.add(current.base);
@@ -375,14 +553,31 @@ export function extractPdfText(buf: Buffer): PdfText {
         }
         const bytes = t[2] !== undefined ? literalBytes(t[2]) : t[4] !== undefined ? hexBytes(t[4]) : null;
         if (bytes === null) {
-          // TJ-массив: склеить литеральные строки массива
-          const joined = [...t[5]!.matchAll(/\(((?:[^()\\]|\\.)*)\)/g)].map((x) => x[1]!).join("");
-          if (joined === "") continue;
-          pieces.push(decodeBytes(literalBytes(joined), current));
+          // TJ-массив: элементы — литеральные И hex-строки — в порядке следования
+          // (ревью 474 №4: hex-показ внутри массива больше не пропускается)
+          const arrBytes: number[] = [];
+          let sawString = false;
+          for (const el of t[5]!.matchAll(/\(((?:[^()\\]|\\.)*)\)|<([0-9A-Fa-f\s]*)>/g)) {
+            sawString = true;
+            if (el[1] !== undefined) arrBytes.push(...literalBytes(el[1]));
+            else arrBytes.push(...hexBytes(el[2]!));
+          }
+          if (!sawString) continue;
+          const dec = decodeBytes(arrBytes, current);
+          if (dec.text !== "") {
+            addText(b, dec.text.length);
+            pieces.push(dec.text);
+          }
+          if (dec.uncertain) decodeErrors++;
           continue;
         }
         if (bytes.length === 0) continue;
-        pieces.push(decodeBytes(bytes, current));
+        const dec = decodeBytes(bytes, current);
+        if (dec.text !== "") {
+          addText(b, dec.text.length);
+          pieces.push(dec.text);
+        }
+        if (dec.uncertain) decodeErrors++;
       }
     }
     pages.push({
@@ -390,6 +585,7 @@ export function extractPdfText(buf: Buffer): PdfText {
       media_box: mediaBox && mediaBox.every((n) => Number.isFinite(n)) ? mediaBox : null,
       pieces,
       fonts_used: [...fontsUsed],
+      decode_errors: decodeErrors,
     });
   }
   return { version, pages };

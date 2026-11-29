@@ -18,6 +18,18 @@
 // Всё, что определено по тексту PDF, проверяется по тексту: если заголовок или
 // штамп отрисованы кривыми (у листа «Исходный план» remplanner заголовок —
 // кривые), текстовая проверка честно возвращает unknown, а не ложный verdict.
+//
+// Ревью 474:
+//   №5 — ключ листа сохраняется при сопоставлении (без повторного поиска по
+//        первому префиксу), точное совпадение заголовка приоритетнее
+//        префиксного, префиксные страницы не приписываются листу, у которого
+//        уже есть точная страница; неоднозначность → unknown;
+//   №6 — уверенность хранится по странице: conflict «листа нет» только когда
+//        состав ВСЕХ страниц известен (у каждой есть полный текст без ошибок
+//        декодирования); иначе unknown;
+//   №7 — pass по размерам только при контексте (несколько числовых подписей
+//        или высотная отметка H=), одиночное число/год — unknown; легенда с
+//        отрицанием («условные обозначения отсутствуют») — не pass.
 import type { CompactModel } from "../model/compact.ts";
 import { sheetChecklist } from "./checklist.ts";
 import { SHEET_TITLE_ALIASES } from "./sheets.ts";
@@ -33,23 +45,42 @@ function norm(s: string): string {
 
 const SHEET_NUMBER_RE = /^лист\s+(\d+)$/;
 const COVER_RE = /^альбом(\s|$)/;
+/** Легенда: «условные обозначения» / «обозначения отделки» (текст уже нормализован). */
 const LEGEND_RE = /условные обозначения|обозначения отделки/;
-/** Страница без штампа, но с размерными подписями — кандидат в «Исходный план». */
-const DIM_TEXT_RE = /^(?:H\s*=)?\s*\d{2,}(?:[.,]\d+)?$/i;
+/** Легенда с отрицанием — упоминание отсутствия легенды, не сама легенда (ревью 474 №7).
+ * \b и \w в JS не работают с кириллицей — только литеральные альтернативы. */
+const LEGEND_NEGATION_RE = /отсутств|не привод|не выполн|не найден/;
+/** Кандидат в размерные подписи: числовой кусок, как «310» / «H=310». */
+const DIM_TEXT_RE = /^(?:[hs]\s*=)?\s*\d{2,}(?:[.,]\d+)?$/i;
+/** Одиночное 4-значное число в диапазоне годов — назначение не различается по тексту (ревью 474 №7). */
+const YEAR_RE = /^(?:[hs]\s*=\s*)?(19|20)\d{2}$/i;
+/** Явно размерный контекст: высотная отметка «H=270». */
+const H_DIM_RE = /^[hs]\s*=\s*\d/i;
 
 type PageMatch = {
   page: PdfPageText;
   kind: "sheet" | "cover" | "unknown";
   /** Кусок-заголовок, по которому страница отнесена к листу. */
   titlePiece: string | null;
+  /** Выбранный лист (сохранённый ключ, ревью 474 №5) или null. */
+  row: SheetRow | null;
   sheetNumber: number | null;
 };
 
+/**
+ * Сопоставить страницы с листами. Приоритет: точное совпадение куска с
+ * названием листа; затем самый длинный префикс с границей слова. Два разных
+ * листа с одинаковым счётом — неоднозначность → страница остаётся
+ * неопределённой (unknown), а не приписана первому попавшемуся листу
+ * (ревью 474 №5). Префиксные совпадения не приписываются листу, у которого
+ * уже есть точная страница на другой странице файла: упоминание листа в
+ * примечании — не заголовок.
+ */
 function matchPages(pdf: PdfText, titles: Array<[string, SheetRow]>): PageMatch[] {
-  return pdf.pages.map((page) => {
+  const exactRows = new Set<SheetRow>();
+  // первый проход: точные совпадения
+  const pre = pdf.pages.map((page) => {
     let sheetNumber: number | null = null;
-    let titlePiece: string | null = null;
-    let bestLen = 0;
     let isCover = false;
     for (const piece of page.pieces) {
       const n = norm(piece);
@@ -60,17 +91,59 @@ function matchPages(pdf: PdfText, titles: Array<[string, SheetRow]>): PageMatch[
         continue;
       }
       if (COVER_RE.test(n)) isCover = true;
-      for (const [normTitle] of titles) {
-        if (n === normTitle || n.startsWith(normTitle + " ") || n.startsWith(normTitle + ".") || n.startsWith(normTitle + " (")) {
-          if (normTitle.length > bestLen) {
-            bestLen = normTitle.length;
-            titlePiece = piece;
-          }
+      for (const [normTitle, row] of titles) {
+        if (n === normTitle) exactRows.add(row);
+      }
+    }
+    return { page, sheetNumber, isCover };
+  });
+  return pre.map(({ page, sheetNumber, isCover }) => {    // точное совпадение на ЭТОЙ странице
+    const exactHere = new Map<SheetRow, string>();
+    const prefixHere = new Map<SheetRow, string>();
+    for (const piece of page.pieces) {
+      const n = norm(piece);
+      if (n === "") continue;
+      for (const [normTitle, row] of titles) {
+        if (n === normTitle) {
+          if (!exactHere.has(row) || normTitle.length > norm(exactHere.get(row)!).length) exactHere.set(row, piece);
+        } else if (
+          (n.startsWith(normTitle + " ") || n.startsWith(normTitle + ".") || n.startsWith(normTitle + " (")) &&
+          !exactRows.has(row)
+        ) {
+          const prev = prefixHere.get(row);
+          if (prev === undefined || normTitle.length > norm(prev).length) prefixHere.set(row, piece);
         }
       }
     }
-    const kind = titlePiece !== null ? "sheet" : isCover && sheetNumber === null ? "cover" : sheetNumber !== null ? "sheet" : "unknown";
-    return { page, kind, titlePiece, sheetNumber } as PageMatch;
+    if (exactHere.size === 1) {
+      const [row, piece] = [...exactHere.entries()][0]!;
+      return { page, kind: "sheet", titlePiece: piece, row, sheetNumber } as PageMatch;
+    }
+    if (exactHere.size > 1) {
+      // два разных листа точным совпадением на одной странице — неоднозначно
+      return { page, kind: "unknown", titlePiece: null, row: null, sheetNumber } as PageMatch;
+    }
+    // префиксные: самый длинный; ничья разных листов — неоднозначность
+    let bestLen = 0;
+    let best: SheetRow | null = null;
+    let bestPiece: string | null = null;
+    let tie = false;
+    for (const [row, piece] of prefixHere) {
+      const len = norm(piece).length;
+      if (len > bestLen) {
+        bestLen = len;
+        best = row;
+        bestPiece = piece;
+        tie = false;
+      } else if (len === bestLen && best !== null && best !== row) {
+        tie = true;
+      }
+    }
+    if (best !== null && !tie && bestPiece !== null) {
+      return { page, kind: "sheet", titlePiece: bestPiece, row: best, sheetNumber } as PageMatch;
+    }
+    const kind = isCover && sheetNumber === null ? "cover" : sheetNumber !== null ? "sheet" : "unknown";
+    return { page, kind, titlePiece: null, row: null, sheetNumber } as PageMatch;
   });
 }
 
@@ -78,9 +151,41 @@ function pageText(page: PdfPageText): string {
   return norm(page.pieces.join("\n"));
 }
 
-/** Есть ли на странице размерные подписи (числовые куски, как «310» / «H=310»). */
-function hasDimensionText(page: PdfPageText): boolean {
-  return page.pieces.some((p) => DIM_TEXT_RE.test(p.trim()) && /\d{2,}/.test(p));
+/** Кандидаты в размерные подписи: любые одиночные числовые куски (включая годы). */
+function numericPieces(page: PdfPageText): string[] {
+  return page.pieces.map((p) => p.trim()).filter((p) => /\d{2,}/.test(p) && DIM_TEXT_RE.test(p));
+}
+
+/** Числовые куски-кандидаты в размерные подписи (без годов — назначение unclear). */
+function dimensionPieces(page: PdfPageText): string[] {
+  return numericPieces(page).filter((p) => !YEAR_RE.test(p));
+}
+
+/**
+ * Контекст размерной линии (ревью 474 №7): pass по размерам требует либо
+ * НЕСКОЛЬКИХ числовых подписей (размерная сеть), либо явной высотной отметки
+ * «H=…». Одиночное число (например, год «2026») контекста не даёт — unknown.
+ */
+function hasDimensionContext(page: PdfPageText): boolean {
+  if (dimensionPieces(page).length >= 2) return true;
+  return page.pieces.some((p) => H_DIM_RE.test(p.trim()) && /\d/.test(p));
+}
+
+/** Куски-легенды страницы: найденные и с отрицанием (ревью 474 №7). */
+function legendPieces(page: PdfPageText): { found: string[]; negated: string[] } {
+  const found: string[] = [];
+  const negated: string[] = [];
+  for (const piece of page.pieces) {
+    const n = norm(piece);
+    if (!LEGEND_RE.test(n)) continue;
+    (LEGEND_NEGATION_RE.test(n) ? negated : found).push(piece);
+  }
+  return { found, negated };
+}
+
+/** Страница с полным достоверным текстом: состав альбома по ней известен. */
+function pageFullyReadable(p: PdfPageText): boolean {
+  return p.pieces.length > 0 && p.decode_errors === 0;
 }
 
 /**
@@ -98,27 +203,21 @@ export function checkAlbum(pdf: PdfText, cm: CompactModel, file: FileRevisionBas
   });
   const matches = matchPages(pdf, titles);
 
-  // страницы к строкам листов
+  // страницы к строкам листов: ключ уже сохранён сопоставлением (ревью 474 №5),
+  // повторный поиск по первому префиксу не выполняется
   for (const m of matches) {
-    if (m.kind === "cover" || m.kind === "unknown") continue;
-    const n = m.titlePiece !== null ? norm(m.titlePiece) : null;
-    // лист с номером штампа, но без узнаваемого заголовка, остаётся неназначенным
-    const row = n !== null
-      ? titles.find(([t]) => t === n || n.startsWith(t + " ") || n.startsWith(t + ".") || n.startsWith(t + " ("))?.[1]
-      : undefined;
-    if (row) {
-      row.present = true;
-      row.pages.push(m.page.page);
-    }
+    if (m.row === null) continue;
+    m.row.present = true;
+    m.row.pages.push(m.page.page);
   }
 
   // лист «Исходный план»: заголовок в альбоме remplanner отрисован кривыми.
-  // Страница без штампа и заголовка, но с размерными подписями, — кандидат:
-  // честный unknown с фактом, не pass.
+  // Страница без штампа и заголовка, но с контекстом размерных подписей, —
+  // кандидат: честный unknown с фактом, не pass.
   const sheetA = rows.find((r) => r.key === "a");
   if (sheetA && sheetA.present !== true) {
     const candidate = matches.find(
-      (m) => m.kind === "unknown" && m.page.pieces.length > 0 && hasDimensionText(m.page) && m.sheetNumber === null,
+      (m) => m.kind === "unknown" && m.page.pieces.length > 0 && hasDimensionContext(m.page) && m.sheetNumber === null,
     );
     if (candidate) {
       sheetA.present = null;
@@ -126,19 +225,14 @@ export function checkAlbum(pdf: PdfText, cm: CompactModel, file: FileRevisionBas
     }
   }
 
-  // страницы, не отнесённые ни к одному листу: если текст файла не извлекается
-  // вовсе — состав неизвестен (unknown), а не «листов нет» (conflict);
-  // иначе страница просто не найдена. Строки с кандидатом (present=null при
-  // найденной странице-кандидате) остаются unknown.
-  const readable = pdf.pages.some((p) => p.pieces.length > 0);
+  // состав альбома известен, только если у КАЖДОЙ страницы полный текст без
+  // ошибок декодирования (ревью 474 №6): иначе отсутствие листа утверждать нельзя
+  const incompletePages = pdf.pages.filter((p) => !pageFullyReadable(p));
+  const compositionKnown = pdf.pages.length > 0 && incompletePages.length === 0;
+  const incompleteList = incompletePages.map((p) => p.page).join(", ");
   for (const row of rows) {
-    if (row.present !== null || row.pages.length > 0) continue;
-    if (!readable) {
-      row.status = "unknown";
-      row.explanation = `Текст PDF не извлекается ни с одной страницы — состав листов по заголовкам определить нельзя. ${row.basis}.`;
-      continue;
-    }
-    row.present = false;
+    if (row.present === true || row.pages.length > 0) continue;
+    if (compositionKnown) row.present = false;
   }
 
   const modelBasis: Record<string, number> = {
@@ -172,12 +266,15 @@ export function checkAlbum(pdf: PdfText, cm: CompactModel, file: FileRevisionBas
     if (row.present === true) {
       row.status = "pass";
       row.explanation = `Нужен и есть: стр. ${row.pages.join(", ")}. ${row.basis}.`;
-    } else if (row.present === null) {
-      row.status = "unknown";
-      row.explanation = `Нужен (${row.basis}), но заголовок листа в тексте PDF не найден, а страница без заголовка есть (стр. ${row.pages.join(", ") || "—"}). Отнести страницу к листу визуально: в старых альбомах remplanner заголовок/штамп могли быть отрисованы кривыми.`;
-    } else {
+    } else if (row.present === false) {
       row.status = "conflict";
-      row.explanation = `Нужен и нет: заголовок листа в тексте PDF не найден. ${row.basis}.`;
+      row.explanation = `Нужен и нет: заголовок листа в тексте PDF не найден, состав всех страниц файла известен. ${row.basis}.`;
+    } else if (row.pages.length > 0) {
+      row.status = "unknown";
+      row.explanation = `Нужен (${row.basis}), но заголовок листа в тексте PDF не найден, а страница без заголовка есть (стр. ${row.pages.join(", ")}). Отнести страницу к листу визуально: в старых альбомах remplanner заголовок/штамп могли быть отрисованы кривыми.`;
+    } else {
+      row.status = "unknown";
+      row.explanation = `Нужен (${row.basis}), но состав страниц файла известен не полностью (стр. ${incompleteList} — текст не извлечён или декодирован с ошибками). Отсутствие листа утверждать нельзя — сверить визуально.`;
     }
   }
 
@@ -209,6 +306,16 @@ export function checkAlbum(pdf: PdfText, cm: CompactModel, file: FileRevisionBas
         explanation: "Текст страницы не извлечён: вся графика могла быть отрисована кривыми. Наличие штампа проверить визуально.",
         needs: ["сверить наличие штампа и номера листа визуально"],
       });
+    } else if (m.page.decode_errors > 0) {
+      // уверенность по странице (ревью 474 №6): частично читаемый текст не
+      // доказывает отсутствие штампа
+      attributes.push({
+        page: m.page.page, sheet: sheetTitleOf(m), check: "Штамп/номер листа", status: "unknown",
+        fact: `текст страницы читается частично (показов с ошибками декодирования: ${m.page.decode_errors})`,
+        criterion: "в тексте страницы есть штамп «Лист N»",
+        explanation: "Текст страницы декодирован с ошибками (недекодируемый поток, коды вне ToUnicode): штампа в извлечённом тексте нет, но отсутствие утверждать нельзя. Проверить визуально.",
+        needs: ["сверить наличие штампа и номера листа визуально"],
+      });
     } else {
       attributes.push({
         page: m.page.page, sheet: sheetTitleOf(m), check: "Штамп/номер листа", status: "conflict",
@@ -223,14 +330,30 @@ export function checkAlbum(pdf: PdfText, cm: CompactModel, file: FileRevisionBas
   for (const row of rows) {
     if (row.applicable !== "yes" || row.present !== true) continue;
     const pages = row.pages.map((n) => pdf.pages[n - 1]!).filter(Boolean);
-    const withLegend = pages.filter((p) => LEGEND_RE.test(pageText(p)));
-    if (withLegend.length > 0) {
+    const found: string[] = [];
+    const negated: string[] = [];
+    for (const p of pages) {
+      const lp = legendPieces(p);
+      found.push(...lp.found);
+      negated.push(...lp.negated);
+    }
+    if (found.length > 0) {
+      const legendPages = pages.filter((p) => legendPieces(p).found.length > 0).map((p) => p.page);
       attributes.push({
         page: null, sheet: row.title, check: "Легенда (условные обозначения)", status: "pass",
-        fact: `стр. ${withLegend.map((p) => p.page).join(", ")}`,
+        fact: `стр. ${legendPages.join(", ")}`,
         criterion: "на листе есть легенда, если в модели есть сущности листа",
         explanation: `Легенда найдена в тексте страницы.`,
         needs: [],
+      });
+    } else if (negated.length > 0) {
+      // «Условные обозначения отсутствуют» — не легенда (ревью 474 №7)
+      attributes.push({
+        page: null, sheet: row.title, check: "Легенда (условные обозначения)", status: "unknown",
+        fact: `в тексте страниц есть отрицание: «${negated[0]}»`,
+        criterion: "на листе есть легенда, если в модели есть сущности листа",
+        explanation: `В тексте страниц ${row.pages.join(", ")} написано, что условных обозначений нет, самой легенды не найдено. Сущности вида листа в модели есть (${row.basis}).`,
+        needs: ["сверить легенду листа визуально; при необходимости дополнить легенду вручную"],
       });
     } else {
       attributes.push({
@@ -249,12 +372,12 @@ export function checkAlbum(pdf: PdfText, cm: CompactModel, file: FileRevisionBas
     if (!row || row.pages.length === 0 || row.applicable === "no") continue;
     for (const pageNum of row.pages) {
       const page = pdf.pages[pageNum - 1]!;
-      if (hasDimensionText(page)) {
+      if (hasDimensionContext(page)) {
         attributes.push({
           page: pageNum, sheet: row.title, check: "Размерные подписи на плане", status: "pass",
-          fact: "числовые размерные подписи есть в тексте страницы",
+          fact: `числовые размерные подписи есть в тексте страницы (${numericPieces(page).length || "высотные отметки"})`,
           criterion: "на плане обмера/монтажа есть размеры",
-          explanation: "Числовые размерные подписи найдены в тексте страницы.",
+          explanation: "Найден контекст размерных подписей: несколько числовых надписей или высотная отметка «H=…».",
           needs: [],
         });
       } else if (page.pieces.length === 0) {
@@ -262,6 +385,24 @@ export function checkAlbum(pdf: PdfText, cm: CompactModel, file: FileRevisionBas
           page: pageNum, sheet: row.title, check: "Размерные подписи на плане", status: "unknown",
           fact: "текст страницы не извлечён", criterion: "на плане обмера/монтажа есть размеры",
           explanation: "Текст страницы не извлечён; размеры могли быть отрисованы кривыми. Проверить визуально.",
+          needs: ["сверить наличие размеров на плане визуально"],
+        });
+      } else if (page.decode_errors > 0) {
+        attributes.push({
+          page: pageNum, sheet: row.title, check: "Размерные подписи на плане", status: "unknown",
+          fact: `текст страницы читается частично (показов с ошибками декодирования: ${page.decode_errors})`,
+          criterion: "на плане обмера/монтажа есть размеры",
+          explanation: "Текст страницы декодирован с ошибками: размерные подписи в извлечённом тексте не найдены, но отсутствие утверждать нельзя. Проверить визуально.",
+          needs: ["сверить наличие размеров на плане визуально"],
+        });
+      } else if (numericPieces(page).length >= 1) {
+        // назначение единственной числовой надписи (например, год «2026»)
+        // по тексту не различается (ревью 474 №7)
+        attributes.push({
+          page: pageNum, sheet: row.title, check: "Размерные подписи на плане", status: "unknown",
+          fact: `единственная числовая надпись «${numericPieces(page)[0]}» — контекста размерной линии нет`,
+          criterion: "на плане обмера/монтажа есть размеры",
+          explanation: "В тексте страницы одно число без контекста размерной линии или высотной отметки: по извлечённому тексту назначение надписи не различается. Проверить визуально.",
           needs: ["сверить наличие размеров на плане визуально"],
         });
       } else {

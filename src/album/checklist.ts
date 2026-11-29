@@ -2,9 +2,12 @@
 //
 // Применимость строится по компактной модели (compactModel, мм): есть ли в
 // модели сущности соответствующего вида. Это словарь имён каталога и счётчики
-// коллекций, а не норма: нераспознанные имена предметов считаются мебелью
-// (лист «Мебель» показывает мебель и технику каталога), а применимость, которую
-// компактная модель показать не может (отделка стен), — «unknown», не догадка.
+// коллекций, а не норма. Ревью 474 №8: принадлежность предмета листу берётся
+// из явных коллекций и словаря имён; предмет с НЕизвестным именем не считается
+// мебелью по умолчанию — при таких предметах применимость листа «Мебель» —
+// unknown, а не догадка. Вентиляционные приборы (например, ventilation_hole,
+// docs/remplanner-features.md) относятся к листу «Вентиляция» даже без трасс;
+// подстрока «vent» больше не приписывает их кондиционерам.
 import type { CompactItem, CompactModel } from "../model/compact.ts";
 import { PRINTER_SHEETS, SHEET_TITLE_ALIASES } from "./sheets.ts";
 import type { SheetApplicability, SheetRow } from "./types.ts";
@@ -17,10 +20,18 @@ const RE = {
   waterpoint: /waterspot|water_column|drainage_column|ceiling_water|water_filter|water_heater|manifold|collector/,
   electricPoint: /socket|switch|thermostat|thermo_socket|dimmer/,
   lamp: /lamp|chandelier|sconce|spotlight|_spot\b|pendant|candelabra|ceiling_light|wall_light|led_lamp/,
-  climate: /conditioner|air_curtain|breather|recuperator|_fan\b|fan$|vent/,
+  // «vent» убран (ревью 474 №8): вентиляционные приборы — отдельная группа,
+  // подстрока vent приписывала ventilation_hole листу «Кондиционеры»
+  climate: /conditioner|air_curtain|breather|recuperator|_fan\b|fan$/,
+  // приборы вентиляции по имени каталога (ventilation_hole и вентиляционные решётки)
+  ventilation: /ventilation/,
   shield: /shield/,
   security: /security|alarm|camera|leak_sensor|motion_sensor|_gsm\b/,
   gas: /gas_/,
+  // мебель/техника каталога — известные имена; неизвестные имена НЕ мебель
+  // (ревью 474 №8), они дают unknown, а не счётчик мебели по умолчанию
+  furniture:
+    /table|chair|stool|sofa|couch|armchair|bed_|_bed\b|wardrobe|cabinet|dresser|sideboard|shelf|shelving|rack|desk|refrigerator|fridge|freezer|oven|stove|cooktop|hood|dishwasher|washing_machine|dryer|microwave|fireplace|carpet|curtain|blinds|mirror|ladder|stair/,
 } as const;
 
 const DEMOUNTABLE = /radiator_old|electric_shield_old|water$|water_column_/;
@@ -47,9 +58,13 @@ function builtinSheets(cm: CompactModel): Expectation[] {
   const lamps = countItems(cm, RE.lamp, { skipDemount: true });
   const lightLines = cm.led_strips.length + cm.stripes_light.length + cm.line_strips.length;
   const climateItems = countItems(cm, RE.climate, { skipDemount: true });
+  const ventAppliances = countItems(cm, RE.ventilation, { skipDemount: true });
   const shieldItems = countItems(cm, RE.shield, { skipDemount: true });
   const securityItems = countItems(cm, RE.security, { skipDemount: true });
-  const furniture = cm.items.filter(
+  // мебель — только предметы с ИЗВЕСТНЫМИ именами (ревью 474 №8); предмет вне
+  // служебных и инженерных групп с незнакомым именем — «неизвестный предмет»
+  const furnitureItems = countItems(cm, RE.furniture, { skipDemount: true });
+  const unknownItems = cm.items.filter(
     (it) =>
       !it.demount &&
       !DEMOUNTABLE.test(it.name.toLowerCase()) &&
@@ -100,8 +115,12 @@ function builtinSheets(cm: CompactModel): Expectation[] {
     },
     {
       key: "furniture", title: title("furniture"),
-      applicable: furniture > 0 ? yes() : no(),
-      basis: `предметы мебели/техники: ${furniture} (имена не из служебных и инженерных групп)`,
+      applicable: furnitureItems > 0 ? yes() : unknownItems > 0 ? "unknown" : no(),
+      basis: furnitureItems > 0
+        ? `предметы мебели/техники: ${furnitureItems}${unknownItems > 0 ? `, предметы не из известных групп: ${unknownItems}` : ""}`
+        : unknownItems > 0
+          ? `предметы не из известных групп: ${unknownItems} (принадлежность листу по имени не определяется)`
+          : "предметы мебели/техники: 0",
     },
     {
       key: "santeh", title: title("santeh"),
@@ -153,9 +172,11 @@ function builtinSheets(cm: CompactModel): Expectation[] {
       basis: `предметы безопасности: ${securityItems}`,
     },
     {
+      // ревью 474 №8: прибор вентиляции (ventilation_hole) относится к листу
+      // «Вентиляция» и без трасс — известная принадлежность прибора к листу
       key: "ventilation", title: title("ventilation"),
-      applicable: cm.pipes_ventilation.length > 0 ? yes() : no(),
-      basis: `трубы вентиляции: ${cm.pipes_ventilation.length}`,
+      applicable: cm.pipes_ventilation.length > 0 || ventAppliances > 0 ? yes() : no(),
+      basis: `трубы вентиляции: ${cm.pipes_ventilation.length}, приборы вентиляции: ${ventAppliances}`,
     },
     {
       key: "cables", title: title("cables"),
