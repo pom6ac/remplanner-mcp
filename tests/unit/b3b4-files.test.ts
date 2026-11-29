@@ -22,6 +22,7 @@ import { readCredentials } from "../../src/credentials.ts";
 import { readPlanFile, MAX_PLAN_FILE_BYTES } from "../../src/server/tools-projects.ts";
 import { Workspace, type WorkspaceDeps, type EditorLike } from "../../src/workspace.ts";
 import { BACKUPS_DIR, HOME_DIR } from "../../src/config.ts";
+import { freshHome } from "./helpers/fresh-home.ts";
 import { McpError } from "../../src/errors.ts";
 
 const ROOT = mkdtempSync(join(tmpdir(), "b3b4-files-"));
@@ -364,9 +365,11 @@ test("writeBackup: BACKUPS_DIR-symlink → отказ, права цели сс�
   const outside = join(ROOT, "outside-backups");
   mkdirSync(outside, { recursive: true, mode: 0o755 });
   assert.equal(mode(outside), 0o755);
-  rmSync(BACKUPS_DIR, { recursive: true, force: true });
-  symlinkSync(outside, BACKUPS_DIR);
+  // этап 481: свой временный HOME — общий BACKUPS_DIR не очищается рекурсивно
+  const home = freshHome();
   try {
+    rmSync(BACKUPS_DIR, { recursive: true, force: true });
+    symlinkSync(outside, BACKUPS_DIR);
     const ws = new Workspace(mockDeps());
     await ws.open("123", "1");
     assert.throws(() => (ws as unknown as { writeBackup(): string }).writeBackup(), (e: McpError) => {
@@ -379,6 +382,7 @@ test("writeBackup: BACKUPS_DIR-symlink → отказ, права цели сс�
   } finally {
     rmSync(BACKUPS_DIR, { force: true });
     mkdirSync(BACKUPS_DIR, { recursive: true, mode: 0o700 });
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

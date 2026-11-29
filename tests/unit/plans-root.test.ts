@@ -16,6 +16,7 @@ import { ServerContext } from "../../src/server/context.ts";
 import { assertDirStillInside, fsCheckCalls, readPlanFile, resolvePlanPath } from "../../src/server/tools-projects.ts";
 import { fsWriteCalls } from "../../src/fs-safe.ts";
 import { HOME_DIR, PLANS_DIR } from "../../src/config.ts";
+import { freshHome } from "./helpers/fresh-home.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const FIXTURE = join(ROOT, "tests/fixtures/anon-rect-4000x3000.json");
@@ -226,12 +227,19 @@ test("plans-root: resolvePlanPath — несуществующий хвост н
 });
 
 test("plans-root: resolvePlanPath сам корень plans создаёт с 0700 при первом использовании", () => {
-  rmSync(PLANS_DIR, { recursive: true, force: true });
-  assert.ok(!existsSync(PLANS_DIR));
-  mkdirSync(HOME_DIR, { recursive: true });
-  resolvePlanPath("boot.plan");
-  assert.ok(existsSync(PLANS_DIR));
-  assert.equal(mode(PLANS_DIR), 0o700);
+  // этап 481: тест с пересозданием корня работает в СВОЁМ временном HOME —
+  // очистке подлежит только его собственный каталог, не общий корень процесса
+  const home = freshHome();
+  try {
+    rmSync(PLANS_DIR, { recursive: true, force: true });
+    assert.ok(!existsSync(PLANS_DIR));
+    mkdirSync(HOME_DIR, { recursive: true });
+    resolvePlanPath("boot.plan");
+    assert.ok(existsSync(PLANS_DIR));
+    assert.equal(mode(PLANS_DIR), 0o700);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 // ---------- ревью 214: major №1 и minor №2–№8 ----------
@@ -448,6 +456,8 @@ test("plans-root: подкаталог-ссылка после resolve — expor
 test("plans-root: HOME без записи (0500), plans ещё нет — export даёт INVALID_ARGUMENT «нет доступа», не INTERNAL", async () => {
   const client = await start();
   const prev = mode(HOME_DIR);
+  // этап 481: свой временный HOME — общий PLANS_DIR не очищается
+  const home = freshHome();
   try {
     rmSync(PLANS_DIR, { recursive: true, force: true });
     assert.ok(!existsSync(PLANS_DIR), "plans ещё не создан");
@@ -463,6 +473,7 @@ test("plans-root: HOME без записи (0500), plans ещё нет — expor
   } finally {
     await client.close();
     chmodSync(HOME_DIR, prev);
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

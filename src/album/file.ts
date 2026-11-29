@@ -2,22 +2,28 @@
 // .plan (readPlanFile) — symlink, обычный файл, лимит размера, чтение через
 // дескриптор с O_NOFOLLOW (TOCTOU). Ревизия файла — sha256, размер, mtime.
 //
-// Ревью 474 №3: проверка корня и открытие связаны закреплёнными дескрипторами
-// каталогов. Где платформа даёт openat-эквивалент (/proc/self/fd — Linux),
-// файл открывается пошагово ОТНОСИТЕЛЬНО закреплённого дескриптора корня:
-// подмена любого компонента (в том числе родительского каталога) на ссылку
-// даёт ELOOP/ENOTDIR, а не чтение чужого файла. На прочих платформах (macOS
-// /dev/fd переход по каталогам не поддерживает — проверено пробой 476) —
-// эквивалентная гарантия: повторный обход компонентов через lstat
-// непосредственно перед открытием (symlink в ЛЮБОМ компоненте — отказ),
-// закреплённый дескриптор родительского каталога и сверка (dev, ino)
-// открытого файла и каталога с lstat перед открытием: подмена файла или
-// родителя между проверкой и открытием даёт расхождение inode, а не чтение
-// снаружи дерева exports. Окно между lstat и open в этом режиме остаётся
-// (открытия идут подряд), подмена фиксируется сверкой inode.
-import { closeSync, fstatSync, lstatSync, openSync, readSync, statSync } from "node:fs";
+// Ревью 474 №3, ревизия 479 (этап 481): проверка корня и открытие связаны
+// закреплёнными дескрипторами каталогов. Где платформа даёт openat-эквивалент
+// (/proc/self/fd — Linux), файл открывается пошагово ОТНОСИТЕЛЬНО закреплённого
+// дескриптора корня: подмена любого компонента (в том числе родительского
+// каталога) на ссылку даёт ELOOP/ENOTDIR, а не чтение чужого файла. На прочих
+// платформах (macOS /dev/fd переход по каталогам не поддерживает — проверено
+// пробой 476) доверенного обхода от fd нет — режим fail-closed (ревью 479 №3):
+// любой признак подмены/исчезновения компонента означает ОТКАЗ чтения, а не
+// пропуск сверки: повторный обход компонентов через lstat непосредственно
+// перед открытием (symlink в ЛЮБОМ компоненте — отказ), закреплённый
+// дескриптор родительского каталога, сверка (dev, ino) открытого файла и
+// каталога с lstat перед открытием, а если хвост исчез между проверками —
+// сравнивать inode не с чем, чтение отклоняется. Окно между lstat и open в
+// этом режиме остаётся (открытия идут подряд), подмена фиксируется сверкой
+// inode.
+//
+// Утечка дескрипторов (ревью 479): каждый fd попадает под защиту finally с
+// момента приобретения — отказ на любом шаге (открытие каталога, файла,
+// сверка inode, чтение) закрывает всё приобретённое к этому моменту. Баланс
+// открытий/закрытий закреплён тестами через точку инъекции albumFileCalls.
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { inspectPath } from "../fs-safe.ts";
 import { McpError } from "../errors.ts";
@@ -28,6 +34,19 @@ export const MAX_ALBUM_BYTES = 50 * 1024 * 1024;
 
 const O_NOFOLLOW = (constants as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0;
 const O_DIRECTORY = (constants as { O_DIRECTORY?: number }).O_DIRECTORY ?? 0;
+
+/**
+ * Точки инъекции для тестов (этап 481: баланс дескрипторов и отказы между
+ * шагами на изолированном слое файловых операций — ревью 479 №3). Продовый код
+ * поле не трогает; по умолчанию — системные функции.
+ */
+export const albumFileCalls = {
+  openSync,
+  closeSync,
+  lstatSync,
+  fstatSync,
+  readSync,
+};
 
 export type AlbumFile = {
   buf: Buffer;
@@ -48,14 +67,17 @@ function procFdAvailable(): boolean {
   }
 }
 
-/** Открыть имя относительно закреплённого дескриптора каталога (openat-эквивалент). */
-function openat(fdDir: number, name: string, dir: boolean): number {
-  const flags = dir ? constants.O_RDONLY | O_NOFOLLOW | O_DIRECTORY : constants.O_RDONLY | O_NOFOLLOW;
-  return openSync(`/proc/self/fd/${fdDir}/${name}`, flags);
-}
-
 type Identity = { dev: number; ino: number };
 const sameId = (a: Identity, b: Identity): boolean => a.dev === b.dev && a.ino === b.ino;
+
+/** Закрыть дескриптор молча (уже закрыт — не ошибка для баланса). */
+function closeQuiet(fd: number): void {
+  try {
+    albumFileCalls.closeSync(fd);
+  } catch {
+    // дескриптор уже закрыт
+  }
+}
 
 /**
  * Прочитать PDF-альбом целиком. Путь уже проверен границей корня
@@ -92,29 +114,47 @@ export function readAlbumFile(p: string, display?: string, opts: AlbumReadOption
   }
   const stFile0 = verifyTail(opts.rootDir ?? dirname(p), tailComps, shown);
 
+  // каждый fd под защитой с момента приобретения (ревью 479: утечка дескрипторов
+  // при отказе чтения): отказ на любом шаге закрывает всё приобретённое
   let fdDir: number | null = null;
-  let fd: number;
-  if (useOpenat) {
-    // openat-обход от закреплённого корня: подмена любого компонента — ELOOP
-    fdDir = openDirChecked(opts.rootDir!, shown);
-    fd = openFromDir(fdDir, tailComps, shown);
-  } else {
-    // эквивалентная гарантия: закрепить родительский каталог и сверить inode
-    // открытого каталога и файла с lstat перед открытием: подмена файла или
-    // родителя между проверкой и открытием даёт расхождение (dev, ino), а не
-    // чтение снаружи дерева exports
-    const dirPath = dirname(p);
-    fdDir = openDirChecked(dirPath, shown);
-    if (!sameId(fstatSync(fdDir), lstatId(dirPath))) {
-      throw new McpError("INVALID_ARGUMENT", `каталог файла подменён во время проверки, чтение отклонено: ${shown}`);
-    }
-    fd = openSync(p, constants.O_RDONLY | O_NOFOLLOW);
-    if (stFile0 !== null && !sameId(fstatSync(fd), stFile0)) {
-      throw new McpError("INVALID_ARGUMENT", `файл подменён во время проверки, чтение отклонено: ${shown}`);
-    }
-  }
+  let fd: number | null = null;
   try {
-    const st = fstatSync(fd);
+    if (useOpenat) {
+      // openat-обход от закреплённого корня: подмена любого компонента — ELOOP
+      fdDir = openDirChecked(opts.rootDir!, shown);
+      fd = openFromDir(fdDir, tailComps, shown);
+    } else {
+      // доверенного обхода от fd нет (macOS) — fail-closed: подмена файла ИЛИ
+      // родителя между проверкой и открытием даёт расхождение (dev, ino), а
+      // исчезновение хвоста после inspectPath — отказ без попытки чтения
+      // (сравнивать inode не с чем — ревью 479 №3)
+      const dirPath = dirname(p);
+      fdDir = openDirChecked(dirPath, shown);
+      if (!sameId(albumFileCalls.fstatSync(fdDir), lstatId(dirPath))) {
+        throw new McpError("INVALID_ARGUMENT", `каталог файла подменён во время проверки, чтение отклонено: ${shown}`);
+      }
+      if (stFile0 === null) {
+        throw new McpError("INVALID_ARGUMENT", `компонент пути исчез во время проверки, чтение отклонено: ${shown}`);
+      }
+      fd = albumFileCalls.openSync(p, constants.O_RDONLY | O_NOFOLLOW);
+      if (!sameId(albumFileCalls.fstatSync(fd), stFile0)) {
+        throw new McpError("INVALID_ARGUMENT", `файл подменён во время проверки, чтение отклонено: ${shown}`);
+      }
+    }
+    return readIntoAlbum(fd, shown);
+  } catch (e) {
+    if (e instanceof McpError) throw e;
+    throw planFileError(e, shown);
+  } finally {
+    if (fd !== null) closeQuiet(fd);
+    if (fdDir !== null) closeQuiet(fdDir);
+  }
+}
+
+/** Чтение открытого файла с гардины обычного файла, лимита размера и ревизии. */
+function readIntoAlbum(fd: number, shown: string): AlbumFile {
+  try {
+    const st = albumFileCalls.fstatSync(fd);
     if (!st.isFile()) {
       throw new McpError("INVALID_ARGUMENT", `путь не является обычным файлом: ${shown}`);
     }
@@ -128,7 +168,7 @@ export function readAlbumFile(p: string, display?: string, opts: AlbumReadOption
     const buf = Buffer.alloc(st.size);
     let read = 0;
     while (read < st.size) {
-      const n = readSync(fd, buf, read, st.size - read, read);
+      const n = albumFileCalls.readSync(fd, buf, read, st.size - read, read);
       if (n <= 0) break;
       read += n;
     }
@@ -146,32 +186,19 @@ export function readAlbumFile(p: string, display?: string, opts: AlbumReadOption
   } catch (e) {
     if (e instanceof McpError) throw e;
     throw planFileError(e, shown);
-  } finally {
-    try {
-      closeSync(fd);
-    } catch {
-      // дескриптор уже закрыт
-    }
-    if (fdDir !== null) {
-      try {
-        closeSync(fdDir);
-      } catch {
-        // дескриптор уже закрыт
-      }
-    }
   }
 }
 
 /** lstat файла для сверки inode (используется только на ветке без openat). */
 function lstatId(p: string): Identity {
-  const st = lstatSync(p);
+  const st = albumFileCalls.lstatSync(p);
   return { dev: st.dev, ino: st.ino };
 }
 
 /** Открыть каталог с проверкой, что это каталог (O_DIRECTORY|O_NOFOLLOW). */
 function openDirChecked(dir: string, shown: string): number {
   try {
-    return openSync(dir, constants.O_RDONLY | O_NOFOLLOW | O_DIRECTORY);
+    return albumFileCalls.openSync(dir, constants.O_RDONLY | O_NOFOLLOW | O_DIRECTORY);
   } catch (e) {
     throw openatError(e, shown);
   }
@@ -202,15 +229,15 @@ function openFromDir(fdRoot: number, comps: string[], shown: string): number {
     for (const [i, comp] of comps.entries()) {
       const last = i === comps.length - 1;
       const flags = last ? constants.O_RDONLY | O_NOFOLLOW : constants.O_RDONLY | O_NOFOLLOW | O_DIRECTORY;
-      const next = openSync(`/proc/self/fd/${cur}/${comp}`, flags);
-      if (cur !== fdRoot) closeSync(cur);
+      const next = albumFileCalls.openSync(`/proc/self/fd/${cur}/${comp}`, flags);
+      if (cur !== fdRoot) albumFileCalls.closeSync(cur);
       cur = next;
     }
     return cur;
   } catch (e) {
     if (cur !== fdRoot) {
       try {
-        closeSync(cur);
+        albumFileCalls.closeSync(cur);
       } catch {
         // уже закрыт
       }
@@ -237,7 +264,7 @@ function verifyTail(base: string, comps: string[], shown: string): Identity | nu
     cur = join(cur, part);
     let st;
     try {
-      st = lstatSync(cur);
+      st = albumFileCalls.lstatSync(cur);
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
       // хвост не существует — ошибку даст само открытие (ENOENT → «файл не найден»)
@@ -249,6 +276,6 @@ function verifyTail(base: string, comps: string[], shown: string): Identity | nu
     }
   }
   if (cur === base) return null;
-  const st = lstatSync(cur);
+  const st = albumFileCalls.lstatSync(cur);
   return { dev: st.dev, ino: st.ino };
 }

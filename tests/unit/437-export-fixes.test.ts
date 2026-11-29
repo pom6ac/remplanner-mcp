@@ -21,6 +21,7 @@ import {
 import { EXPORTS_DIR } from "../../src/config.ts";
 import { McpError } from "../../src/errors.ts";
 import { fsCheckCalls } from "../../src/paths-root.ts";
+import { freshHome } from "./helpers/fresh-home.ts";
 import { fakeDownload, makeFakePage, pdfBuf, pngBuf, type FakeDownload } from "./helpers/fake-printer-page.ts";
 
 const codeOf = (e: unknown): string => (e instanceof McpError ? e.code : `не McpError: ${String(e)}`);
@@ -195,73 +196,88 @@ test("437 №7: позднее событие после таймаута пог
 // ---------- №3: граница до mkdir/chmod; отказ не меняет внешний каталог ----------
 
 test("437 №3: умолчание через resolveExportPath — realpath-корень, каталог 0700", () => {
-  const res = resolveExportPath(undefined, "pdf", "obj-1");
-  // абсолютный путь и realpath корня — один каталог (symlink каталога состояния
-  // разрешён, realpath корня учитывается — ревью 436 №3)
-  assert.equal(realpathSync(dirname(res.absolute)), res.realRoot);
-  assert.equal(statSync(res.realRoot).mode & 0o777, 0o700);
-  rmSync(EXPORTS_DIR, { recursive: true, force: true });
+  // этап 481: свой временный HOME вместо рекурсивной очистки общего exports
+  const home = freshHome();
+  try {
+    const res = resolveExportPath(undefined, "pdf", "obj-1");
+    // абсолютный путь и realpath корня — один каталог (symlink каталога состояния
+    // разрешён, realpath корня учитывается — ревью 436 №3)
+    assert.equal(realpathSync(dirname(res.absolute)), res.realRoot);
+    assert.equal(statSync(res.realRoot).mode & 0o777, 0o700);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("437 №3: подмена каталога во время ожидания download — отказ, внешний каталог не изменён", async () => {
+  const home = freshHome();
   const outside = mkdtempSync(join(tmpdir(), "437-out-"));
   const outsideFile = join(outside, "keep.txt");
-  writeFileSync(outsideFile, "данные");
-  // ревью 443 follow-up: начальный режим отличим от приватного (0755) — сравнение
-  // ловит и лишний chmod(0700), а не только состав файлов
-  chmodSync(outside, 0o755);
-  const beforeMode = statSync(outside).mode & 0o777;
+  try {
+    writeFileSync(outsideFile, "данные");
+    // ревью 443 follow-up: начальный режим отличим от приватного (0755) — сравнение
+    // ловит и лишний chmod(0700), а не только состав файлов
+    chmodSync(outside, 0o755);
+    const beforeMode = statSync(outside).mode & 0o777;
 
-  mkdirSync(EXPORTS_DIR, { recursive: true });
-  // на момент resolve каталог назначения — обычный каталог; подмена случается
-  // «во время download» (хук после запуска экспорта)
-  mkdirSync(join(EXPORTS_DIR, "sub"));
-  const page = makeFakePage({
-    editorPicks: ["a"], walls: 2,
-    afterSetup: () => {
-      rmSync(join(EXPORTS_DIR, "sub"), { recursive: true, force: true });
-      symlinkSync(outside, join(EXPORTS_DIR, "sub"));
-    },
-  });
-  const p = await exportEditorPdf(page, { out_path: "sub/x.pdf", timeoutMs: 5000 }, "1");
-  // подмена уже случилась «во время download» — публикация обязана отказать
-  await assert.rejects(async () => publishExport(p), (e: McpError) => e.code === "INVALID_ARGUMENT");
-  // внешний каталог: режим и состав не изменились, файлов экспорта нет
-  assert.equal(statSync(outside).mode & 0o777, beforeMode);
-  assert.deepEqual(readdirSync(outside), ["keep.txt"]);
-  assert.equal(readFileSync(outsideFile, "utf8"), "данные");
-  assert.ok(!existsSync(join(outside, "x.pdf")));
-
-  rmSync(join(EXPORTS_DIR, "sub"));
-  rmSync(EXPORTS_DIR, { recursive: true, force: true });
-  rmSync(outside, { recursive: true, force: true });
+    mkdirSync(EXPORTS_DIR, { recursive: true });
+    // на момент resolve каталог назначения — обычный каталог; подмена случается
+    // «во время download» (хук после запуска экспорта)
+    mkdirSync(join(EXPORTS_DIR, "sub"));
+    const page = makeFakePage({
+      editorPicks: ["a"], walls: 2,
+      afterSetup: () => {
+        rmSync(join(EXPORTS_DIR, "sub"), { recursive: true, force: true });
+        symlinkSync(outside, join(EXPORTS_DIR, "sub"));
+      },
+    });
+    const p = await exportEditorPdf(page, { out_path: "sub/x.pdf", timeoutMs: 5000 }, "1");
+    // подмена уже случилась «во время download» — публикация обязана отказать
+    await assert.rejects(async () => publishExport(p), (e: McpError) => e.code === "INVALID_ARGUMENT");
+    // внешний каталог: режим и состав не изменились, файлов экспорта нет
+    assert.equal(statSync(outside).mode & 0o777, beforeMode);
+    assert.deepEqual(readdirSync(outside), ["keep.txt"]);
+    assert.equal(readFileSync(outsideFile, "utf8"), "данные");
+    assert.ok(!existsSync(join(outside, "x.pdf")));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
 });
 
 test("437 №3: отсутствие каталога назначения не считается отказом проверки (проверка поднимается к корню)", async () => {
-  mkdirSync(EXPORTS_DIR, { recursive: true });
-  const page = makeFakePage({ editorPicks: ["a"], walls: 2 });
-  const p = await exportEditorPdf(page, { out_path: "2026/11/x.pdf", timeoutMs: 5000 }, "1");
-  const res = publishExport(p); // подкаталоги создаются только здесь (0700)
-  assert.equal(existsSync(res.path), true);
-  assert.equal(statSync(join(EXPORTS_DIR, "2026")).mode & 0o777, 0o700);
-  rmSync(EXPORTS_DIR, { recursive: true, force: true });
+  const home = freshHome();
+  try {
+    mkdirSync(EXPORTS_DIR, { recursive: true });
+    const page = makeFakePage({ editorPicks: ["a"], walls: 2 });
+    const p = await exportEditorPdf(page, { out_path: "2026/11/x.pdf", timeoutMs: 5000 }, "1");
+    const res = publishExport(p); // подкаталоги создаются только здесь (0700)
+    assert.equal(existsSync(res.path), true);
+    assert.equal(statSync(join(EXPORTS_DIR, "2026")).mode & 0o777, 0o700);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("437 №3: TOCTOU-подмена между подготовкой и публикацией ловится fsCheckCalls", async () => {
-  mkdirSync(EXPORTS_DIR, { recursive: true });
+  const home = freshHome();
   const outside = mkdtempSync(join(tmpdir(), "437-out2-"));
-  const page = makeFakePage({ editorPicks: ["a"], walls: 2 });
-  const p = await exportEditorPdf(page, { out_path: "deep/x.pdf", timeoutMs: 5000 }, "1");
-  const real = fsCheckCalls.realpathSync;
-  // подмена корня exports на внешний каталог ровно между операциями
-  fsCheckCalls.realpathSync = ((p2: unknown) =>
-    String(p2).startsWith(outside) ? real(p2 as string) : outside) as typeof real;
   try {
-    await assert.rejects(async () => publishExport(p), (e: McpError) => e.code === "INVALID_ARGUMENT");
-    assert.deepEqual(readdirSync(outside), [], "внешний каталог пуст — запись не состоялась");
+    mkdirSync(EXPORTS_DIR, { recursive: true });
+    const page = makeFakePage({ editorPicks: ["a"], walls: 2 });
+    const p = await exportEditorPdf(page, { out_path: "deep/x.pdf", timeoutMs: 5000 }, "1");
+    const real = fsCheckCalls.realpathSync;
+    // подмена корня exports на внешний каталог ровно между операциями
+    fsCheckCalls.realpathSync = ((p2: unknown) =>
+      String(p2).startsWith(outside) ? real(p2 as string) : outside) as typeof real;
+    try {
+      await assert.rejects(async () => publishExport(p), (e: McpError) => e.code === "INVALID_ARGUMENT");
+      assert.deepEqual(readdirSync(outside), [], "внешний каталог пуст — запись не состоялась");
+    } finally {
+      fsCheckCalls.realpathSync = real;
+    }
   } finally {
-    fsCheckCalls.realpathSync = real;
-    rmSync(EXPORTS_DIR, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
   }
 });

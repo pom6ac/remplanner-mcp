@@ -29,9 +29,13 @@ const RE = {
   security: /security|alarm|camera|leak_sensor|motion_sensor|_gsm\b/,
   gas: /gas_/,
   // мебель/техника каталога — известные имена; неизвестные имена НЕ мебель
-  // (ревью 474 №8), они дают unknown, а не счётчик мебели по умолчанию
+  // (ревью 474 №8), они дают unknown, а не счётчик мебели по умолчанию.
+  // Ревью 479 №8: тепловая завеса air_curtain — прибор климата (лист
+  // «Кондиционеры», эталон UI tests/fixtures/ui-ref-climate-air_curtain.json:
+  // plan содержит только conditioners), а не мебель по подстроке curtain —
+  // явное исключение (?<!air_) для приборов климата
   furniture:
-    /table|chair|stool|sofa|couch|armchair|bed_|_bed\b|wardrobe|cabinet|dresser|sideboard|shelf|shelving|rack|desk|refrigerator|fridge|freezer|oven|stove|cooktop|hood|dishwasher|washing_machine|dryer|microwave|fireplace|carpet|curtain|blinds|mirror|ladder|stair/,
+    /table|chair|stool|sofa|couch|armchair|bed_|_bed\b|wardrobe|cabinet|dresser|sideboard|shelf|shelving|rack|desk|refrigerator|fridge|freezer|oven|stove|cooktop|hood|dishwasher|washing_machine|dryer|microwave|fireplace|carpet|(?<!air_)curtain|blinds|mirror|ladder|stair/,
 } as const;
 
 const DEMOUNTABLE = /radiator_old|electric_shield_old|water$|water_column_/;

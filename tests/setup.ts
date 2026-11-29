@@ -5,6 +5,9 @@
 // права писать в настоящий домашний каталог (EPERM в песочнице, замусоривание
 // backups пользователя). Флаг REMPLANNER_TEST вместе с NODE_TEST_CONTEXT включает
 // guard в src/config.ts: тестовый процесс с реальным ~/.remplanner-mcp падает сразу.
+// Ревью 479 (этап 481): fail-closed гард каталога состояния — в src/config.ts
+// (guardStateHome): тестовый процесс с настоящим ~/.remplanner-mcp или каталогом
+// вне временного каталога ОС падает сразу при импорте конфигурации.
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

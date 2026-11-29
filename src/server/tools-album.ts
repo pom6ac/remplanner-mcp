@@ -16,7 +16,7 @@ import { compactModel } from "../model/compact.ts";
 import { auditModelInput } from "../audit/model-input.ts";
 import { checkAlbum } from "../album/check.ts";
 import { readAlbumFile } from "../album/file.ts";
-import { extractPdfText } from "../album/pdf.ts";
+import { extractPdfTextInterruptible } from "../album/pdf.ts";
 import { assertRootedDirStillInside, resolveRootedPath } from "../paths-root.ts";
 import { ok, tool } from "./toolkit.ts";
 
@@ -46,7 +46,9 @@ export function albumTools() {
         // путь строится от realpath корня: absolute сохраняет префикс пользователя
         // (например, /var → /private/var), а граница проверяется от realRoot
         const { buf, revision } = readAlbumFile(join(resolved.realRoot, resolved.relative), resolved.relative, { rootDir: resolved.realRoot });
-        const pdf = extractPdfText(buf);
+        // ревью 479 №1: разбор с жёстким дедлайном (прерываемый исполнитель) —
+        // синхронные inflate/циклы парсера не блокируют сервер дольше лимита
+        const pdf = await extractPdfTextInterruptible(buf);
         const report = checkAlbum(pdf, compactModel(model), { ...revision, path: resolved.relative });
         return ok(report);
       },

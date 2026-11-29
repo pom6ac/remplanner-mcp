@@ -13,6 +13,7 @@ import { readAlbumFile } from "../../src/album/file.ts";
 import { albumTools } from "../../src/server/tools-album.ts";
 import { resolveRootedPath } from "../../src/paths-root.ts";
 import { EXPORTS_DIR } from "../../src/config.ts";
+import { freshHome } from "./helpers/fresh-home.ts";
 import type { CompactModel } from "../../src/model/compact.ts";
 import type { AlbumCheckReport } from "../../src/album/types.ts";
 
@@ -222,7 +223,7 @@ test("476 №1: суммарный бюджет потоков — два сжа
     "latin1",
   );
   const buf = Buffer.concat([...parts, tail]);
-  assert.throws(() => extractPdfText(buf, { maxTotalStreamBytes: 1000 }), /суммарный распакованный объём/);
+  assert.throws(() => extractPdfText(buf, { maxTotalStreamBytes: 1000 }), /суммарный объём обработанных потоков/);
 });
 
 test("476 №1: лимит объёма декодированного текста и лимит записей CMap", () => {
@@ -297,8 +298,10 @@ test("476 №5: точный заголовок приоритетен; встр
     { shows: ["Лист 2", "Мебель кухни"] },
   ]), cm);
   assert.equal(sheet(rep, "custom:custom1").status, "pass");
-  // «Мебель» нужен (dining_table) — префикс «Мебель …» на чужой странице не делает его найденным
-  assert.equal(sheet(rep, "furniture").status, "conflict");
+  // «Мебель» нужен (dining_table) — префикс «Мебель …» на чужой странице —
+  // только УПОМИНАНИЕ (ревью 479 №5): не заголовок листа, unknown вместо
+  // прежнего pass по префиксу и вместо conflict «нужен и нет»
+  assert.equal(sheet(rep, "furniture").status, "unknown");
 });
 
 test("476 №5: упоминание листа в тексте другой страницы не дублирует лист", () => {
@@ -400,61 +403,71 @@ const fixtureModel = (): unknown =>
 
 test("476 №2: album_check не создаёт exports и не меняет права существующего", async () => {
   const handler = albumTools()["album_check"]!.handler;
-  // каталога exports нет — чтение отсутствующего файла даёт ошибку и НЕ создаёт каталог
-  rmSync(EXPORTS_DIR, { recursive: true, force: true });
-  const miss = await handler({ path: "нет-файла.pdf", model: fixtureModel() });
-  assert.ok(miss.isError);
-  assert.ok(!existsSync(EXPORTS_DIR), "exports создан read-only инструментом");
-  // существующий каталог — режим не меняется (0705 условно «широкий» для проверки)
-  mkdirSync(EXPORTS_DIR, { recursive: true });
-  chmodSync(EXPORTS_DIR, 0o705);
-  writeFileSync(join(EXPORTS_DIR, "ok476.pdf"), buildAlbum([{ shows: ["Лист 1", "Исходный план", "310", "H=270"] }]));
-  const res = await handler({ path: "ok476.pdf", model: fixtureModel() });
-  if (res.isError) console.error("476 №2 handler error:", (res.content![0] as { text: string }).text);
-  assert.ok(!res.isError);
-  assert.equal(statSync(EXPORTS_DIR).mode & 0o777, 0o705, "chmod существующего каталога");
-  chmodSync(EXPORTS_DIR, 0o700);
+  // этап 481: свой временный HOME — изначально отсутствующий exports, никакой
+  // рекурсивной очистки общего корня
+  const home = freshHome();
+  try {
+    // каталога exports нет — чтение отсутствующего файла даёт ошибку и НЕ создаёт каталог
+    const miss = await handler({ path: "нет-файла.pdf", model: fixtureModel() });
+    assert.ok(miss.isError);
+    assert.ok(!existsSync(EXPORTS_DIR), "exports создан read-only инструментом");
+    // существующий каталог — режим не меняется (0705 условно «широкий» для проверки)
+    mkdirSync(EXPORTS_DIR, { recursive: true });
+    chmodSync(EXPORTS_DIR, 0o705);
+    writeFileSync(join(EXPORTS_DIR, "ok476.pdf"), buildAlbum([{ shows: ["Лист 1", "Исходный план", "310", "H=270"] }]));
+    const res = await handler({ path: "ok476.pdf", model: fixtureModel() });
+    if (res.isError) console.error("476 №2 handler error:", (res.content![0] as { text: string }).text);
+    assert.ok(!res.isError);
+    assert.equal(statSync(EXPORTS_DIR).mode & 0o777, 0o705, "chmod существующего каталога");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------- №3: TOCTOU
 
 test("476 №3: подмена родительского каталога на symlink между resolve и чтением — отказ", () => {
-  mkdirSync(EXPORTS_DIR, { recursive: true });
-  const sub = join(EXPORTS_DIR, "sub476");
-  const subReal = join(EXPORTS_DIR, "sub476-real");
-  mkdirSync(sub, { recursive: true });
-  writeFileSync(join(sub, "album.pdf"), buildAlbum([{ shows: ["Лист 1", "Мебель"] }]));
-  const outside = mkdtempSync(join(osTmpdir(), "album-outside-"));
-  writeFileSync(join(outside, "album.pdf"), Buffer.from("чужой файл вне exports", "latin1"));
-
-  const resolved = resolveRootedPath("sub476/album.pdf", EXPORTS_DIR, { ext: ".pdf", label: "exports", create: false });
-  // путь читается от realRoot (как в обработчике): absolute сохраняет префикс
-  // пользователя (/var → /private/var), а граница проверяется от realRoot
-  const target = join(resolved.realRoot, resolved.relative);
-  // подмена: sub → ссылка наружу (гонка: между resolveRootedPath и readAlbumFile)
-  renameSync(sub, subReal);
-  symlinkSync(outside, sub);
+  const home = freshHome();
   try {
-    assert.throws(
-      () => readAlbumFile(target, resolved.relative, { rootDir: resolved.realRoot }),
-      /символическ/,
-    );
+    mkdirSync(EXPORTS_DIR, { recursive: true });
+    const sub = join(EXPORTS_DIR, "sub476");
+    const subReal = join(EXPORTS_DIR, "sub476-real");
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(join(sub, "album.pdf"), buildAlbum([{ shows: ["Лист 1", "Мебель"] }]));
+    const outside = mkdtempSync(join(osTmpdir(), "album-outside-"));
+    writeFileSync(join(outside, "album.pdf"), Buffer.from("чужой файл вне exports", "latin1"));
+
+    const resolved = resolveRootedPath("sub476/album.pdf", EXPORTS_DIR, { ext: ".pdf", label: "exports", create: false });
+    // путь читается от realRoot (как в обработчике): absolute сохраняет префикс
+    // пользователя (/var → /private/var), а граница проверяется от realRoot
+    const target = join(resolved.realRoot, resolved.relative);
+    // подмена: sub → ссылка наружу (гонка: между resolveRootedPath и readAlbumFile)
+    renameSync(sub, subReal);
+    symlinkSync(outside, sub);
+    try {
+      assert.throws(
+        () => readAlbumFile(target, resolved.relative, { rootDir: resolved.realRoot }),
+        /символическ/,
+      );
+    } finally {
+      rmSync(sub);
+      renameSync(subReal, sub);
+    }
+    // штатное чтение после восстановления работает
+    const ok = readAlbumFile(target, resolved.relative, { rootDir: resolved.realRoot });
+    assert.equal(ok.revision.sha256.length, 64);
+    rmSync(outside, { recursive: true });
   } finally {
-    rmSync(sub);
-    renameSync(subReal, sub);
+    rmSync(home, { recursive: true, force: true });
   }
-  // штатное чтение после восстановления работает
-  const ok = readAlbumFile(target, resolved.relative, { rootDir: resolved.realRoot });
-  assert.equal(ok.revision.sha256.length, 64);
-  rmSync(sub, { recursive: true });
-  rmSync(outside, { recursive: true });
 });
 
 test("476 №3: symlink-файл и жёсткая ссылка отклоняются", () => {
-  mkdirSync(EXPORTS_DIR, { recursive: true });
+  const home = freshHome();
   const target = mkdtempSync(join(osTmpdir(), "album-outside-"));
-  writeFileSync(join(target, "album.pdf"), buildAlbum([{ shows: ["Лист 1"] }]));
   try {
+    mkdirSync(EXPORTS_DIR, { recursive: true });
+    writeFileSync(join(target, "album.pdf"), buildAlbum([{ shows: ["Лист 1"] }]));
     symlinkSync(join(target, "album.pdf"), join(EXPORTS_DIR, "link476.pdf"));
     assert.throws(() => readAlbumFile(join(EXPORTS_DIR, "link476.pdf")), /символической ссылкой/);
     // жёсткая ссылка на файл вне корня — nlink > 1, отказ
@@ -463,13 +476,17 @@ test("476 №3: symlink-файл и жёсткая ссылка отклоняю
     linkSync(outside, join(EXPORTS_DIR, "hard476.pdf"));
     assert.throws(() => readAlbumFile(join(EXPORTS_DIR, "hard476.pdf")), /жёстких ссылок/);
   } finally {
-    rmSync(join(EXPORTS_DIR, "link476.pdf"), { force: true });
-    rmSync(join(EXPORTS_DIR, "hard476.pdf"), { force: true });
+    rmSync(home, { recursive: true, force: true });
     rmSync(target, { recursive: true, force: true });
   }
 });
 
 test("476 №3: отсутствующий файл — «файл не найден», без создания чего-либо", () => {
-  mkdirSync(EXPORTS_DIR, { recursive: true });
-  assert.throws(() => readAlbumFile(join(EXPORTS_DIR, "нет-файла.pdf")), /файл не найден/);
+  const home = freshHome();
+  try {
+    mkdirSync(EXPORTS_DIR, { recursive: true });
+    assert.throws(() => readAlbumFile(join(EXPORTS_DIR, "нет-файла.pdf")), /файл не найден/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
