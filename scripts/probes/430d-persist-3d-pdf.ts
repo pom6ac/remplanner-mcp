@@ -435,16 +435,15 @@ try {
     const [colId, col] = colEntry;
     const node = { x: Math.round((col.pc?.x ?? 0) + 300), y: Math.round(col.pc?.y ?? 0) };
     console.log(`стояк найден (id в журнале пробы), узел трубы (${node.x}, ${node.y})`);
-    const added = await call("pipe_add", { kind: "water", path: [{ item_id: colId }, node] }) as Record<string, unknown>;
-    console.log(`pipe_add ответ:`, JSON.stringify(added).slice(0, 400));
-    const mid: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
-    void mid;
+    const added = await call("pipe_add", { kind: "water", path: [{ item_id: colId }, node] }) as { entity?: { site_id?: string; type?: string; id?: string; length_mm?: number; connected?: string[] } };
+    const pipe = added["entity"] ?? {};
+    console.log(`pipe_add: ${JSON.stringify(pipe)} — гейт пропустил (NOT_AVAILABLE_ON_TARIFF нет)`);
     // pipes в рабочей модели MCP не видны по GET (мутация не сохранена) — проверяем через model_get (compact: pipes)
     const got = await call("model_get", {}) as { pipes?: Array<{ type?: string }> };
     const nPipes = (got["pipes"] as unknown[] | undefined)?.length ?? 0;
     check(nPipes > 0, `pipe_add создал трубу в рабочей модели (model_get pipes: ${nPipes})`);
-    check(String(added["type"]) === "water_pipe", `pipe_add: type=${String(added["type"])} (ожидался water_pipe)`);
-    await call("pipe_delete", { pipe_id: String(added["site_id"]) });
+    check(String(pipe["type"]) === "water_pipe", `pipe_add: type=${String(pipe["type"])} (ожидался water_pipe)`);
+    await call("pipe_delete", { pipe_id: String(pipe["site_id"] ?? pipe["id"]) });
     const afterDel = await call("model_get", {}) as { pipes?: unknown[] };
     const nAfter = (afterDel["pipes"] as unknown[] | undefined)?.length ?? 0;
     check(nAfter === 0, `pipe_delete удалил трубу (model_get pipes: ${nAfter}) — восстановление без save`);
