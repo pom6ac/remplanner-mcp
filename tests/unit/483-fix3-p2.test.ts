@@ -7,8 +7,10 @@
 //      сравнивает realpath (после разрешения symlink и ..) с доверенной tmp-базой;
 //      setStateHome проверяет ДО присваиваний. Реальный ~/.remplanner-mcp не трогается.
 // №1 — лимит потока без фильтра, остаток суммарного бюджета до выделения.
-// №3 — rooted-чтение без openat — fail-closed отказ; Linux-обход от закреплённого
-//      дескриптора — на имитации /proc/self/fd, включая баланс дескрипторов.
+// №3 — rooted-чтение без openat: со этапа 484 — открытие первым и проверки
+//      принадлежности корню после открытия (см. tests/unit/484-macos-rooted.test.ts);
+//      Linux-обход от закреплённого дескриптора — на имитации /proc/self/fd,
+//      включая баланс дескрипторов.
 // №5–№7 — fail-closed проверки album_check (см. 482-rereview3-p2.md).
 // №8 — принадлежность предметов листу по эталонам UI (track_single,
 //      conditioner_cage).
@@ -25,7 +27,7 @@ import { join, resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
 import { extractPdfText, extractPdfTextInterruptible, pdfExecLimits, pdfWorkerHooks, type PdfParseLimits, type PdfText, type PdfWorkerLike } from "../../src/album/pdf.ts";
 import { checkAlbum } from "../../src/album/check.ts";
-import { albumFileCalls, openatAvailable, readAlbumFile } from "../../src/album/file.ts";
+import { albumFileCalls, readAlbumFile } from "../../src/album/file.ts";
 import {
   BACKUPS_DIR,
   CREDENTIALS_PATH,
@@ -311,20 +313,9 @@ test("483 №1: остаток суммарного бюджета ограни�
 
 // ---------------------------------------------------------------- №3: rooted-чтение
 
-test("483 №3: rooted-чтение без openat-обхода — fail-closed отказ", () => {
-  if (openatAvailable()) return; // на Linux доверенный обход есть — отказ не требуется
-  const home = freshHome();
-  try {
-    mkdirSync(EXPORTS_DIR, { recursive: true });
-    writeFileSync(join(EXPORTS_DIR, "ok.pdf"), buildAlbum([{ shows: ["Лист 1"] }]));
-    assert.throws(
-      () => readAlbumFile(join(EXPORTS_DIR, "ok.pdf"), "ok.pdf", { rootDir: EXPORTS_DIR }),
-      /закреплённым корнем отклонено/,
-    );
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-  }
-});
+// Этап 484: прежний тест «rooted-чтение без openat — fail-closed отказ» снят:
+// на платформе без openat-эквивалента чтение теперь разрешено по схеме
+// «открытие первым, проверки после» — покрытие в tests/unit/484-macos-rooted.test.ts.
 
 test("483 №3: Linux-обход от закреплённого дескриптора (имитация /proc/self/fd) — чтение по содержимому", () => {
   const home = freshHome();

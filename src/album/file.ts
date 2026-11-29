@@ -8,23 +8,26 @@
 // дескриптора корня: подмена любого компонента (в том числе родительского
 // каталога) на ссылку даёт ELOOP/ENOTDIR, а не чтение чужого файла. На прочих
 // платформах (macOS /dev/fd переход по каталогам не поддерживает — проверено
-// пробой 476) доверенного обхода от fd нет — режим fail-closed (ревью 479 №3):
-// любой признак подмены/исчезновения компонента означает ОТКАЗ чтения, а не
-// пропуск сверки: повторный обход компонентов через lstat непосредственно
-// перед открытием (symlink в ЛЮБОМ компоненте — отказ), закреплённый
-// дескриптор родительского каталога, сверка (dev, ino) открытого файла и
-// каталога с lstat перед открытием, а если хвост исчез между проверками —
-// сравнивать inode не с чем, чтение отклоняется. Окно между lstat и open в
-// этом режиме остаётся (открытия идут подряд), подмена фиксируется сверкой
-// inode.
+// пробой 476) доверенного обхода от fd нет — этап 484: открытие идёт ПЕРВЫМ
+// (open O_RDONLY|O_NOFOLLOW), а все проверки принадлежности дереву корня —
+// ПОСЛЕ открытия, по факту открытого дескриптора: fstat — обычный файл в
+// лимите размера; realpath(файла) лежит внутри realpath(корня exports);
+// lstat(realpath) — тот же (dev, ino), что у fstat(fd); каждый компонент
+// между корнем и файлом — не symlink (lstat). Повторный обход компонентов
+// через lstat непосредственно перед открытием (symlink в ЛЮБОМ компоненте —
+// отказ) сохранён. Любое несовпадение или ошибка на любом шаге — fail-closed
+// отказ, чтение из fd — только после всех проверок. Окно между проверками и
+// открытием закрывается сверкой ПОСЛЕ открытия: подмена родительского
+// каталога на ссылку видна в realpath (увёл бы за корень), подмена самого
+// файла — в расхождении (dev, ino) открытого дескриптора и lstat(realpath).
 //
 // Утечка дескрипторов (ревью 479): каждый fd попадает под защиту finally с
 // момента приобретения — отказ на любом шаге (открытие каталога, файла,
 // сверка inode, чтение) закрывает всё приобретённое к этому моменту. Баланс
 // открытий/закрытий закреплён тестами через точку инъекции albumFileCalls.
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { inspectPath } from "../fs-safe.ts";
 import { McpError } from "../errors.ts";
 import { planFileError, shownPath } from "../paths-root.ts";
@@ -37,8 +40,9 @@ const O_DIRECTORY = (constants as { O_DIRECTORY?: number }).O_DIRECTORY ?? 0;
 
 /**
  * Точки инъекции для тестов (этап 481: баланс дескрипторов и отказы между
- * шагами на изолированном слое файловых операций — ревью 479 №3). Продовый код
- * поле не трогает; по умолчанию — системные функции. statSync используется
+ * шагами на изолированном слое файловых операций — ревью 479 №3; этап 484:
+ * имитация несовпадения inode и realpath вне корня в macOS-ветке). Продовый
+ * код поле не трогает; по умолчанию — системные функции. statSync используется
  * проверкой /proc/self/fd (этап 483: тесты имитируют Linux-обход на macOS).
  */
 export const albumFileCalls = {
@@ -48,6 +52,7 @@ export const albumFileCalls = {
   fstatSync,
   readSync,
   statSync,
+  realpathSync,
 };
 
 export type AlbumFile = {
@@ -110,15 +115,6 @@ export function readAlbumFile(p: string, display?: string, opts: AlbumReadOption
   }
 
   const useOpenat = opts.rootDir !== undefined && procFdAvailable();
-  if (opts.rootDir !== undefined && !useOpenat) {
-    // ревью 482 №3: на платформе без openat-эквивалента rooted-чтение не даёт
-    // подтверждения принадлежности исходному дереву (подмена предка между
-    // независимыми обращениями по имени не различается) — отказ, а не чтение
-    throw new McpError(
-      "INVALID_ARGUMENT",
-      `платформа не даёт доверенного обхода каталогов от дескриптора — чтение пути с закреплённым корнем отклонено (fail-closed): ${shown}`,
-    );
-  }
   // повторный обход хвоста пути непосредственно перед открытием (обе ветки):
   // окно между resolveRootedPath и чтением закрывается — подмена компонента на
   // symlink видна здесь
@@ -139,6 +135,39 @@ export function readAlbumFile(p: string, display?: string, opts: AlbumReadOption
       // openat-обход от закреплённого корня: подмена любого компонента — ELOOP
       fdDir = openDirChecked(opts.rootDir!, shown);
       fd = openFromDir(fdDir, tailComps, shown);
+    } else if (opts.rootDir !== undefined) {
+      // платформа без openat-эквивалента (macOS, этап 484): открытие ПЕРВЫМ
+      // (O_RDONLY|O_NOFOLLOW), все проверки принадлежности дереву корня —
+      // ПОСЛЕ открытия, по факту открытого дескриптора; чтение из fd — только
+      // когда все проверки прошли. Ошибка любого шага (realpath, lstat) уходит
+      // в общий catch как отказ (fail-closed)
+      fd = openFileChecked(p, shown);
+      const stFd = albumFileCalls.fstatSync(fd);
+      if (!stFd.isFile()) {
+        throw new McpError("INVALID_ARGUMENT", `путь не является обычным файлом: ${shown}`);
+      }
+      if (stFd.size > MAX_ALBUM_BYTES) {
+        throw new McpError("INVALID_ARGUMENT", `файл слишком большой (${stFd.size} байт, лимит ${MAX_ALBUM_BYTES}): ${shown}`);
+      }
+      const realFile = albumFileCalls.realpathSync(p);
+      const realRoot = albumFileCalls.realpathSync(opts.rootDir);
+      const rel = relative(realRoot, realFile);
+      if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        throw new McpError("INVALID_ARGUMENT", `файл вне корня exports, проверка отклонена: ${shown}`);
+      }
+      const stReal = albumFileCalls.lstatSync(realFile);
+      if (!sameId({ dev: stReal.dev, ino: stReal.ino }, { dev: stFd.dev, ino: stFd.ino })) {
+        throw new McpError("INVALID_ARGUMENT", `файл подменён во время проверки, чтение отклонено: ${shown}`);
+      }
+      // каждый компонент между корнем и файлом — не symlink (lstat); финальный
+      // компонент уже сверен выше (lstat(realpath) против fstat(fd))
+      let cur = realRoot;
+      for (const part of rel.split(sep).slice(0, -1)) {
+        cur = join(cur, part);
+        if (albumFileCalls.lstatSync(cur).isSymbolicLink()) {
+          throw new McpError("INVALID_ARGUMENT", `путь содержит символическую ссылку, проверка отклонена: ${shown}`);
+        }
+      }
     } else {
       // доверенного обхода от fd нет (macOS) — fail-closed: подмена файла ИЛИ
       // родителя между проверкой и открытием даёт расхождение (dev, ino), а
@@ -215,6 +244,16 @@ function lstatId(p: string): Identity {
 function openDirChecked(dir: string, shown: string): number {
   try {
     return albumFileCalls.openSync(dir, constants.O_RDONLY | O_NOFOLLOW | O_DIRECTORY);
+  } catch (e) {
+    throw openatError(e, shown);
+  }
+}
+
+/** Открыть файл только без прохода по symlink (O_RDONLY|O_NOFOLLOW) — первый
+ * шаг macOS-схемы 484: проверки принадлежности корню идут после открытия. */
+function openFileChecked(p: string, shown: string): number {
+  try {
+    return albumFileCalls.openSync(p, constants.O_RDONLY | O_NOFOLLOW);
   } catch (e) {
     throw openatError(e, shown);
   }
