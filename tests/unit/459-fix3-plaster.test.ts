@@ -180,7 +180,8 @@ test("459: live-проба — гард пустой комнаты до зап�
   // D (ревью 462): решение о restore-save по серверной модели — и на штатном
   // пути, и в catch; перечитанный план в рабочую копию перед восстановлением
   assert.ok(src.includes("restoreTouchedOnServer"), "решение о записи по серверной модели (restoreTouchedOnServer)");
-  assert.ok(src.includes("restoreRoomSnapshot(m, probeRid, snap)"), "catch-восстановление по ТОЙ ЖЕ комнате (probeRid) и снимку");
+  assert.ok(src.includes("const restoreSnap = snap") && src.includes("restoreRoomSnapshot(m, probeRid, restoreSnap)"),
+    "catch-восстановление по ТОЙ ЖЕ комнате (probeRid) и ТОМУ ЖЕ снимку (restoreSnap — сужение snap)");
   assert.ok(/if \(serverTouched > 0\) \{[\s\S]*?assertUnchanged\("save:restore-catch"\)/.test(src),
     "save в catch выполняется только при фактическом остатке пробы на сервере");
   assert.ok(src.includes("остатка пробы на сервере нет"), "при остатке 0 save в catch не выполняется");
