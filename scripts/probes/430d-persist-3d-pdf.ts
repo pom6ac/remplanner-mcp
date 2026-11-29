@@ -435,8 +435,8 @@ try {
     const [colId, col] = colEntry;
     const node = { x: Math.round((col.pc?.x ?? 0) + 300), y: Math.round(col.pc?.y ?? 0) };
     console.log(`стояк найден (id в журнале пробы), узел трубы (${node.x}, ${node.y})`);
-    const added = await call("pipe_add", { kind: "water", path: [{ item_id: colId }, node] }) as { site_id?: string; type?: string };
-    console.log(`pipe_add: site_id=${String(added["site_id"])} type=${String(added["type"])} — гейт пропустил (NOT_AVAILABLE_ON_TARIFF нет)`);
+    const added = await call("pipe_add", { kind: "water", path: [{ item_id: colId }, node] }) as Record<string, unknown>;
+    console.log(`pipe_add ответ:`, JSON.stringify(added).slice(0, 400));
     const mid: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
     void mid;
     // pipes в рабочей модели MCP не видны по GET (мутация не сохранена) — проверяем через model_get (compact: pipes)
