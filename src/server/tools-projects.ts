@@ -418,7 +418,9 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
           const before = modelHash(ws.model);
           // №2: та же подготовка/сверка рендера, что перед render_plan;
           // «загрязнённая» страница — штатное закрытие и повторный запуск (443 №1)
-          const editor = (await ws.prepareExportEditor()).editor;
+          // M1 (448): заданный лист PNG — подготовка подавляет автопереход
+          // редактора на лист из cookie (do_change_plan:false в restore)
+          const editor = (await ws.prepareExportEditor({ pngSheet: a["sheet"] as string | undefined })).editor;
           const page = editorPage(editor);
           const pageBefore = await page.evaluate(pageEditDigestInPage);
           const prepared = await exportEditorPng(page, {

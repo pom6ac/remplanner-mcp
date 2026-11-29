@@ -76,6 +76,18 @@ export type FakePageOptions = {
   pageItems?: Record<string, { props?: unknown }>;
   /** Убрать навигацию (отрицательный тест №4: пункта меню нет, setPlanName доступен). */
   noNav?: boolean;
+  /** M1 (448): длительность гарда plan_change у #planner_container после
+   *  ПРИНЯТОГО клика (бандл: снятие отложено на 50 мс — draw; защитный таймер 5 с).
+   *  0 (по умолчанию) — гард после клика не ставится (старое поведение тестов). */
+  planChangeMs?: number;
+  /** M1 (448): редактор занят в момент старта экспорта — гард plan_change стоит
+   *  указанное время с момента создания страницы (клики отклоняются). */
+  busyPlanChangeMs?: number;
+  /** M1 (448): отложенное восстановление листа из cookie (ветка restore бандла):
+   *  через delayMs (по умолчанию 100) план кратко становится via (restore
+   *  присваивает "a"), ещё через 100 мс change_group переводит на plan и ставит
+   *  гард на guardMs (по умолчанию 400). Однократно, от создания страницы. */
+  cookieRestore?: { plan: string; via?: string; delayMs?: number; guardMs?: number };
   /** Хук после setup-evaluate (подмена каталога во время ожидания download). */
   afterSetup?: () => void;
   /** Скачать ли download и когда; очередь (по одному на операцию), по исчерпании
@@ -128,13 +140,40 @@ export function makeFakePage(opts: FakePageOptions): Page & { __emit: (d: FakeDo
     },
   };
   const setPlanCalls: string[] = [];
+  // M1 (448): гард plan_change у #planner_container (change_group бандла)
+  let planChange = false;
+  const setPlanChange = (on: boolean): void => { planChange = on; };
+  if ((opts.busyPlanChangeMs ?? 0) > 0) {
+    planChange = true;
+    setTimeout(() => setPlanChange(false), opts.busyPlanChangeMs).unref?.();
+  }
+  // M1 (448): однократное отложенное восстановление листа из cookie. По бандлу:
+  // restore синхронно присваивает via ("a" — кратко виден) и СНИМАЕТ active со
+  // всех пунктов навигации (цель из cookie ≠ init — active не ставится); через
+  // delayMs+100 change_group переводит на plan: гард plan_change + active на
+  // целевом пункте (моделируем незагардированно — худший случай гонки).
+  if (opts.cookieRestore !== undefined) {
+    const cr = opts.cookieRestore;
+    setTimeout(() => {
+      w["plan"] = cr.via ?? "a";
+      activeKey = null;
+      setTimeout(() => {
+        setPlanChange(true);
+        w["plan"] = cr.plan;
+        activeKey = cr.plan;
+        setTimeout(() => setPlanChange(false), cr.guardMs ?? 400).unref?.();
+      }, 100).unref?.();
+    }, cr.delayMs ?? 100).unref?.();
+  }
   // getPlans_Current — эвристика бандла: editorPicks + наполненные щиты
-  // (бандл 769: цикл SHIELDS в конце getPlans_Current)
+  // (бандл 769: цикл SHIELDS в конце getPlans_Current). ВАЖНО (448 M2): как
+  // штатный метод, ключи ДОБАВЛЯЕТ в существующую карту shields — самосброс
+  // карты убран: он скрывал утечку отбора щитов предыдущего заказа при
+  // повторном экспорте на той же странице.
   (printer as { getPlans_Current?: () => void })["getPlans_Current"] = () => {
     const picks = new Set(opts.editorPicks ?? ["a"]);
     for (const p of plansOf()) p.print = picks.has(p.sys);
     const shield = plansOf().find((p) => p.sys === "shield") as PlanEntry;
-    shield.shields = {};
     for (const [sid, sd] of Object.entries(opts.shieldsModel ?? {})) {
       if (sd.filled) {
         shield.print = true;
@@ -202,10 +241,15 @@ export function makeFakePage(opts: FakePageOptions): Page & { __emit: (d: FakeDo
     printer["scaleByTerritories"] = 2;
     printer["commonScale"] = 0;
     printer["fontScale"] = "none";
+    // M1 (448): активный лист в момент png() (должен быть уже целевым)
+    printer["pngPlan"] = w["plan"];
   };
 
   // навигация страницы: пункты меню со СТАРЫМИ именами (клик меняет активный
-  // план — как change_group бандла)
+  // план — как change_group бандла). M1 (448): клик при гарде plan_change
+  // ОТКЛОНЯЕТСЯ (change_group возвращает false до выбора пункта); принятый клик
+  // синхронно меняет план и активный пункт, гард снимается через planChangeMs.
+  let activeKey: string | null = opts.plan ?? "a";
   const navItems = Object.values(
     Object.fromEntries(
       (Object.keys(OLD_NAV_NAMES) as string[]).concat(
@@ -216,16 +260,30 @@ export function makeFakePage(opts: FakePageOptions): Page & { __emit: (d: FakeDo
         const old = OLD_NAV_NAMES[key] ?? key;
         return [key, {
           dataset: { plan: old },
-          classList: { contains: (t: string) => t === `plan_${old}` },
-          click: () => { w["plan"] = key; },
+          classList: { contains: (t: string) => t === `plan_${old}` || (t === "active" && activeKey === key) },
+          click: () => {
+            if (planChange) return; // занятый редактор — клик отклонён
+            activeKey = key;
+            w["plan"] = key;
+            if ((opts.planChangeMs ?? 0) > 0) {
+              setPlanChange(true);
+              setTimeout(() => setPlanChange(false), opts.planChangeMs).unref?.();
+            }
+          },
         }];
       }),
     ),
   );
+  const plannerContainer = {
+    classList: { contains: (t: string) => t === "plan_change" && planChange },
+  };
   const waiters: Array<{ predicate?: (d: unknown) => boolean; resolve: (d: FakeDownload) => void; timer: NodeJS.Timeout }> = [];
   const sandbox = {
     window: w,
-    document: { querySelectorAll: (sel: string) => (opts.noNav || sel !== ".groups_navi_item" ? [] : navItems) },
+    document: {
+      querySelectorAll: (sel: string) => (opts.noNav || sel !== ".groups_navi_item" ? [] : navItems),
+      querySelector: (sel: string) => (sel === "#planner_container" ? plannerContainer : null),
+    },
     performance: { getEntriesByType: () => [] },
     JSON,
     Object,
@@ -236,6 +294,7 @@ export function makeFakePage(opts: FakePageOptions): Page & { __emit: (d: FakeDo
     return vm.runInContext(`(${fn.toString()})(__arg__)`, context, { timeout: 5000 }) as T;
   };
   const mark = (fnSrc: string): string => {
+    if (fnSrc.includes("groups_navi_item") && fnSrc.includes("plan_change")) return "navState";
     if (fnSrc.includes("groups_navi_item")) return "switchSheet";
     if (fnSrc.includes("hasPrinter")) return "preflight";
     if (fnSrc.includes("const snap")) return "snapshot";

@@ -69,6 +69,15 @@ export const PAGE = {
     const arg = w.__remplanner_arg || {};
     const model = arg.model;
     const waitMs = arg.waitMs || 1200;
+    // M1 (448): подавить автоматический переход на лист из cookie. По бандлу 429
+    // $Project.restore при do_change_plan !== false читает cookie active_plan_name
+    // и через 100 мс зовёт change_group (гард plan_change + смена плана) — этот
+    // отложенный переход занимает редактор перед штатным кликом PNG или возвращает
+    // прежний лист после клика (потерянный клик, ревью 447 M1). Флаг ставит ТОЛЬКО
+    // подготовка PNG с заданным листом (адаптер — normalize c suppressCookiePlan);
+    // остальные потребители normalize идут без флага — семантика прежняя
+    // (второй аргумент restore без do_change_plan: поведение бандла по умолчанию).
+    const restoreOpts = arg.noChangePlan === true ? { reset: 1, do_change_plan: false } : { reset: 1 };
     const countHoles = (walls) => Object.values(walls || {}).reduce((n, x) => n + Object.keys((x && x.holes) || {}).length, 0);
     const before = {
       walls: Object.keys(w.WALLS || {}).length,
@@ -81,7 +90,8 @@ export const PAGE = {
     try {
       // reset:1 — переинициализация данных плана: без неё повторный restore на той же
       // странице не попадает в save-пайплайн редактора (план "a" остаётся со старыми данными)
-      w.$Project.restore(model, { reset: 1 });
+      // M1 (448): restoreOpts — см. комментарий выше (do_change_plan:false только для PNG с листом)
+      w.$Project.restore(model, restoreOpts);
     } catch (e) {
       restoreError = String(e && e.message ? e.message : e);
     }
@@ -188,7 +198,10 @@ export const PAGE = {
               try { w.$Project.restorePlan(); } catch (e) { /* лист уже исходный */ }
             }
             try {
-              w.$Project.restore(model, { reset: 1 });
+              // M1 (448): тот же restoreOpts — оба restore подготовительного цикла
+              // подавляют автопереход из cookie (ревью 447 M1: restore в finally
+              // тоже планирует change_group по cookie)
+              w.$Project.restore(model, restoreOpts);
               w.$Project.draw({ rooms: 1 });
             } catch (e) { /* восстановление не должно маскировать причину сбоя */ }
           }

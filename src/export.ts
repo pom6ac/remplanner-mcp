@@ -115,6 +115,9 @@ export type ExportPngArgs = {
   timeoutMs?: number;
   /** См. ExportPdfArgs.isolateMs. */
   isolateMs?: number;
+  /** Общий срок переключения листа (мс); по умолчанию PNG_SHEET_TIMEOUT_MS.
+   *  Уменьшается только в юнит-тестах с управляемыми таймерами. */
+  sheetTimeoutMs?: number;
 };
 
 export type ExportFileResult = {
@@ -146,6 +149,9 @@ export type ExportPrepared = {
 
 const PDF_DOWNLOAD_TIMEOUT_MS = 6 * 60_000;
 const PNG_TIMEOUT_MS = 2 * 60_000;
+// M1 (448): общий срок переключения листа PNG (повторы отклонённого клика
+// включительно); больше защитного таймера снятия plan_change у change_group (5 с)
+const PNG_SHEET_TIMEOUT_MS = 20_000;
 
 function sanitize(name: string): string {
   return name.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 40) || "plan";
@@ -467,15 +473,106 @@ async function isolateLateDownload(page: Page, ms: number): Promise<void> {
   if (late !== null) await late.cancel().catch(() => {});
 }
 
-/** Ожидание активного листа после переключения (change_group выполняется по
- *  клику; план и слои переключает штатный код редактора). */
-async function waitActivePlan(page: Page, expected: string, ms: number): Promise<string | null> {
-  const deadline = Date.now() + ms;
+/**
+ * M1 (448): состояние навигации листа — сериализуется в страницу БЕЗ модульной
+ * области видимости (соответствие имён объявлено внутри тела, как в
+ * switchSheetInPage). Возвращает одновременно всё, что требуется ждать после
+ * штатного клика по пункту меню:
+ *   plan   — window.plan бандла (setPlanName переводит в «новое» имя);
+ *   active — у пункта навигации с data-plan=<старое имя> есть класс active
+ *            (change_group переносит active только при ПРИНЯТОМ переходе);
+ *   busy   — у #planner_container есть класс plan_change: change_group при
+ *            занятом редакторе возвращает false ДО выбора пункта (клик
+ *            отклонён), а при принятом класс снимается отложенно (draw через
+ *            50 мс, защитный таймер 5 с) — снятие и есть «завершение перехода».
+ */
+export function sheetNavStateInPage(sheet: string): { plan: string | null; active: boolean; busy: boolean } {
+  const oldNames: Record<string, string> = {
+    a: "init", b: "break_walls", c: "create_walls", water: "waterplan",
+    plaster: "shtukaturka", floor_cap: "styazhka",
+  };
+  const old = oldNames[sheet] ?? sheet;
+  const w = window as unknown as { plan?: unknown };
+  const plan = w.plan === undefined ? null : String(w.plan);
+  // #planner_container — утиной типизацией (бандл проверяет hasClass; в песочнице
+  // тестов HTMLElement может отсутствовать)
+  const container = document.querySelector("#planner_container") as { classList?: { contains?: (t: string) => boolean } } | null;
+  const busy = typeof container?.classList?.contains === "function" && container.classList.contains("plan_change") === true;
+  let active = false;
+  for (const el of document.querySelectorAll(".groups_navi_item")) {
+    const dp = (el as HTMLElement).dataset ? (el as HTMLElement).dataset["plan"] : undefined;
+    if ((dp === old || el.classList.contains(`plan_${old}`)) && el.classList.contains("active")) {
+      active = true;
+      break;
+    }
+  }
+  return { plan, active, busy };
+}
+
+/**
+ * M1 (448): переключение листа для PNG штатным кликом с ожиданием свободной
+ * навигации и одновременного подтверждения перехода (plan + активный пункт +
+ * снятие plan_change). change_group бандла отклоняет клик молча, когда у
+ * #planner_container есть класс plan_change (редактор занят: отложенный draw
+ * предыдущего перехода, автоматическое восстановление листа из cookie и т.п.),
+ * поэтому одиночный клик терял запрос на переключение. Отклонённый/перебитый
+ * клик повторяется после снятия гарда в пределах общего срока
+ * (PNG_SHEET_TIMEOUT_MS — больше защитного таймера 5 с change_group).
+ */
+async function switchSheetForPng(page: Page, sheet: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+  const state = async () =>
+    (await page.evaluate(sheetNavStateInPage, sheet).catch(() => null)) as
+      | { plan: string | null; active: boolean; busy: boolean }
+      | null;
   for (;;) {
-    const cur = await activePlan(page);
-    if (cur === expected) return cur;
-    if (Date.now() > deadline) return cur;
-    await new Promise((r) => setTimeout(r, 150));
+    // свободная навигация: change_group отклонит клик при plan_change
+    for (;;) {
+      const st = await state();
+      if (st === null) {
+        if (Date.now() >= deadline) {
+          throw new McpError("SITE_ERROR", `страница редактора не отвечает при переключении на лист «${sheet}»`, {
+            hint: "повторите; при повторении сверьте, что редактор открыт и не показывает модальное окно",
+          });
+        }
+        await delay(150);
+        continue;
+      }
+      if (!st.busy || Date.now() >= deadline) break;
+      await delay(150);
+    }
+    // штатный клик (единственное подтверждение перехода — ревью 443 №4)
+    const done = await page.evaluate(switchSheetInPage, { sheet, clickOnly: true }).catch(() => null);
+    if (done !== "click") {
+      throw new McpError("INVALID_ARGUMENT", `пункт меню листа «${sheet}» не найден в навигации редактора — PNG переключает лист только штатным кликом`, {
+        hint: "проверьте ключ листа (details.valid_sheets); переход через $Project.setPlanName не используется — он включает не все слои листа",
+      });
+    }
+    // ждать ОДНОВРЕМЕННО нужного window.plan, активного пункта и завершения
+    // перехода (гард plan_change снят); расхождение после снятия гарда —
+    // клик отклонён или перебит конкурирующим переходом — повтор
+    let settled = false;
+    while (Date.now() < deadline) {
+      const st = await state();
+      if (st === null) {
+        await delay(150);
+        continue;
+      }
+      if (st.plan === sheet && st.active && !st.busy) {
+        settled = true;
+        break;
+      }
+      if (!st.busy && (st.plan !== sheet || !st.active)) break; // повтор клика
+      await delay(150);
+    }
+    if (settled) return;
+    if (Date.now() >= deadline) {
+      const st = await state();
+      throw new McpError("SITE_ERROR", `редактор не переключился на лист «${sheet}» за ${Math.round(timeoutMs / 1000)} с (активный: ${st?.plan ?? "неизвестен"}, навигация ${st?.busy ? "занята" : "свободна"})`, {
+        hint: "повторите; при повторении сверьте бандл (change_group, getOldPlanName) и навигацию страницы",
+      });
+    }
   }
 }
 
@@ -638,7 +735,15 @@ export async function exportEditorPdf(
         if (a.requested === null) {
           // №1: эвристика редактора по текущей модели страницы (вызов метода
           // напрямую — без on(), чтобы не запускать рендер)
-          P.plans.forEach((p) => { p.print = false; });
+          // M2 (448): как on() — сбросить не только print, но и карту отбора
+          // экземпляров щитов: штатный getPlans_Current ДОБАВЛЯЕТ ключи в
+          // существующую shields (бандл 769), и без очистки карта предыдущего
+          // заказа на переиспользованной странице протекает в новый альбом
+          // (пустой щит прошлого экспорта оставался выбранным).
+          P.plans.forEach((p) => {
+            p.print = false;
+            if (p.sys === "shield") p.shields = {};
+          });
           if (typeof P.getPlans_Current === "function") P.getPlans_Current();
           const editorPicked = P.plans.filter((p) => p.print).map((p) => p.sys);
           // ревью 443 №3: штатный отбор КОНКРЕТНЫХ щитов — getPlans_Current
@@ -789,21 +894,12 @@ export async function exportEditorPng(page: Page, args: ExportPngArgs, objectId:
       // запасной setPlanName подтверждает собственное присваивание (plan/plans/
       // plan_group) и допускает печать со старыми слоями, поэтому здесь он
       // запрещён (clickOnly); общий адаптер рендера сохраняет прежнее поведение.
+      // M1 (448): клик с ожиданием свободной навигации и одновременного
+      // подтверждения (plan + активный пункт + снятие plan_change); при
+      // отклонении клик повторяется в switchSheetForPng.
       let sheetKey: string | null = null;
       if (args.sheet !== undefined) {
-        const done = await page.evaluate(switchSheetInPage, { sheet: args.sheet, clickOnly: true }).catch(() => null);
-        if (done !== "click") {
-          throw new McpError("INVALID_ARGUMENT", `пункт меню листа «${args.sheet}» не найден в навигации редактора — PNG переключает лист только штатным кликом`, {
-            hint: "проверьте ключ листа (details.valid_sheets); переход через $Project.setPlanName не используется — он включает не все слои листа",
-          });
-        }
-        // №6: сверка активного листа после штатного переключения
-        const cur = await waitActivePlan(page, args.sheet, 5000);
-        if (cur !== args.sheet) {
-          throw new McpError("SITE_ERROR", `редактор не переключился на лист «${args.sheet}» (активный: ${cur ?? "неизвестен"})`, {
-            hint: "повторите; при повторении сверьте бандл (getOldPlanName) и навигацию страницы",
-          });
-        }
+        await switchSheetForPng(page, args.sheet, args.sheetTimeoutMs ?? PNG_SHEET_TIMEOUT_MS);
         sheetKey = args.sheet;
       } else {
         // minor 10: без sheet отвечаем фактическим активным листом

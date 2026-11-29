@@ -83,7 +83,8 @@ export type EditorHandle = {
   planId: string;
   compat: CompatInfo;
   page: Page;
-  normalize(model: Record<string, unknown>, waitMs?: number): Promise<NormalizeResult>;
+  normalize(model: Record<string, unknown>, waitMs?: number, opts?: { suppressCookiePlan?: boolean }): Promise<NormalizeResult>;
+  /** Раскладка развёрток комнаты (этап 406); у старых моков может отсутствовать. */
   save(timeoutMs?: number): Promise<EditorSaveResult>;
   renderPng(options?: RenderOptions): Promise<Buffer>;
   /** Раскладка развёрток комнаты настоящим кодом редактора (этап 406). */
@@ -352,7 +353,7 @@ export function buildHandle(
     planId: expectedPlanId,
     compat,
     page,
-    async normalize(model, waitMs = 1200): Promise<NormalizeResult> {
+    async normalize(model, waitMs = 1200, opts?: { suppressCookiePlan?: boolean }): Promise<NormalizeResult> {
       failIfUnsafe();
       // ревью 378 №14/№15: граница передачи модели в Chromium — restore ниже
       // исполняет CustomPlans.restore → addIconToPage (innerHTML имени листа,
@@ -382,7 +383,7 @@ export function buildHandle(
         if (attempt > 0) await page.waitForTimeout(1200);
         await page.evaluate((arg) => {
           (window as unknown as { __remplanner_arg?: unknown }).__remplanner_arg = arg;
-        }, { model, waitMs });
+        }, { model, waitMs, noChangePlan: opts?.suppressCookiePlan === true });
         const res = (await page.evaluate(PAGE.restoreDrawCopy)) as
           | { restoreError: string; copy?: Record<string, unknown> }
           | (Omit<NormalizeResult, "model"> & { copy: Record<string, unknown> });

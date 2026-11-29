@@ -102,7 +102,7 @@ function cloneWallLabel(cloneWalls: ReadonlyArray<{ id: string; p1: Point; p2: P
 export type EditorLike = {
   objectId: string;
   planId: string;
-  normalize(model: Record<string, unknown>, waitMs?: number): Promise<NormalizeResult>;
+  normalize(model: Record<string, unknown>, waitMs?: number, opts?: { suppressCookiePlan?: boolean }): Promise<NormalizeResult>;
   save(timeoutMs?: number): Promise<EditorSaveResult>;
   renderPng(options?: RenderOptions): Promise<Buffer>;
   /** Раскладка развёрток комнаты (этап 406); у старых моков может отсутствовать. */
@@ -949,15 +949,19 @@ export class Workspace {
    * неудачное восстановление настроек) — редактор штатно закрывается, и
    * prepareEditor открывает его заново: на новой странице late-download старого
    * заказа не имеет подписчиков и не может завершить новый заказ.
+   * M1 (448): pngSheet — заданный лист экспорта PNG; подготовка подавляет
+   * автоматический переход редактора на лист из cookie (do_change_plan:false в
+   * обоих restore inject.js), чтобы отложенный change_group не занял навигацию
+   * перед штатным кликом и не вернул прежний лист после него.
    */
-  async prepareExportEditor(): Promise<{ editor: EditorLike; seen: Record<string, number> }> {
+  async prepareExportEditor(opts: { pngSheet?: string } = {}): Promise<{ editor: EditorLike; seen: Record<string, number> }> {
     if (this.editorInternal !== null) {
       const page = (this.editorInternal as { page?: unknown }).page;
       if (page && isPageDirty(page as never)) {
         await this.close();
       }
     }
-    return this.prepareEditor();
+    return this.prepareEditor({ suppressCookiePlan: opts.pngSheet !== undefined });
   }
 
   /**
@@ -968,12 +972,12 @@ export class Workspace {
    * правок (apply без save) страница отстаёт от рабочей модели — без этой
    * сверки экспорт выгружает устаревшую рабочую копию.
    */
-  async prepareEditor(): Promise<{ editor: EditorLike; seen: Record<string, number> }> {
+  async prepareEditor(opts: { suppressCookiePlan?: boolean } = {}): Promise<{ editor: EditorLike; seen: Record<string, number> }> {
     const editor = await this.ensureEditor();
     const expected = modelCounts(this.modelInternal!);
     const prepared = structuredClone(this.modelInternal!);
     prepareForRestore(prepared);
-    const norm = await editor.normalize(prepared as unknown as Record<string, unknown>);
+    const norm = await editor.normalize(prepared as unknown as Record<string, unknown>, undefined, opts);
     if ((norm.rooms ?? []).length > 0) this.roomsCache = norm.rooms!;
     // Счётчики «что видит редактор»: walls/openings/items/pillars/rigels — из
     // отчёта адаптера (after), остальные коллекции — из нормализованной модели,
