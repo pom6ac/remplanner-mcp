@@ -240,18 +240,16 @@ function removeLining(
     }
     removed++;
   }
-  if (removed === 0) {
-    const where = params.scope === "wall" ? ` на стене ${params.wallId}` : "";
-    throw new McpError("INVALID_ARGUMENT", `у комнаты нет штукатурки/изоляции${where} (текущее — model_get)`);
-  }
-  room[containerKey] = arr;
+  // без снятых записей модель не меняется (атомарность отказа: набивка скелетами
+  // пустых записей — не правка пользователя)
+  if (removed > 0) room[containerKey] = arr;
   return { parts: removed };
 }
 
 function removeCeilingEntry(room: RoomRec, key: "plasters_ceilings" | "isolations_ceilings"): number {
   const arr = Array.isArray(room[key]) ? [...(room[key] as Array<Record<string, unknown>>)] : [];
   if (arr.length === 0 || arr.every((e) => (e as Record<string, unknown> | undefined)?.["exist"] !== true)) {
-    throw new McpError("INVALID_ARGUMENT", "у комнаты нет потолочной штукатурки/изоляции (текущее — model_get)");
+    return 0;
   }
   const roomPoly = (room.polygon ?? room.points ?? []) as Point[];
   const poly = roomPoly.length >= 3 ? roomPoly.map((p) => ({ x: r2(p.x), y: r2(p.y) })) : undefined;
@@ -272,23 +270,21 @@ export function applyPlaster(model: Model, roomRef: string, params: LiningApplyP
   return applyLining(model, roomRef, "plasters", PLASTER_KINDS, params);
 }
 
-/** Снять штукатурку комнаты: со всех рёбер/потолка или только со стороны стены.
- *  kind-фильтр не нужен: ластик remove_plaster снимает всё нанесённое
- *  (click-семантика 430b — снятие вернуло исходное состояние). */
+/** Снять штукатурку комнаты: со всех рёбер И потолка (scope=room; ластик обоих
+ *  листов снимает всё нанесённое — клик-семантика 430b, находка живой пробы 450
+ *  прогон 1: потолочная запись без этого оставалась живой) или только со стороны
+ *  стены (scope=wall; потолочные записи не привязаны к стене — не трогаются).
+ *  layer — снять только слой настенных частей. Нет ни одной снятой записи — отказ. */
 export function removePlaster(model: Model, roomRef: string, params: { scope: PlasterIsolationScope; wallId?: string; layer?: number }): LiningResult {
   const { room } = resolveRoom(model, roomRef);
-  // потолочные записи снимаются, когда просят комнату целиком и настенных записей нет
-  if (params.scope === "room") {
-    const edges = Array.isArray(room.edges) ? (room.edges as unknown[]).length : 0;
-    const arr = Array.isArray(room["plasters"]) ? room["plasters"] as Array<Record<string, unknown>> : [];
-    const hasWall = arr.some((e, i) => i < edges && (e as Record<string, unknown> | undefined)?.["exist"] === true);
-    const ceilings = Array.isArray(room["plasters_ceilings"]) ? room["plasters_ceilings"] as Array<Record<string, unknown>> : [];
-    const hasCeiling = ceilings.some((e) => (e as Record<string, unknown> | undefined)?.["exist"] === true);
-    if (!hasWall && hasCeiling) {
-      return { parts: removeCeilingEntry(room, "plasters_ceilings") };
-    }
+  const walls = removeLining(model, roomRef, "plasters", params).parts;
+  // потолок снимается только полным снятием (layer относится к настенным частям)
+  const ceiling = params.scope === "room" && params.layer === undefined ? removeCeilingEntry(room, "plasters_ceilings") : 0;
+  if (walls + ceiling === 0) {
+    const where = params.scope === "wall" ? ` на стене ${params.wallId}` : "";
+    throw new McpError("INVALID_ARGUMENT", `у комнаты нет штукатурки${where} (текущее — model_get)`);
   }
-  return removeLining(model, roomRef, "plasters", params);
+  return { parts: walls + ceiling };
 }
 
 /** Нанести изоляцию (лист «Изоляция»; PRO): те же scope-правила. */
@@ -296,9 +292,15 @@ export function applyIsolation(model: Model, roomRef: string, params: LiningAppl
   return applyLining(model, roomRef, "isolations", ISOLATION_KINDS, params);
 }
 
-/** Снять изоляцию комнаты: со всех рёбер или только со стороны стены. */
+/** Снять изоляцию комнаты: со всех рёбер или только со стороны стены.
+ *  Нет записей — отказ. */
 export function removeIsolation(model: Model, roomRef: string, params: { scope: PlasterIsolationScope; wallId?: string; layer?: number }): LiningResult {
-  return removeLining(model, roomRef, "isolations", params);
+  const removed = removeLining(model, roomRef, "isolations", params).parts;
+  if (removed === 0) {
+    const where = params.scope === "wall" ? ` на стене ${params.wallId}` : "";
+    throw new McpError("INVALID_ARGUMENT", `у комнаты нет изоляции${where} (текущее — model_get)`);
+  }
+  return { parts: removed };
 }
 
 // ---------- компактный вывод для model_get ----------

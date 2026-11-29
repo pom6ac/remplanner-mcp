@@ -178,8 +178,20 @@ test("450: потолочная штукатурка — plasters_ceilings[0] в
 
 // ---------- remove ----------
 
-test("450: remove — layer-only снятие сохраняет другие слои; scope=wall снимает только свою стену; повторное — отказ", () => {
+test("450: remove (находка пробы 450-1) — scope=room снимает и настенные записи, и потолочную одним вызовом", () => {
   const m = corridorModel();
+  const rid = firstRoomId(m);
+  applyPlaster(m, rid, { scope: "wall", wallId: firstWallOf(m), kind: "plaster_visual" });
+  applyPlaster(m, rid, { scope: "room", kind: "plaster_full_ceiling" });
+  const room = roomsOf(m)[rid]!;
+  const rm = removePlaster(m, rid, { scope: "room" });
+  assert.equal(rm.parts, 2, "сняты и стена, и потолок");
+  assert.ok((room["plasters"] as Array<Record<string, unknown>>).every((e) => e["exist"] === false));
+  assert.ok((room["plasters_ceilings"] as Array<Record<string, unknown>>).every((e) => e["exist"] === false), "потолочная запись снята — иначе она остаётся живой на сервере");
+  assert.throws(() => removePlaster(m, rid, { scope: "room" }), (e: unknown) => e instanceof McpError && e.code === "INVALID_ARGUMENT");
+});
+
+test("450: remove — layer-only снятие сохраняет другие слои; scope=wall снимает только свою стену; повторное — отказ", () => {  const m = corridorModel();
   const rid = firstRoomId(m);
   applyPlaster(m, rid, { scope: "room", kind: "plaster_visual", layer: 1 });
   applyPlaster(m, rid, { scope: "room", kind: "plaster_full", layer: 2 });
