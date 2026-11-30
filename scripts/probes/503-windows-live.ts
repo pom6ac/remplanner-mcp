@@ -153,42 +153,55 @@ try {
   const devSigBefore = sig(devBefore.model);
   const roSigBefore = sig(roBefore.model);
 
-  // 1) project_open БЕЗ plan_id → планировка из cookie object_plan_id
+  const cookieStatus = (): string => {
+    const s = ctx.session();
+    const val = (name: string): string =>
+      (s.cookies as { name: string; value: string }[]).find((c) => c.name === name)?.value ?? "";
+    return `object_id_match=${val("object_id") === ids.objectId ? "yes" : "no"} object_plan_id_present=${val("object_plan_id") !== "" ? "yes" : "no"}`;
+  };
+  const renderAndReport = async (tag: string): Promise<void> => {
+    const rendered = await call("render_plan", {});
+    if (rendered.isError || !rendered.image) {
+      const code = typeof rendered.json["code"] === "string" ? rendered.json["code"] : "unknown";
+      log(`render_plan[${tag}]: error code=${code}`);
+      throw new Error(`render_plan[${tag}] не отдал PNG`);
+    }
+    const pngBuf = Buffer.from(rendered.image.data, "base64");
+    writeFileSync(join(ROOT_DIR(), ".orca-reports/tmp", `503-render-${runN}-${tag}.png`), pngBuf);
+    const png = decodePng(pngBuf);
+    const frac = nonWhiteFraction(png);
+    log(`png_size[${tag}]: ${pngBuf.length}`);
+    log(`png_pixels[${tag}]: ${png.width}x${png.height}`);
+    log(`nonwhite_frac[${tag}]: ${(frac * 100).toFixed(2)}%`);
+    check(frac > 0.01, `nonwhite>1%[${tag}]: ${frac > 0.01 ? "yes" : "no"}`);
+    check(rendered.image.mimeType === "image/png", `mime[${tag}]: image/png`);
+  };
+
+  // (а) прогрев: project_open с ЯВНЫМ plan_id (обновляет cookies на dev-пару)
+  const warm = await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
+  if (warm.isError) {
+    const code = typeof warm.json["code"] === "string" ? warm.json["code"] : "unknown";
+    log(`project_open[explicit]: error code=${code}`);
+    throw new Error("project_open[explicit] не удался (детали в отладке вне лога)");
+  }
+  const warmPlan = String((warm.json["project"] as Record<string, unknown> | undefined)?.["planId"] ?? "");
+  const warmWarnings = (warm.json["warnings"] ?? []) as unknown[];
+  check(warmPlan === ids.planId, `plan_open[explicit]: ${warmPlan === ids.planId ? "yes" : "no"} (warnings_count=${warmWarnings.length})`);
+  log(`cookie после (а): ${cookieStatus()}`);
+  await renderAndReport("a");
+
+  // (б) переоткрытие БЕЗ plan_id → планировка из cookie object_plan_id
   const opened = await call("project_open", { object_id: ids.objectId });
   if (opened.isError) {
     const code = typeof opened.json["code"] === "string" ? opened.json["code"] : "unknown";
-    log(`project_open: error code=${code}`);
-    throw new Error("project_open не удался (детали в отладке вне лога)");
+    log(`project_open[no-plan]: error code=${code}`);
+    throw new Error("project_open[no-plan] не удался (детали в отладке вне лога)");
   }
   const openedPlan = String((opened.json["project"] as Record<string, unknown> | undefined)?.["planId"] ?? "");
   const warnings = (opened.json["warnings"] ?? []) as unknown[];
-  // диагностика выбора планировки — только статусы да/нет и номер плана dev-объекта
-  const session = ctx.session();
-  const cookieVal = (name: string): string =>
-    (session.cookies as { name: string; value: string }[]).find((c) => c.name === name)?.value ?? "";
-  const cookieObjectMatches = cookieVal("object_id") === ids.objectId;
-  const cookiePlanPresent = cookieVal("object_plan_id") !== "";
-  log(`cookie: object_id_match=${cookieObjectMatches ? "yes" : "no"} object_plan_id_present=${cookiePlanPresent ? "yes" : "no"}`);
-  log(`opened_plan_id: ${openedPlan}`);
-  check(openedPlan === ids.planId, `plan_match: ${openedPlan === ids.planId ? "yes" : "no"} (warnings_count=${warnings.length})`);
-
-  // 2) render_plan → PNG (файл сохраняется для отчёта, НЕ открывается)
-  const rendered = await call("render_plan", {});
-  if (rendered.isError || !rendered.image) {
-    const code = typeof rendered.json["code"] === "string" ? rendered.json["code"] : "unknown";
-    log(`render_plan: error code=${code}`);
-    throw new Error("render_plan не отдал PNG");
-  }
-  const pngBuf = Buffer.from(rendered.image.data, "base64");
-  const pngPath = join(ROOT_DIR(), ".orca-reports/tmp", `503-render-${runN}.png`);
-  writeFileSync(pngPath, pngBuf);
-  const png = decodePng(pngBuf);
-  const frac = nonWhiteFraction(png);
-  log(`png_size: ${pngBuf.length}`);
-  log(`png_pixels: ${png.width}x${png.height}`);
-  log(`nonwhite_frac: ${(frac * 100).toFixed(2)}%`);
-  check(frac > 0.01, `nonwhite>1%: ${frac > 0.01 ? "yes" : "no"}`);
-  check(rendered.image.mimeType === "image/png", "mime: image/png");
+  log(`cookie перед (б): ${cookieStatus()}`);
+  check(openedPlan === ids.planId, `plan_match[no-plan]: ${openedPlan === ids.planId ? "yes" : "no"} (warnings_count=${warnings.length})`);
+  await renderAndReport("b");
 
   // 3) sig после (GET): dev и READONLY
   const devAfter: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
