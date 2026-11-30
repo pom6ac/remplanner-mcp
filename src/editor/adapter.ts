@@ -97,9 +97,13 @@ export type EditorHandle = {
   close(): Promise<void>;
 };
 
-/** Аргументы мастера щитка для страницы (этап 486): DOM-настройки диалога — явные. */
+/** Аргументы мастера щитка для страницы (этап 488): уникальная пара (ключ записи
+ *  + id предмета), модель для отката страницы при побочном эффекте, DOM-настройки
+ *  диалога — явные. */
 export type ShieldAutoBuildOpts = {
+  shield_key: string;
   shield_item_id: string;
+  model: Record<string, unknown>;
   voltage: boolean;
   socket: boolean;
   counter: boolean;
@@ -107,7 +111,8 @@ export type ShieldAutoBuildOpts = {
   type_build: "uzo" | "diff";
 };
 
-/** Сырой ответ страницы мастера воды (этап 486): только id и ключи l10n. */
+/** Сырой ответ страницы мастера воды (этап 488): только id и ключи l10n;
+ *  poll_timeout — счётчики копии не сошлись за отведённое время (хост отказывает). */
 export type WaterAutoBuildRaw = {
   built: boolean;
   error: string | null;
@@ -115,15 +120,18 @@ export type WaterAutoBuildRaw = {
   created_items: string[];
   removed_items: string[];
   created_pipes: string[];
+  poll_timeout?: boolean;
   copy: Record<string, unknown>;
 };
 
-/** Сырой ответ страницы мастера щитка (этап 486). */
+/** Сырой ответ страницы мастера щитка (этап 488). */
 export type ShieldAutoBuildRaw = {
   found: boolean;
   built: boolean;
   error: string | null;
   shield_key: string | null;
+  settings: Record<string, unknown> | null;
+  poll_timeout?: boolean;
   copy: Record<string, unknown>;
 };
 
@@ -590,18 +598,27 @@ export function buildHandle(
       }, opts);
       const res = (await page.evaluate(PAGE.waterAutoBuild)) as WaterAutoBuildRaw;
       failIfUnsafe();
+      if (res.error === "editor_incompatible") {
+        throw new McpError("EDITOR_INCOMPATIBLE", "в редакторе нет запрошенных глобалов мастера водоснабжения (build_santeh_nodes/build_santeh_pipes) — страница не изменена");
+      }
       if (res.error) {
         throw new McpError("SITE_ERROR", `мастер водоснабжения не сработал (${res.error}) — модель страницы не изменена или частично изменена, повторите`, {
           hint: "при повторении сверьте бандл (build_santeh_nodes/build_santeh_pipes, проба 430 п.4)",
+        });
+      }
+      if (res.poll_timeout) {
+        throw new McpError("EDITOR_COPY_UNSTABLE", "копия страницы не сошлась с живыми словарями редактора за отведённое время — результат мастера не принимается, повторите", {
+          hint: "при повторении сверьте модель (model_get) — рабочая модель не менялась (preview)",
         });
       }
       return res;
     },
     async shieldAutoBuild(opts: ShieldAutoBuildOpts): Promise<ShieldAutoBuildRaw> {
       failIfUnsafe();
-      // shield_item_id — только как данные (window-аргумент); формат ключа проверен здесь (fail-closed)
-      if (!/^[\w-]+$/.test(opts.shield_item_id)) {
-        throw new McpError("INVALID_ARGUMENT", "id предмета-щитка не формата редактора");
+      // shield_item_id/shield_key — только как данные (window-аргумент); формат
+      // ключа проверен здесь (fail-closed)
+      if (!/^[\w-]+$/.test(opts.shield_item_id) || (opts.shield_key !== "" && !/^[\w-]+$/.test(opts.shield_key))) {
+        throw new McpError("INVALID_ARGUMENT", "id предмета/ключ записи щитка не формата редактора");
       }
       await page.evaluate(PAGE.clearFog);
       await page.evaluate((arg) => {
@@ -610,11 +627,29 @@ export function buildHandle(
       const res = (await page.evaluate(PAGE.shieldAutoBuild)) as ShieldAutoBuildRaw;
       failIfUnsafe();
       if (res.error === "shield_not_found") {
-        throw new McpError("NOT_FOUND", `в редакторе нет записи щитка для предмета ${opts.shield_item_id} после синхронизации — создайте предмет-щиток и запись конструктора (shield_rail_add) и повторите`);
+        throw new McpError("NOT_FOUND", `в редакторе нет записи щитка (ключ ${opts.shield_key === "" ? "по предмету " + opts.shield_item_id : opts.shield_key}) после синхронизации — создайте предмет-щиток и запись конструктора (shield_rail_add) и повторите`);
+      }
+      if (res.error === "shield_pair_mismatch" || res.error === "shield_ambiguous") {
+        throw new McpError("SHIELD_AMBIGUOUS", `страница отвергла пару (ключ записи + id предмета) щитка (${res.error}) — до вызова мастера; модель страницы не изменена`, {
+          hint: "проверьте записи щитка (model_get) — уникальная пара обязательна",
+        });
+      }
+      if (res.error === "settings_mismatch") {
+        throw new McpError("INVALID_ARGUMENT", "настройки диалога щитка на странице не совпали с запрошенными — мастер не вызывался, страница восстановлена");
+      }
+      if (res.error === "shield_side_effect") {
+        throw new McpError("SHIELD_SIDE_EFFECT", "после мастера изменилась не только целевая запись щитка — страница откатена, результат не принимается", {
+          hint: "повторите preview; при повторении сверьте бандл ($ShieldBuilder.build, проба 430 п.4)",
+        });
       }
       if (!res.found || res.error !== null) {
         throw new McpError("SITE_ERROR", `мастер щитка не сработал (${res.error ?? "no_shield_builder"}) — страница могла быть изменена, повторите`, {
           hint: "при повторении сверьте бандл ($ShieldBuilder.build, проба 430 п.4); щиток деструктивен — проверьте модель (model_get) перед повтором",
+        });
+      }
+      if (res.poll_timeout) {
+        throw new McpError("EDITOR_COPY_UNSTABLE", "копия страницы не стабилизировалась после мастера щитка — результат не принимается, повторите", {
+          hint: "при повторении сверьте модель (model_get) — рабочая модель не менялась (preview)",
         });
       }
       return res;

@@ -16,18 +16,17 @@ import { isPageDirty } from "./export.ts";
 import {
   SHIELD_DIALOG_DEFAULTS,
   assertRoomsExist,
-  resolveShieldTarget,
+  resolveShieldPair,
   shieldContent,
   shieldContentSummary,
   shieldIsEmpty,
   shieldModuleIds,
-  waterCreatedEntries,
+  waterDiff,
   waterOutOfScope,
+  wizardPreviewToken,
   type ShieldAutoBuildResult,
   type WaterAutoBuildResult,
 } from "./wizards.ts";
-import { deleteItem } from "./model/items.ts";
-import { deletePipe } from "./model/pipes.ts";
 import { replaceEntityCollections } from "./model/collections.ts";
 
 // Канонические помощники переехали в src/model/canonical.ts, тип SaveOutcome —
@@ -233,6 +232,20 @@ export class Workspace {
    *  а не от базы, где правки ещё не сохранены. Сырые правки модели мимо
    *  инструментов сюда не попадают. */
   private roomFieldEdited = new Set<string>();
+  /** Незакрытый preview двухфазного мастера (этап 488): результат мастера в
+   *  странице, токен (хеш модели до + хеш результата), скоуп room_ids. Применяется
+   *  только mode:"apply" с этим токеном и неизменённой моделью (STALE_PREVIEW);
+   *  любое другое изменение модели через apply делает токен недействительным. */
+  private wizardPreview: {
+    token: string;
+    kind: "water" | "shield";
+    baseHash: string;
+    roomIds: string[];
+    result: Model;
+    shield: { key: string; itemId: string; record: Record<string, unknown> } | null;
+    built?: { nodes: boolean; pipes: boolean };
+    warnings: string[];
+  } | null = null;
 
   /** Отметить комнату с правкой пользовательских полей (этап 347). */
   markRoomFieldEdited(roomId: string): void {
@@ -1113,14 +1126,19 @@ export class Workspace {
   }
 
   /**
-   * Забор результата мастера в рабочую модель (этап 486): модель страницы после
-   * мастера (copy('server')) заменяет коллекции рабочей копии. Санity-гард:
-   * стены (осевые отрезки), колонны, ригели и комнаты мастер менять не должен —
-   * расхождение означает, что страница была не в состоянии рабочей модели,
-   * и замену рабочей копии мы не делаем.
+   * Сверка копии страницы с рабочей моделью (этап 488; ревью 487 №5): оси стен,
+   * комнаты; каждая коллекция реестра ВНЕ допустимых для мастера — по набору id
+   * (потеря/появление чужой сущности — отказ: пропажа соседнего щитка, предмета,
+   * проёма и т.д. раньше проходила проверку). deep — коллекции, сверяемые по
+   * содержимому записей, а не только по id (щитки для воды).
    */
-  private takeWizardModel(wizardCopy: Record<string, unknown>, what: string): Model {
-    const base = this.modelInternal!;
+  private assertWizardCopy(
+    base: Model,
+    wizardCopy: Record<string, unknown>,
+    allowed: ReadonlySet<string>,
+    deep: ReadonlySet<string>,
+    what: string,
+  ): void {
     const baseWalls = wallAxisSegments(base.walls);
     const nextWalls = wallAxisSegments((wizardCopy["walls"] ?? {}) as never);
     const mismatch: string[] = [];
@@ -1128,11 +1146,20 @@ export class Workspace {
       mismatch.push(`стены: осевые отрезки ${baseWalls.length} → ${nextWalls.length}`);
     }
     const idSet = (v: unknown): Set<string> => new Set(Object.keys((v ?? {}) as object));
-    for (const coll of ["pillars", "rigels"] as const) {
+    for (const coll of MODEL_ENTITY_COLLECTIONS) {
+      if (allowed.has(coll)) continue;
       const a = idSet((base as unknown as Record<string, unknown>)[coll]);
       const b = idSet(wizardCopy[coll]);
       for (const id of a) if (!b.has(id)) mismatch.push(`${coll}: потерян ${id}`);
       for (const id of b) if (!a.has(id)) mismatch.push(`${coll}: новый ${id}`);
+      if (deep.has(coll)) {
+        const ra = ((base as unknown as Record<string, unknown>)[coll] ?? {}) as Record<string, unknown>;
+        const rb = (wizardCopy[coll] ?? {}) as Record<string, unknown>;
+        for (const id of a) {
+          if (!b.has(id)) continue;
+          if (JSON.stringify(ra[id]) !== JSON.stringify(rb[id])) mismatch.push(`${coll}: изменён ${id}`);
+        }
+      }
     }
     const baseRooms = ((base as unknown as Record<string, unknown>)["rooms2"] ?? (base as unknown as Record<string, unknown>)["rooms1"]) as Record<string, unknown> | undefined;
     const nextRooms = (wizardCopy["rooms2"] ?? wizardCopy["rooms1"]) as Record<string, unknown> | undefined;
@@ -1144,18 +1171,45 @@ export class Workspace {
         hint: "повторите операцию; при повторении сверьте модель (model_get) и не сохраняйте проект",
       });
     }
-    const next = toModel(structuredClone(wizardCopy));
-    return next;
+  }
+
+  /** Незакрытый preview двухфазного мастера (этап 488): сверка токена и модели. */
+  private wizardApplyPending(kind: "water" | "shield", token: string | undefined): NonNullable<Workspace["wizardPreview"]> {
+    if (!this.project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
+    if (!token) {
+      throw new McpError("INVALID_ARGUMENT", "нужен preview_token: сначала выполните мастера с mode:'preview' (по умолчанию), затем mode:'apply' с его токеном");
+    }
+    const pending = this.wizardPreview;
+    if (!pending || pending.kind !== kind || pending.token !== token) {
+      throw new McpError("INVALID_ARGUMENT", `preview_token не действителен для ${kind}_auto_build: сначала выполните mode:'preview' и передайте его токен`);
+    }
+    if (modelHash(this.modelInternal!) !== pending.baseHash) {
+      this.wizardPreview = null;
+      throw new McpError("STALE_PREVIEW", "модель изменилась с момента preview — токен недействителен; выполните preview заново (результат прошлого preview не применяется)");
+    }
+    return pending;
   }
 
   /**
-   * Мастер «Построить узлы/трубы водоснабжения» (этап 486): prepareEditor (синхронизация
-   * рабочей модели со страницей, как перед экспортом) → build_santeh_nodes/build_santeh_pipes
-   * в странице → копия страницы забирается в рабочую модель → дифф. room_ids — фильтр
-   * результата: созданное вне перечисленных комнат удаляется (мастер строит по всему
-   * проекту). На сайт не пишет — сохранение штатным project_save.
+   * Мастер «Построить узлы/трубы водоснабжения» — ДВУХФАЗНЫЙ (этап 488; решение
+   * координатора п.1/п.2): mode:'preview' (по умолчанию) исполняет мастера в
+   * странице на синхронизированной копии — рабочая модель и сайт НЕ меняются;
+   * ответ — полный дифф по всему проекту (добавлено/удалено/перенесено/объединено)
+   * и preview_token. mode:'apply' + preview_token применяет ровно этот результат,
+   * если модель не изменилась с preview (STALE_PREVIEW); дифф, удаляющий/переносящий/
+   * объединяющий СУЩЕСТВУЮЩИЕ элементы, требует confirm_destructive:true;
+   * room_ids — только фильтр проверки: затронутое вне выбранных комнат —
+   * OUT_OF_SCOPE_CHANGES с перечнем, без частичного применения.
    */
-  async waterAutoBuild(args: { nodes?: boolean; pipes?: boolean; room_ids?: string[] }): Promise<WaterAutoBuildResult> {
+  async waterAutoBuild(args: {
+    nodes?: boolean;
+    pipes?: boolean;
+    room_ids?: string[];
+    mode?: "preview" | "apply";
+    preview_token?: string;
+    confirm_destructive?: boolean;
+  }): Promise<WaterAutoBuildResult> {
+    if (args.mode === "apply") return this.waterApply(args);
     if (!this.project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
     const nodes = args.nodes ?? true;
     const pipes = args.pipes ?? true;
@@ -1182,76 +1236,109 @@ export class Workspace {
     if (this.modelInternal !== base) {
       throw new McpError("INTERNAL", "рабочая модель изменилась во время работы мастера — повторите");
     }
-    return this.apply("water_auto_build", (m) => {
-      const next = this.takeWizardModel(raw.copy, "мастер водоснабжения");
-      replaceEntityCollections(m, next);
-      const created = waterCreatedEntries(m, raw.created_items, raw.created_pipes);
-      const removedOutOfScope = { items: 0, pipes: 0 };
-      const scopeWarnings: string[] = [];
-      if (roomIds.length > 0) {
-        const out = waterOutOfScope(m, created, raw.created_pipes, roomIds);
-        // удаление вне скоупа: сначала предметы (узлы/коллекторы — каскад труб как
-        // в редакторе), затем оставшиеся трубы вне скоупа
-        for (const iid of out.item_ids) {
-          if ((m.items ?? {})[iid]) {
-            deleteItem(m, iid);
-            removedOutOfScope.items++;
-          }
-        }
-        for (const pid of out.pipe_ids) {
-          if ((m.pipes ?? {})[pid]) {
-            deletePipe(m, pid);
-            removedOutOfScope.pipes++;
-          }
-        }
-        if (removedOutOfScope.items > 0 || removedOutOfScope.pipes > 0) {
-          scopeWarnings.push(`water_auto_build_scope: мастер строит по всему проекту — созданное вне перечисленных комнат удалено (предметы: ${removedOutOfScope.items}, трубы: ${removedOutOfScope.pipes})`);
-        }
+    // копия страницы не сошлась с живыми словарями за отведённое время — не принимается
+    // (ревью 487 №5: выход по таймауту с несовпадением счётчиков раньше возвращал копию)
+    if (raw.poll_timeout) {
+      throw new McpError("EDITOR_COPY_UNSTABLE", "копия страницы не сошлась с живыми словарями редактора за отведённое время — результат мастера не принимается, повторите", {
+        hint: "при повторении сверьте модель (model_get) — рабочая модель не менялась (preview)",
+      });
+    }
+    // сверка копии страницы: вне items/pipes — по id (щитки — по содержимому записей)
+    this.assertWizardCopy(base, raw.copy, new Set(["items", "pipes"]), new Set(["shields"]), "мастер водоснабжения");
+    const next = toModel(structuredClone(raw.copy));
+    const baseHash = modelHash(base);
+    const token = wizardPreviewToken("water", baseHash, modelHash(next));
+    const diff = waterDiff(base, next);
+    const outOfScope = roomIds.length > 0 ? waterOutOfScope(next, diff, roomIds) : null;
+    this.wizardPreview = { token, kind: "water", baseHash, roomIds, result: next, shield: null, built: { nodes, pipes }, warnings: [...raw.warnings] };
+    return {
+      mode: "preview",
+      preview_token: token,
+      built: { nodes, pipes },
+      ...diff,
+      out_of_scope: outOfScope,
+      warnings: [...raw.warnings],
+      message:
+        "preview: узлы/трубы воды построены в странице на копии — рабочая модель и сайт НЕ изменены; " +
+        "примените mode:'apply' с этим preview_token" +
+        (roomIds.length > 0 ? ` (room_ids=[${roomIds.join(", ")}] — только фильтр проверки: затронутое вне выбранных комнат отклонит apply — OUT_OF_SCOPE_CHANGES)` : "") +
+        "; на сайт — project_save после apply",
+    } satisfies WaterAutoBuildResult;
+  }
+
+  /** apply воды (этап 488): строго результат preview, без частичного применения. */
+  private waterApply(args: { preview_token?: string; confirm_destructive?: boolean }): WaterAutoBuildResult {
+    const pending = this.wizardApplyPending("water", args.preview_token);
+    const current = this.modelInternal!;
+    const diff = waterDiff(current, pending.result);
+    const destructive =
+      diff.removed_items.length > 0 || diff.removed_pipes.length > 0 || diff.moved_nodes.length > 0 || diff.merged_nodes.length > 0;
+    if (destructive && args.confirm_destructive !== true) {
+      throw new McpError(
+        "WILL_DELETE",
+        `дифф мастера удаляет/переносит/объединяет СУЩЕСТВУЮЩИЕ элементы: предметы ${diff.removed_items.length}, трубы ${diff.removed_pipes.length}, перенесено ${diff.moved_nodes.length}, объединено ${diff.merged_nodes.length} — подтвердите confirm_destructive: true либо выполните preview заново`,
+        {
+          hint: "см. ответ preview: removed_items/removed_pipes/moved_nodes/merged_nodes",
+          details: { removed_items: diff.removed_items.map((e) => e.id), removed_pipes: diff.removed_pipes.map((e) => e.id), moved_nodes: diff.moved_nodes.map((e) => e.id), merged_nodes: diff.merged_nodes },
+        },
+      );
+    }
+    if (pending.roomIds.length > 0) {
+      const out = waterOutOfScope(pending.result, diff, pending.roomIds);
+      if (out.item_ids.length > 0 || out.pipe_ids.length > 0) {
+        throw new McpError(
+          "OUT_OF_SCOPE_CHANGES",
+          `мастер затронул сущности вне выбранных комнат (room_ids): предметы ${out.item_ids.length}, трубы ${out.pipe_ids.length} — применение отказано ЦЕЛИКОМ, частичного применения нет`,
+          {
+            hint: "выполните preview без room_ids (весь проект) либо в другом скоупе",
+            details: out,
+          },
+        );
       }
-      const warnings = [...raw.warnings, ...scopeWarnings];
+    }
+    const warnings = [...pending.warnings];
+    this.wizardPreview = null;
+    return this.apply("water_auto_build", (m) => {
+      replaceEntityCollections(m, pending.result);
       return {
-        built: { nodes, pipes },
-        created_nodes: created.nodes,
-        created_collectors: created.collectors,
-        created_pipes: created.pipes,
-        removed_out_of_scope: removedOutOfScope,
+        mode: "apply",
+        built: pending.built ?? { nodes: true, pipes: true },
+        ...diff,
+        out_of_scope: null,
         warnings,
         message:
-          "узлы/трубы воды построены редактором (результат — черновик: мастер не заменяет проектирование водоснабжения); " +
+          "узлы/трубы воды применены из preview (результат — черновик: мастер не заменяет проектирование водоснабжения); " +
           "на сайт — project_save",
       } satisfies WaterAutoBuildResult;
     });
   }
 
   /**
-   * Мастер «Построить автоматически» электрощитка (этап 486): prepareEditor →
-   * $ShieldBuilder.build() в странице → копия страницы в рабочую модель → дифф
-   * по группам модулей. ДЕСТРУКТИВЕН: непустой щиток стирается — без
-   * confirm_overwrite отказ WILL_DELETE с перечнем того, что будет стёрто.
+   * Мастер «Построить автоматически» электрощитка — ДВУХФАЗНЫЙ (этап 488; решение
+   * координатора п.1/п.3): mode:'preview' (по умолчанию) исполняет $ShieldBuilder.build()
+   * в странице — рабочая модель и сайт НЕ меняются; ответ — дифф записи щитка
+   * (will_delete — что будет стёрто) и preview_token. mode:'apply' + preview_token
+   * применяет ровно эту запись, если модель не изменилась (STALE_PREVIEW); если
+   * щиток был не в штатной начальной структуре — confirm_destructive:true.
+   * Цель — уникальная пара (ключ записи щитка + ID предмета); страница проверяет
+   * единственность и «изменилась только целевая запись» (иначе откат страницы);
+   * хост перепроверяет обе защиты по копии.
    */
   async shieldAutoBuild(args: {
     shield_id: string;
-    confirm_overwrite?: boolean;
+    mode?: "preview" | "apply";
+    preview_token?: string;
+    confirm_destructive?: boolean;
     voltage?: boolean;
     socket?: boolean;
     counter?: boolean;
     type_build?: "uzo" | "diff";
     phase?: string;
   }): Promise<ShieldAutoBuildResult> {
+    if (args.mode === "apply") return this.shieldApply(args);
     if (!this.project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
-    // цель и гард деструктивности — по рабочей модели, до редактора/офлайн-проверки
-    const target = resolveShieldTarget(this.modelInternal!, args.shield_id);
-    const before = shieldContent(target.shield);
-    if (!shieldIsEmpty(before) && args.confirm_overwrite !== true) {
-      throw new McpError(
-        "WILL_DELETE",
-        `щиток ${args.shield_id} не пуст — мастер ($ShieldBuilder.build) СТИРАЕТ текущие рейки/модули/ввод/провода: ${shieldContentSummary(before)}`,
-        {
-          hint: "проверьте содержимое (model_get) и повторите с confirm_overwrite: true — либо откажитесь",
-          details: { shield_id: args.shield_id, will_delete: before },
-        },
-      );
-    }
+    // цель — уникальная пара (ключ записи + id предмета) — по рабочей модели, до редактора
+    const pair = resolveShieldPair(this.modelInternal!, args.shield_id);
     if (this.offline) {
       throw new McpError("INVALID_ARGUMENT", "мастера автопостроения выполняет редактор — в офлайн-режиме они недоступны");
     }
@@ -1268,7 +1355,9 @@ export class Workspace {
     }
     const d = SHIELD_DIALOG_DEFAULTS;
     const raw = await editor.shieldAutoBuild({
-      shield_item_id: target.item_id,
+      shield_key: pair.shield_key,
+      shield_item_id: pair.item_id,
+      model: base as unknown as Record<string, unknown>,
       voltage: args.voltage ?? d.voltage,
       socket: args.socket ?? d.socket,
       counter: args.counter ?? d.counter,
@@ -1278,21 +1367,104 @@ export class Workspace {
     if (this.modelInternal !== base) {
       throw new McpError("INTERNAL", "рабочая модель изменилась во время работы мастера — повторите");
     }
+    if (raw.poll_timeout) {
+      throw new McpError("EDITOR_COPY_UNSTABLE", "копия страницы не стабилизировалась после мастера щитка — результат не принимается, повторите preview");
+    }
+    console.error("DBG raw keys:", Object.keys(raw ?? {}).join(","), "hasCopy:", raw && "copy" in raw, "shield_key:", raw.shield_key);
+    // сверка копии страницы: вне shields — по набору id
+    this.assertWizardCopy(base, raw.copy, new Set(["shields"]), new Set(), "мастер щитка");
+    const copyShields = (raw.copy["shields"] ?? {}) as Record<string, Record<string, unknown>>;
+    const key = raw.shield_key && raw.shield_key !== "" ? raw.shield_key : pair.shield_key;
+    if (!key || !copyShields[key]) {
+      throw new McpError("EDITOR_COPY_UNSTABLE", `в копии страницы нет записи щитка ${key || "<без ключа>"} — результат мастера не принимается, повторите preview`);
+    }
+    // двойная проверка хоста (страница уже сверила): изменилась ТОЛЬКО целевая запись
+    const baseShields = (base.shields ?? {}) as Record<string, Record<string, unknown>>;
+    for (const [k, rec] of Object.entries(copyShields)) {
+      if (k === key) continue;
+      if (JSON.stringify(rec) !== JSON.stringify(baseShields[k] ?? null)) {
+        throw new McpError("SHIELD_SIDE_EFFECT", `мастер изменил чужую запись щитка (${k}) — результат не принимается, повторите preview`);
+      }
+    }
+    for (const k of Object.keys(baseShields)) {
+      if (k !== key && !copyShields[k]) {
+        throw new McpError("SHIELD_SIDE_EFFECT", `мастер потерял чужую запись щитка (${k}) — результат не принимается, повторите preview`);
+      }
+    }
+    const record = structuredClone(copyShields[key]!) as Record<string, unknown>;
+    // устаревшая копия: запись после build не изменилась (бандл всегда перезаписывает
+    // рейки/ввод новыми id) — копия отстала, применять нельзя (ревью 487 №5)
+    if (pair.shield && JSON.stringify(record) === JSON.stringify(pair.shield)) {
+      throw new McpError("EDITOR_COPY_UNSTABLE", "запись щитка в копии страницы не изменилась после мастера — копия устарела, результат не принимается, повторите preview");
+    }
+    const next = toModel(structuredClone(raw.copy));
+    const baseHash = modelHash(base);
+    const token = wizardPreviewToken("shield", baseHash, modelHash(next));
+    this.wizardPreview = { token, kind: "shield", baseHash, roomIds: [], result: next, shield: { key, itemId: pair.item_id, record }, warnings: [] };
+    const before = pair.shield ?? null;
+    const willDelete = before !== null && !shieldIsEmpty(before) ? shieldContent(before) : null;
+    const after = shieldContent(record);
+    const idsBefore = shieldModuleIds(before);
+    const idsAfter = shieldModuleIds(record);
+    let createdModules = 0;
+    for (const id of idsAfter) if (!idsBefore.has(id)) createdModules++;
+    let removedModules = 0;
+    for (const id of idsBefore) if (!idsAfter.has(id)) removedModules++;
+    return {
+      mode: "preview",
+      preview_token: token,
+      shield_key: key,
+      item_id: pair.item_id,
+      will_delete: willDelete,
+      destructive: willDelete !== null,
+      created_modules_total: createdModules,
+      removed_modules_total: removedModules,
+      modules_by_type_after: after.modules_by_type,
+      inputs: after.inputs,
+      wires: after.wires,
+      buses: after.buses,
+      collectors: after.collectors,
+      warnings: [],
+      message:
+        "preview: модули щитка собраны в странице на копии — рабочая модель и сайт НЕ изменены; примените mode:'apply' с этим preview_token" +
+        (willDelete ? ` (щиток будет стёрт: ${shieldContentSummary(willDelete)} — apply требует confirm_destructive: true)` : "") +
+        ". ОГРАНИЧЕНИЕ ОТВЕТСТВЕННОСТИ: результат — ЧЕРНОВИК, подбор автоматов/УЗО не заменяет расчёт электропроектировщика (скил remont-normy).",
+    } satisfies ShieldAutoBuildResult;
+  }
+
+  /** apply щитка (этап 488): строго запись из preview, только целевая запись. */
+  private shieldApply(args: { preview_token?: string; confirm_destructive?: boolean }): ShieldAutoBuildResult {
+    const pending = this.wizardApplyPending("shield", args.preview_token);
+    const ref = pending.shield!;
+    const currentRecord = (((this.modelInternal!.shields ?? {}) as Record<string, Record<string, unknown>>)[ref.key]) ?? null;
+    const willDelete = currentRecord !== null && !shieldIsEmpty(currentRecord) ? shieldContent(currentRecord) : null;
+    if (willDelete && args.confirm_destructive !== true) {
+      throw new McpError(
+        "WILL_DELETE",
+        `щиток ${ref.key} не пуст — apply СТИРАЕТ текущие рейки/модули/ввод/провода: ${shieldContentSummary(willDelete)}`,
+        {
+          hint: "см. ответ preview (will_delete); подтвердите confirm_destructive: true либо откажитесь",
+          details: { shield_key: ref.key, item_id: ref.itemId, will_delete: willDelete },
+        },
+      );
+    }
+    this.wizardPreview = null;
     return this.apply("shield_auto_build", (m) => {
-      const next = this.takeWizardModel(raw.copy, "мастер щитка");
-      replaceEntityCollections(m, next);
-      const shieldNow = resolveShieldTarget(m, target.item_id);
-      const after = shieldContent(shieldNow.shield);
-      const idsBefore = shieldModuleIds(target.shield);
-      const idsAfter = shieldModuleIds(shieldNow.shield);
+      const shields = ((m.shields ??= {}) as Record<string, unknown>);
+      shields[ref.key] = structuredClone(ref.record) as never;
+      const after = shieldContent(ref.record);
+      const idsBefore = shieldModuleIds(currentRecord);
+      const idsAfter = shieldModuleIds(ref.record);
       let createdModules = 0;
       for (const id of idsAfter) if (!idsBefore.has(id)) createdModules++;
       let removedModules = 0;
       for (const id of idsBefore) if (!idsAfter.has(id)) removedModules++;
       return {
-        shield_id: args.shield_id,
-        item_id: shieldNow.item_id,
-        erased: shieldIsEmpty(before) ? null : before,
+        mode: "apply",
+        shield_key: ref.key,
+        item_id: ref.itemId,
+        will_delete: willDelete,
+        destructive: willDelete !== null,
         created_modules_total: createdModules,
         removed_modules_total: removedModules,
         modules_by_type_after: after.modules_by_type,
@@ -1300,9 +1472,9 @@ export class Workspace {
         wires: after.wires,
         buses: after.buses,
         collectors: after.collectors,
-        warnings: [] as string[],
+        warnings: [],
         message:
-          "модули щитка собраны мастером (результат — ЧЕРНОВИК: подбор автоматов/УЗО мастером не заменяет расчёт " +
+          "модули щитка применены из preview (результат — ЧЕРНОВИК: подбор автоматов/УЗО мастером не заменяет расчёт " +
           "электропроектировщика — скил remont-normy, граница ответственности); на сайт — project_save",
       } satisfies ShieldAutoBuildResult;
     });
