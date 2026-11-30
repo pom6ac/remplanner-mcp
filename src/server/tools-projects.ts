@@ -225,6 +225,30 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
       async (args) => {
         const objectId = args["object_id"] as string;
         const explicitPlanId = args["plan_id"] as string | undefined;
+        // 504: cookie сессии на другой объект — штатное переключение «текущего»
+        // объекта (тот же переход, что кнопка «открыть» в ЛК): GET /client/ →
+        // ссылка /planner/oid<id>o<token>/ с захватом Set-Cookie. Без него
+        // страница редактора и перечень планировок открывались бы по объекту
+        // из cookie (render/save падали бы EDITOR_PROJECT_MISMATCH — гарды
+        // срабатывали, но пользовательский сценарий «открыть проект» был
+        // заблокирован). Только чтение: модели не меняются. Ошибка
+        // переключения — предупреждение, далее fail-closed гарды.
+        const planWarnings: string[] = [];
+        try {
+          const session = ctx.session();
+          if (session.account === true) {
+            const cookieObject = (session.cookies as { name: string; value: string }[]).find((c) => c.name === "object_id")?.value ?? "";
+            if (cookieObject !== objectId) {
+              try {
+                await ctx.switchSessionObject(session, objectId);
+              } catch (e) {
+                planWarnings.push(`текущий объект сессии не переключен на запрошенный (штатный переход «открыть» из ЛК): ${e instanceof Error ? e.message : "ошибка"} — редактор может открыться на объекте из прежних cookie`);
+              }
+            }
+          }
+        } catch {
+          // офлайн-режим: сессии нет — переключение не требуется
+        }
         // 503: планировка — явный plan_id, иначе cookie object_plan_id при
         // совпадении object_id, иначе «1» (см. ServerContext.resolvePlanId)
         const planId = ctx.resolvePlanId(objectId, explicitPlanId ?? "");
@@ -249,7 +273,6 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         //     чтобы пустая модель не заменила рабочую копию. Любое расхождение
         //     — отказ; ошибка чтения модели (сеть и т.п.) — предупреждение,
         //     открытие продолжается (fail-closed гарды записи остаются).
-        const planWarnings: string[] = [];
         try {
           const loaded = await ctx.loadPlanModel(ctx.session(), objectId, planId);
           if (loaded.object_id !== objectId || loaded.plan_id !== planId) {

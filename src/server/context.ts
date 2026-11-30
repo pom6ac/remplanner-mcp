@@ -5,7 +5,7 @@ import { STATE_PATH, STATE_ANON_PATH, CACHE_DIR } from "../config.ts";
 import { TOOL_COORD_LIMIT_MM } from "../limits.ts";
 import { McpError, errorToPayload } from "../errors.ts";
 import { loadSession, hasLiveCookies, type SessionState } from "../session.ts";
-import { createAnonProject, loadModel, renameProject, checkStatus, fetchPlannerPage, type ClientPageInfo, type LoadedModel } from "../api.ts";
+import { createAnonProject, loadModel, renameProject, checkStatus, fetchPlannerPage, switchSessionObject, type ClientPageInfo, type LoadedModel } from "../api.ts";
 import { openEditor, openPreviewEditor, type EditorHandle } from "../editor/adapter.ts";
 import { loadCachedTools, fetchTools, extractToolsBundleName, applyToolFixes, searchTools, toToolEntry, type ToolsBundle, type ToolEntry } from "../catalog.ts";
 import { Workspace, type WorkspaceDeps, type EditorLike, type OpenProject } from "../workspace.ts";
@@ -81,8 +81,10 @@ export class ServerContext {
   private readonly plannerPageFn: (session: SessionState, objectId: string, planId?: string) => Promise<string>;
   /** Подменяемый источник моделей GET /setup/api/planner/ (тесты 471). */
   private readonly loadModelFn: (session: SessionState, objectId: string, planId: string) => Promise<LoadedModel>;
+  /** Подменяемое штатное переключение текущего объекта сессии (тесты 504). */
+  private readonly switchSessionObjectFn: (session: SessionState, objectId: string) => Promise<string>;
 
-  constructor(options: { offlineFixture?: string; deps?: Partial<WorkspaceDeps>; status?: (session: SessionState) => Promise<ClientPageInfo>; tools?: ToolsBundle; offlineTariff?: ClientPageInfo["tariff"]; offlineAnon?: boolean; plannerPage?: (session: SessionState, objectId: string, planId?: string) => Promise<string>; loadModel?: (session: SessionState, objectId: string, planId: string) => Promise<LoadedModel> } = {}) {
+  constructor(options: { offlineFixture?: string; deps?: Partial<WorkspaceDeps>; status?: (session: SessionState) => Promise<ClientPageInfo>; tools?: ToolsBundle; offlineTariff?: ClientPageInfo["tariff"]; offlineAnon?: boolean; plannerPage?: (session: SessionState, objectId: string, planId?: string) => Promise<string>; loadModel?: (session: SessionState, objectId: string, planId: string) => Promise<LoadedModel>; switchSessionObject?: (session: SessionState, objectId: string) => Promise<string> } = {}) {
     this.depsOverride = options.deps ?? null;
     this.fixturePath = options.offlineFixture ?? null;
     this.mode = options.offlineFixture ? "offline" : "anon";
@@ -94,6 +96,7 @@ export class ServerContext {
     this.offlineAnon = options.offlineAnon ?? false;
     this.plannerPageFn = options.plannerPage ?? ((session, objectId, planId) => fetchPlannerPage(session, objectId, planId));
     this.loadModelFn = options.loadModel ?? ((session, objectId, planId) => loadModel(session, objectId, planId));
+    this.switchSessionObjectFn = options.switchSessionObject ?? ((session, objectId) => switchSessionObject(session, objectId));
   }
 
   /** Страница /planner/ (GET, только чтение): единая точка с тест-инъекцией (471). */
@@ -104,6 +107,16 @@ export class ServerContext {
   /** Модель планировки (GET, только чтение): единая точка с тест-инъекцией (471). */
   loadPlanModel(session: SessionState, objectId: string, planId: string): Promise<LoadedModel> {
     return this.loadModelFn(session, objectId, planId);
+  }
+
+  /**
+   * Штатное переключение «текущего» объекта сессии (504): переход «открыть»
+   * из ЛК — ссылка /planner/oid<id>o<token>/ с захватом Set-Cookie. Единая
+   * точка с тест-инъекцией. Возвращает plan_id из cookie после перехода
+   * ("" — переключить не удалось).
+   */
+  switchSessionObject(session: SessionState, objectId: string): Promise<string> {
+    return this.switchSessionObjectFn(session, objectId);
   }
 
   session(): SessionState {

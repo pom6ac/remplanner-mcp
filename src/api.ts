@@ -152,6 +152,39 @@ export async function checkStatus(session: SessionState): Promise<ClientPageInfo
   return parseClientPage(await fetchClientPage(session));
 }
 
+/**
+ * Ссылка редактора «открыть» для объекта в разметке ЛК (504):
+ * /planner/oid<id>o<token>/ — null, если объект не найден или объект чужой
+ * (ссылки другого объекта не подставляются никогда).
+ */
+export function plannerObjectLinkFromClientHtml(html: string, objectId: string): string | null {
+  if (!/^\d+$/.test(objectId)) return null;
+  // токен ссылки — только цифры; подмена id внутри токена исключена формой шаблона
+  const m = new RegExp(`href="(/planner/oid${objectId}o\\d+/)"`).exec(html);
+  return m?.[1] ?? null;
+}
+
+/**
+ * Штатное переключение «текущего» объекта сессии (504): тот же переход, что
+ * по кнопке «открыть» в ЛК. Сервер привязывает страницу редактора и перечень
+ * планировок к cookie сессии (object_id/object_plan_id), а не к query —
+ * поэтому перед открытием проекта с другого объекта сессия переключается
+ * штатно: GET /client/ → ссылка редактора /planner/oid<id>o<token>/ для
+ * запрошенного объекта → GET этой ссылки с захватом Set-Cookie (сервер
+ * ставит object_id/object_plan_id, обновляет authkey). Только чтение:
+ * модели не меняются; тело страницы редактора не читается. Возвращает
+ * plan_id из cookie после переключения ("" — ссылка не найдена). Значения
+ * cookies и authkey наружу не идут.
+ */
+export async function switchSessionObject(session: SessionState, objectId: string): Promise<string> {
+  const link = plannerObjectLinkFromClientHtml(await fetchClientPage(session), objectId);
+  if (link === null) return "";
+  // переход: Set-Cookie захватывается в сессию; тело страницы (≈1 МБ) не читается
+  const res = await httpRequestRaw({ path: link, session, captureCookiesInto: session });
+  await res.body?.cancel().catch(() => {});
+  return session.cookies.find((c) => c.name === "object_plan_id")?.value ?? "";
+}
+
 // ---------- Модель проекта (A-транспорт) ----------
 
 export type RawLoadResponse = {
