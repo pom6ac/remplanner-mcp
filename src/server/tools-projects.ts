@@ -18,7 +18,6 @@ import {
   type ResolvedRootedPath,
 } from "../paths-root.ts";
 import { PRO_TOOL_GROUPS, assertProToolAllowed } from "./pro.ts";
-import { parsePlanListing, assertPlanInListing } from "../variants.ts";
 import { digestDiffExcerpt, exportEditorPdf, exportEditorPng, pageEditDigestInPage, PRINTER_SHEET_KEYS, publishExport, withExportLock } from "../export.ts";
 import { modelHash } from "../model/canonical.ts";
 import type { Page } from "playwright-core";
@@ -229,28 +228,62 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         // 503: планировка — явный plan_id, иначе cookie object_plan_id при
         // совпадении object_id, иначе «1» (см. ServerContext.resolvePlanId)
         const planId = ctx.resolvePlanId(objectId, explicitPlanId ?? "");
-        // 468 (P1) + 471 (ревью 469 №3): привязка plan_id к объекту — ДО
-        // переключения рабочего пространства. Сайт на несуществующий plan_id
-        // МОЛЧА отдаёт пустую модель (проба 468-1); отказ после ctx.open уже
-        // заменил бы модель/историю и сбросил dirty. Проверяются ВСЕ явно
-        // переданные plan_id, включая «1» (такой неверный ID в пробе 468-1),
-        // а также планировка, выбранная из cookie (503): выбор из cookie не
-        // должен обходить проверку привязки object_id ↔ plan_id.
+        // 468 (P1) + 504: привязка plan_id к объекту — ДО переключения рабочего
+        // пространства и ТОЛЬКО по достоверному источнику — ответу API модели
+        // (GET /setup/api/planner/): он отдаёт модель ИМЕННО запрошенной пары
+        // независимо от cookie сессии (проба 504). Перечень страницы /planner/
+        // НЕ используется: он формируется из cookie сессии — при cookie на
+        // чужой объект валидный plan_id ложно отклонялся (503 §4), а plan_id
+        // cookie-объекта ложно принимался; страница не переключает cookie даже
+        // с plan_id в query (проба 504, шаг 5). Проверяются ВСЕ ветки выбора —
+        // явный plan_id, план из cookie и умолчание «1». Признаки привязки:
+        //  1) echo object_id/plan_id ответа совпадает с запрошенной парой;
+        //  2) непустая модель несёт собственные id той же пары (model.id,
+        //     model.plan_id — гард пары 323 N5): сервер отдаёт план по plan_id
+        //     БЕЗ учёта object_id (проба 504, шаг 3: чужой план возвращается
+        //     с echo запрошенного объекта) — ловит только тело модели;
+        //     id «0» (проект без сохранений) положительным свидетельством не
+        //     считается;
+        //  3) пустая data при числовом save_id>0 — подпись несуществующего
+        //     plan_id (468-1: сайт молча отдаёт пустую модель) — NOT_FOUND,
+        //     чтобы пустая модель не заменила рабочую копию. Любое расхождение
+        //     — отказ; ошибка чтения модели (сеть и т.п.) — предупреждение,
+        //     открытие продолжается (fail-closed гарды записи остаются).
         const planWarnings: string[] = [];
-        if (explicitPlanId !== undefined || planId !== "1") {
-          try {
-            const html = await ctx.plannerPage(ctx.session(), objectId);
-            const listing = parsePlanListing(html);
-            if (listing.complete) assertPlanInListing(listing, objectId, planId);
-            else if (listing.partial) {
-              planWarnings.push("привязка plan_id к объекту не проверена: перечень планировок распознан частично (элементы вне контейнера #planner_subobjects) — перечень «нет данных»");
-            } else {
-              planWarnings.push("привязка plan_id к объекту не проверена: перечень планировок в разметке страницы /planner/ не распознан");
-            }
-          } catch (e) {
-            if (e instanceof McpError && e.code === "NOT_FOUND") throw e;
-            planWarnings.push(`привязка plan_id к объекту не проверена (${e instanceof Error ? e.message : "ошибка чтения страницы"})`);
+        try {
+          const loaded = await ctx.loadPlanModel(ctx.session(), objectId, planId);
+          if (loaded.object_id !== objectId || loaded.plan_id !== planId) {
+            throw new McpError(
+              "NOT_FOUND",
+              `сервер вернул пару object/plan ${loaded.object_id}/${loaded.plan_id} вместо запрошенной ${objectId}/${planId} — привязка plan_id к объекту не подтверждена`,
+              { details: { reason: "plan_pair_mismatch", object_id: objectId, plan_id: planId, returned_object_id: loaded.object_id, returned_plan_id: loaded.plan_id } },
+            );
           }
+          if (loaded.data_empty === true) {
+            if (/^[1-9]\d*$/.test(loaded.save_id)) {
+              throw new McpError(
+                "NOT_FOUND",
+                `планировка ${planId} объекта ${objectId} вернулась пустой (save_id ${loaded.save_id}) — сайт молча отдаёт пустую модель на несуществующий plan_id; передайте существующий plan_id (variant_list / project_list)`,
+                { details: { reason: "empty_unconfirmed", object_id: objectId, plan_id: planId, save_id: loaded.save_id } },
+              );
+            }
+          } else {
+            const bodyId = String(loaded.model["id"] ?? "");
+            const bodyPlanId = String(loaded.model["plan_id"] ?? "");
+            const mismatch: string[] = [];
+            if (/^[1-9]\d*$/.test(bodyId) && bodyId !== objectId) mismatch.push(`model.id ${bodyId} ≠ ${objectId}`);
+            if (/^[1-9]\d*$/.test(bodyPlanId) && bodyPlanId !== planId) mismatch.push(`model.plan_id ${bodyPlanId} ≠ ${planId}`);
+            if (mismatch.length > 0) {
+              throw new McpError(
+                "NOT_FOUND",
+                `модель планировки ${planId} несёт id другой пары (${mismatch.join(", ")}) — план принадлежит другому объекту, открытие чужой модели запрещено`,
+                { details: { reason: "model_body_mismatch", object_id: objectId, plan_id: planId } },
+              );
+            }
+          }
+        } catch (e) {
+          if (e instanceof McpError && e.code === "NOT_FOUND") throw e;
+          planWarnings.push(`привязка plan_id к объекту не проверена (${e instanceof Error ? e.message : "ошибка чтения модели"})`);
         }
         const res = await ctx.open(objectId, planId);
         res.warnings.push(...planWarnings);

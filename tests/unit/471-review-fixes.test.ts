@@ -96,29 +96,37 @@ function fixtureModel(): Model {
 
 const LISTING_OK = `<div id="planner_subobjects"><a class="planner_subobjects_listing_item" data-floor_id="1" data-plan_id="1" href="#">Основная</a><a class="planner_subobjects_listing_item" data-plan_id="42" href="#">Вариант</a></div>`;
 
-function ctxFor(opts: { listing?: string; model?: Record<string, unknown>; planEcho?: string } = {}): ServerContext {
+function ctxFor(opts: { listing?: string; model?: Record<string, unknown>; planEcho?: string; byPlan?: Record<string, Partial<LoadedModel>> } = {}): ServerContext {
   let plannerGets = 0;
+  // 504: привязка идёт через ctx.loadPlanModel (инъекция loadModel верхнего
+  // уровня), открытие — через deps.loadModel; подмена одна и та же
+  const loadModel = async (_s: unknown, _oid: unknown, pid: string): Promise<LoadedModel> => {
+    const o = opts.byPlan?.[pid];
+    return {
+      object_id: o?.object_id ?? "123",
+      plan_id: o?.plan_id ?? opts.planEcho ?? pid,
+      save_id: o?.save_id ?? "5",
+      units: "cm",
+      data_empty: o?.data_empty ?? false,
+      model: o?.model ?? (opts.model ?? (fixtureModel() as unknown as Record<string, unknown>)),
+    };
+  };
   return new ServerContext({
     plannerPage: async () => {
       plannerGets++;
       return opts.listing ?? LISTING_OK;
     },
-    deps: {
-      async loadModel(_s, _oid, pid): Promise<LoadedModel> {
-        return {
-          object_id: "123", plan_id: opts.planEcho ?? pid, save_id: "5", units: "cm",
-          data_empty: false,
-          model: (opts.model ?? (fixtureModel() as unknown as Record<string, unknown>)),
-        };
-      },
-    },
+    loadModel: loadModel as never,
+    deps: { loadModel },
   });
 }
 
 const text = (r: { content: Array<{ type: string; text?: string }> }): string => r.content[0]?.text ?? "";
 
-test("471 №3: отказ по перечню — ДО переключения: модель, dirty и история прежнего проекта сохранены", async () => {
-  const ctx = ctxFor();
+test("471 №3: отказ по привязке — ДО переключения: модель, dirty и история прежнего проекта сохранены", async () => {
+  // 504: источник привязки — ответ API модели; чужой plan (echo другой пары)
+  // отклоняется ДО ctx.open — рабочая копия прежнего проекта не трогается
+  const ctx = ctxFor({ byPlan: { "999": { plan_id: "42" } } });
   const open = projectTools(ctx)["project_open"]!;
   const first = JSON.parse(text(await open.handler({ object_id: "123" }))) as { project: { planId: string } };
   assert.equal(first.project.planId, "1");
@@ -127,42 +135,56 @@ test("471 №3: отказ по перечню — ДО переключения
   const historyBefore = ws.historyInfo();
   ws.project!.dirty = true; // несохранённые правки
   const res = await open.handler({ object_id: "123", plan_id: "999" });
-  const payload = JSON.parse(text(res)) as { code?: string };
+  const payload = JSON.parse(text(res)) as { code?: string; details?: { reason?: string } };
   assert.equal(payload.code, "NOT_FOUND");
+  assert.equal(payload.details?.reason, "plan_pair_mismatch");
   assert.equal(JSON.stringify(ws.model), modelBefore, "модель заменена");
   assert.equal(ws.project!.planId, "1");
   assert.equal(ws.project!.dirty, true, "dirty сброшен");
   assert.deepEqual(ws.historyInfo(), historyBefore, "история сброшена");
 });
 
-test("471 №3: явный plan_id=1 тоже проверяется по перечню", async () => {
-  // в перечне нет plan_id «1» — явный вызов отклоняется (проба 468-1)
-  const ctx = ctxFor({ listing: `<div id="planner_subobjects"><a class="planner_subobjects_listing_item" data-plan_id="42" href="#">Вариант</a></div>` });
+test("471 №3: явный plan_id=1 тоже проверяется (пустой ответ при save_id>0 — подпись 468-1)", async () => {
+  // сайт МОЛЧА отдаёт пустую модель на несуществующий plan_id (проба 468-1)
+  const ctx = ctxFor({ byPlan: { "1": { data_empty: true, model: {}, save_id: "5" } } });
   const open = projectTools(ctx)["project_open"]!;
   const res = await open.handler({ object_id: "123", plan_id: "1" });
-  assert.equal(JSON.parse(text(res)).code, "NOT_FOUND");
+  const payload = JSON.parse(text(res)) as { code?: string; details?: { reason?: string } };
+  assert.equal(payload.code, "NOT_FOUND");
+  assert.equal(payload.details?.reason, "empty_unconfirmed");
 });
 
-test("471 №3: неполный перечень — предупреждение, проект открывается; без plan_id — GET страницы нет", async () => {
+test("471 №3: перечень страницы в project_open не используется; сбой чтения модели — предупреждение", async () => {
   let plannerGets = 0;
+  let modelGets = 0;
+  const loadModel = async (_s: unknown, _oid: unknown, pid: string): Promise<LoadedModel> => {
+    modelGets++;
+    // первый GET (проверка привязки) падает — не NOT_FOUND: предупреждение, не отказ
+    if (modelGets === 1) throw new Error("сеть недоступна");
+    return { object_id: "123", plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: fixtureModel() as unknown as Record<string, unknown> };
+  };
   const ctx = new ServerContext({
     plannerPage: async () => {
       plannerGets++;
       return `<a class="planner_subobjects_listing_item" data-plan_id="1">Основная</a>`;
     },
-    deps: {
-      async loadModel(_s, _oid, pid): Promise<LoadedModel> {
-        return { object_id: "123", plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: fixtureModel() as unknown as Record<string, unknown> };
-      },
-    },
+    loadModel: loadModel as never,
+    deps: { loadModel },
   });
   const open = projectTools(ctx)["project_open"]!;
-  const partial = JSON.parse(text(await open.handler({ object_id: "123", plan_id: "1" }))) as { warnings: string[] };
-  assert.equal(plannerGets, 1);
-  assert.ok(partial.warnings.some((w) => w.includes("частично")), "нет предупреждения о частичном перечне");
-  const noId = JSON.parse(text(await open.handler({ object_id: "123" }))) as { project: { planId: string }; warnings: string[] };
-  assert.equal(plannerGets, 1, "вызов без plan_id не читает страницу перечня");
-  assert.equal(noId.project.planId, "1");
+  const res = JSON.parse(text(await open.handler({ object_id: "123", plan_id: "42" }))) as { project: { planId: string }; warnings: string[] };
+  assert.equal(plannerGets, 0, "перечень страницы /planner/ не используется как источник привязки (504)");
+  assert.equal(modelGets, 2, "привязка проверяется отдельным GET модели до открытия");
+  assert.ok(res.warnings.some((w) => w.includes("не проверена")), "нет предупреждения о непроверенной привязке");
+  assert.equal(res.project.planId, "42");
+});
+
+test("471 №3: умолчание «1» тоже проходит проверку привязки по ответу API модели", async () => {
+  // cookie другого объекта: план «1» — echo «1», модель без положительных id — открывается
+  const ctx = ctxFor();
+  const open = projectTools(ctx)["project_open"]!;
+  const res = JSON.parse(text(await open.handler({ object_id: "123" }))) as { project: { planId: string } };
+  assert.equal(res.project.planId, "1");
 });
 
 // ---------------------------------------------------------------- №4 пустой вариант / пара id
