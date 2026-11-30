@@ -9,14 +9,14 @@
 // пересечения исходных зон с контуром части (перестановка материалов красится);
 // №7 — перенос стены: ожидаемое покрытие внутри нового контура; follow-up — узкая
 // зона (полоса 1000×0,2) сверяется без сетки (шаг сетки оставлял её без точек).
-// Плюс юнит-тесты операций объединения/пересечения (src/model/poly-bool.ts).
+// Юнит-тесты операций над полигонами — tests/unit/501-fix3-cap.test.ts (обёртка
+// над polygon-clipping, заменившая poly-bool.ts).
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { Point } from "../../src/model/types.ts";
 import { finishCompare } from "../../src/model/finish.ts";
-import { unionArea, intersectionArea } from "../../src/model/poly-bool.ts";
 
-// ---------- poly-bool: объединение/пересечение наборов полигонов ----------
+// ---------- сверка стяжки по покрытию (finishCompare) ----------
 
 const ROOM100: Point[] = [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }];
 const LEFT: Point[] = [{ x: 0, y: 0 }, { x: 50, y: 0 }, { x: 50, y: 100 }, { x: 0, y: 100 }];
@@ -24,53 +24,6 @@ const RIGHT: Point[] = [{ x: 50, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, {
 const MID: Point[] = [{ x: 25, y: 0 }, { x: 75, y: 0 }, { x: 75, y: 100 }, { x: 25, y: 100 }];
 /** L-образная (вогнутая) комната 100×100 с вырезом 50×50 в правом верхнем углу. */
 const LSHAPE: Point[] = [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 50 }, { x: 50, y: 50 }, { x: 50, y: 100 }, { x: 0, y: 100 }];
-
-test("499: poly-bool — объединение половин даёт целое, пересечение половин пусто", () => {
-  assert.ok(Math.abs(unionArea([LEFT], [RIGHT]) - 10000) < 1e-6);
-  assert.ok(intersectionArea([LEFT], [RIGHT]) < 1e-6);
-});
-
-test("499: poly-bool — дубликат и вложение не удваивают площадь объединения", () => {
-  assert.ok(Math.abs(unionArea([LEFT], [LEFT]) - 5000) < 1e-6);
-  assert.ok(Math.abs(unionArea([LEFT], [ROOM100]) - 10000) < 1e-6);
-  assert.ok(Math.abs(intersectionArea([LEFT], [ROOM100]) - 5000) < 1e-6);
-});
-
-test("499: poly-bool — частичное перекрытие, направление обхода не важно", () => {
-  assert.ok(Math.abs(intersectionArea([LEFT], [MID]) - 2500) < 1e-6);
-  const reversed = [...ROOM100].reverse();
-  assert.ok(Math.abs(intersectionArea([LEFT], [reversed]) - 5000) < 1e-6);
-  assert.ok(Math.abs(unionArea([reversed], [LEFT]) - 10000) < 1e-6);
-});
-
-test("499: poly-bool — вогнутый многоугольник: площадь, объединение с вырезом", () => {
-  assert.ok(Math.abs(unionArea([LSHAPE], []) - 7500) < 1e-6);
-  // угол-вырез 50×50 не пересекается с L-формой, прямоугольник нижней половины — да
-  const notch: Point[] = [{ x: 50, y: 50 }, { x: 100, y: 50 }, { x: 100, y: 100 }, { x: 50, y: 100 }];
-  const bottom: Point[] = [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 50 }, { x: 0, y: 50 }];
-  assert.ok(intersectionArea([LSHAPE], [notch]) < 1e-6, "вырез не пересекается с L-формой");
-  assert.ok(Math.abs(intersectionArea([LSHAPE], [bottom]) - 5000) < 1e-6);
-  assert.ok(Math.abs(unionArea([LSHAPE], [notch]) - 10000) < 1e-6, "L-форма + вырез = целый квадрат");
-});
-
-test("499: poly-bool — узкая полоса 1000×0,2 считается точно (follow-up ревью 498)", () => {
-  const strip: Point[] = [{ x: 0, y: 0 }, { x: 1000, y: 0 }, { x: 1000, y: 0.2 }, { x: 0, y: 0.2 }];
-  assert.ok(Math.abs(unionArea([strip], []) - 200) < 1e-6);
-  assert.ok(Math.abs(intersectionArea([strip], [strip]) - 200) < 1e-6);
-  const shifted: Point[] = [{ x: 0, y: 0.1 }, { x: 1000, y: 0.1 }, { x: 1000, y: 0.3 }, { x: 0, y: 0.3 }];
-  assert.ok(Math.abs(intersectionArea([strip], [shifted]) - 100) < 1e-6);
-});
-
-test("499: poly-bool — разрезанные на полосы записи объединяются в целое", () => {
-  const q1: Point[] = [{ x: 0, y: 0 }, { x: 50, y: 0 }, { x: 50, y: 50 }, { x: 0, y: 50 }];
-  const q2: Point[] = [{ x: 50, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 50 }, { x: 50, y: 50 }];
-  const q3: Point[] = [{ x: 0, y: 50 }, { x: 50, y: 50 }, { x: 50, y: 100 }, { x: 0, y: 100 }];
-  const q4: Point[] = [{ x: 50, y: 50 }, { x: 100, y: 50 }, { x: 100, y: 100 }, { x: 50, y: 100 }];
-  assert.ok(Math.abs(unionArea([q1, q2, q3], [q4]) - 10000) < 1e-6);
-  assert.ok(Math.abs(intersectionArea([q1, q2, q3, q4], [ROOM100]) - 10000) < 1e-6);
-});
-
-// ---------- сверка стяжки по покрытию (finishCompare) ----------
 
 function capEntry(polygon: Point[], type = "cap_wet"): Record<string, unknown> {
   return { exist: true, id: `_cap_${type}`, type, height: 8, finish: 0, polygon, pc: { x: 0, y: 0 }, area_childs: {} };

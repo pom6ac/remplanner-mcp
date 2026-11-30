@@ -12,7 +12,7 @@ export {
   canonicalPolygon, polygonsEqual, roomPolygonOf, matchRoomsByContour,
 };
 import { McpError } from "../errors.ts";
-import { intersectionArea } from "./poly-bool.ts";
+import { checkRing, intersectionArea } from "./poly-clip.ts";
 
 // Отделка (фаза 2, раздел «Отделка», этап 94, 2026-11-17). Материалы/покрытия
 // пола, стен и потолка хранятся редактором не отдельными коллекциями, а в комнатах
@@ -1434,8 +1434,9 @@ function capZoneRecs(room: RoomRec): Array<{ sig: string; polygon: Point[] }> {
  * (потеря + лишнее) против допуска. Сетка выборки не годится: доля пересечения
  * относительно одной стороны пропускала увеличение покрытия вдвое (№4а), а сумма
  * долей по записям — дубликат зоны (№4б); шаг сетки оставляет узкие зоны без
- * точек (follow-up ревью 498). Операции объединения/пересечения — poly-bool.ts
- * (точно для простых многоугольников, направление обхода не важно).
+ * точек (follow-up ревью 498). Операции объединения/пересечения — poly-clip.ts:
+ * обёртка над библиотекой polygon-clipping (этап 501; самописный poly-bool.ts
+ * терял высоты точек смены порядка наклонных рёбер — ревью 500 №8).
  */
 
 /** Допуск площади покрытия: 1% площади текущего контура комнаты, минимум 1 см².
@@ -1462,11 +1463,18 @@ function capCoversBySig(recs: Array<{ sig: string; polygon: Point[] }>): Map<str
 }
 
 /**
- * Сверка покрытия одного материала в обе стороны (ревью 498 №4а/4б/№7): loss —
- * ожидаемое покрытие внутри контура, которого нет (потеря), extra — фактическое
- * покрытие внутри контура сверх ожидаемого (лишнее). Тексты обеих сторон задаёт
- * вызывающий (формулировки режимов/веток различаются). Полигона нет у одной из
- * сторон или у контура — сверка только по наличию записей материала.
+ * Сверка покрытия одного материала в обе стороны (ревью 498 №4а/4б/№7; 500 №8/№9/№12):
+ * обе площади и их пересечение считаются ВНУТРИ текущего контура комнаты (№9 —
+ * общее пересечение за новым контуром больше не компенсирует потерю внутри него:
+ * все три площади — пересечения с clipPoly). loss — ожидаемое покрытие внутри
+ * контура, которого нет (потеря), extra — фактическое покрытие внутри контура
+ * сверх ожидаемого (лишнее). Тексты обеих сторон задаёт вызывающий (формулировки
+ * режимов/веток различаются). Возвращает problems и warnings: повреждённая или
+ * неподдерживаемая геометрия (№12 — самопересечение «бантик», коллинеарные точки,
+ * нулевая площадь, неконечные координаты) не считается нулём — fail-closed
+ * предупреждение «геометрию покрытия проверить не удалось» (unverifiableText),
+ * сверка только по наличию записей; у стороны нет полигона (< 3 точек) — сверка
+ * по наличию записей без предупреждения (нет геометрии — не «повреждена»).
  */
 function capCoverProblems(
   sig: string,
@@ -1475,31 +1483,66 @@ function capCoverProblems(
   clipPoly: Point[],
   lossText: (sig: string) => string,
   extraText: (sig: string) => string,
-): string[] {
+  unverifiableText: (reason: string) => string,
+): { problems: string[]; warnings: string[] } {
   const problems: string[] = [];
+  const warnings: string[] = [];
   const hasExp = expPolys.length > 0;
   const hasGot = gotPolys.length > 0;
-  if (!hasExp && !hasGot) return problems;
-  // быстрый путь (follow-up ревью 498): равные контуры записи с обеих сторон —
-  // узкая зона (полоса 1000×0,2 в комнате 1000×400) сверяется без площадей
-  if (expPolys.length === 1 && gotPolys.length === 1 && polygonsEqual(expPolys[0]!, gotPolys[0]!)) return problems;
-  // сверка по площади возможна, только если геометрия есть у контура и у всех
-  // записей обеих сторон; иначе — сверка только по наличию записей материала
-  // (пустой список полигонов геометрически корректен: зона целиком вне области)
-  const geomOk = clipPoly.length >= 3 && polygonArea(clipPoly) > 0 &&
-    expPolys.every((p) => p.length >= 3) && gotPolys.every((p) => p.length >= 3);
-  if (!geomOk) {
+  if (!hasExp && !hasGot) return { problems, warnings };
+  const presenceOnly = (): { problems: string[]; warnings: string[] } => {
     if (hasExp && !hasGot) problems.push(lossText(sig));
     if (!hasExp && hasGot) problems.push(extraText(sig));
-    return problems;
+    return { problems, warnings };
+  };
+  // №12 (ревью 500): пригодность колец — ДО быстрого пути и площадей. Кольцо из
+  // менее чем 3 точек — «нет геометрии» (сверка по наличию); повреждённое кольцо —
+  // fail-closed предупреждение, числовой ноль запрещён.
+  const damaged = (p: Point[]): string | null => {
+    if (p.length < 3) return null;
+    const c = checkRing(p);
+    return c.ok ? null : c.reason;
+  };
+  const clipReason = clipPoly.length >= 3 ? damaged(clipPoly) : null;
+  const expReason = expPolys.map(damaged).find((r) => r !== null) ?? null;
+  const gotReason = gotPolys.map(damaged).find((r) => r !== null) ?? null;
+  if (clipReason ?? expReason ?? gotReason) {
+    warnings.push(unverifiableText(clipReason ?? expReason ?? gotReason!));
+    return presenceOnly();
   }
-  const inter = intersectionArea(expPolys, gotPolys);
-  const loss = intersectionArea(expPolys, [clipPoly]) - inter; // ожидаемое, которого нет
-  const extra = intersectionArea(gotPolys, [clipPoly]) - inter; // фактическое сверх ожидаемого
+  // быстрый путь (follow-up ревью 498): равные контуры записи с обеих сторон —
+  // узкая зона (полоса 1000×0,2 в комнате 1000×400) сверяется без площадей
+  if (expPolys.length === 1 && gotPolys.length === 1 && polygonsEqual(expPolys[0]!, gotPolys[0]!)) return { problems, warnings };
+  // сверка по площади возможна, только если у контура есть геометрия
+  // (пустой список полигонов геометрически корректен: зона целиком вне области)
+  if (clipPoly.length < 3 || polygonArea(clipPoly) <= 0) return presenceOnly();
+  const expIn = intersectionArea(expPolys, [clipPoly]); // ожидаемое внутри контура
+  const gotIn = intersectionArea(gotPolys, [clipPoly]); // фактическое внутри контура
+  const bothIn = intersectionArea(expPolys, gotPolys, [clipPoly]); // общее внутри контура
+  if (!expIn.ok || !gotIn.ok || !bothIn.ok) {
+    // численный отказ булевой операции — тоже fail-closed, не ноль (№12)
+    const reason = [expIn, gotIn, bothIn].find((r) => !r.ok) as { ok: false; reason: string } | undefined;
+    warnings.push(unverifiableText(reason?.reason ?? "неизвестная причина"));
+    return presenceOnly();
+  }
+  const loss = Math.max(0, expIn.value - bothIn.value); // ожидаемое, которого нет
+  const extra = Math.max(0, gotIn.value - bothIn.value); // фактическое сверх ожидаемого
   const tol = capCoverTolCm2(clipPoly);
   if (loss > tol) problems.push(lossText(sig));
   if (extra > tol) problems.push(extraText(sig));
-  return problems;
+  return { problems, warnings };
+}
+
+/**
+ * Непустые holes_polygons у комнаты (№12 ревью 500): внутренние вырезы контура,
+ * которые геометрическая сверка покрытия не учитывает (ей достаётся только внешний
+ * контур). Вырезы — не «пустая комната»: сверка помечается предупреждением
+ * (fail-closed), никогда молчаливым «0 проблем».
+ */
+function roomHasInnerHoles(room: RoomRec): boolean {
+  const hp = room["holes_polygons"];
+  if (hp == null || typeof hp !== "object" || Array.isArray(hp)) return false;
+  return Object.keys(hp as Record<string, unknown>).length > 0;
 }
 
 /**
@@ -2012,7 +2055,15 @@ export function finishCompare(
     // живые зоны стяжки с полигонами записей (ревью 496 №4) — общие для веток
     const expZoneRecs = capZoneRecs(room);
     if (!gid) {
-      if (!expFloor && expCeils.length === 0 && expCaps.length === 0) continue; // только стены — сверяются по рёбрам ниже
+      const heir = heirOf.get(rid) ?? null;
+      // №11 (ревью 500): пустая исходная отделка не освобождает наследников split —
+      // появление стяжки на пустой исходной комнате красится (обход материалов обеих
+      // сторон даже при пустом исходном наборе). В остальных случаях комната без
+      // отделки (только стены) сверяется по рёбрам ниже.
+      if (!expFloor && expCeils.length === 0 && expCaps.length === 0 &&
+          !(mode !== "save" && heir?.kind === "split")) {
+        continue;
+      }
       if (mode === "save") {
         // строго: комната на сервере не совпала по контуру — освобождений нет (ревью 98 N1)
         if (expFloor) add("floor", `room ${rid}: комната исчезла или изменилась на сервере — покрытие пола (${expFloor.cover}) потеряно`);
@@ -2020,7 +2071,6 @@ export function finishCompare(
         if (expCaps.length > 0) add("cap", `room ${rid}: комната исчезла или изменилась на сервере — стяжка потеряна (${expCaps.join(" | ")})`);
         continue;
       }
-      const heir = heirOf.get(rid) ?? null;
       if (!heir) {
         if (expFloor) add("floor", `room ${rid}: потеряно покрытие пола (${expFloor.cover}) при split/merge`);
         if (expCeils.length > 0) add(ceilingKind(room), `room ${rid}: потеряно покрытие потолка (${expCeils.join(" | ")}) при split/merge`);
@@ -2066,32 +2116,43 @@ export function finishCompare(
             add(ceilingKind(room), `room ${rid}: ни одна часть split не унаследовала покрытие потолка (${uncovered.join(" | ")})`);
           }
         }
-        // стяжка (этап 495; ревью 498 №4в): сверка по ПОКРЫТИЮ каждой части —
-        // ожидаемое покрытие части = пересечение исходных зон С КОНТУРОМ ЭТОЙ
-        // ЧАСТИ, фактическое = объединение записей части, обрезанное тем же
+        // стяжка (этап 495; ревью 498 №4в; 500 №11): сверка по ПОКРЫТИЮ каждой
+        // части — ожидаемое покрытие части = пересечение исходных зон С КОНТУРОМ
+        // ЭТОЙ ЧАСТИ, фактическое = объединение записей части, обрезанное тем же
         // контуром; сравнение в обе стороны. Множество сигнатур само по себе
         // ничего не ловит: при перестановке wet/dry между наследниками части
-        // показывают «чужой» материал на всей своей области.
-        if (expZoneRecs.length > 0) {
+        // показывают «чужой» материал на всей своей области. №11: обходить
+        // материалы обеих сторон ДАЖЕ при пустом исходном наборе — появление
+        // покрытия на пустой исходной комнате красится как чужая сигнатура.
+        {
+          const expSigs = new Set(expZoneRecs.map((z) => z.sig));
+          const expPartGroups = capCoversBySig(expZoneRecs);
           for (const k of heir.partKeys) {
             const part = got[k]!;
+            // №12 (ревью 500): непустые holes_polygons у части — внутренние вырезы,
+            // которые сверка покрытия не учитывает; fail-closed предупреждение
+            if (roomHasInnerHoles(part)) {
+              warnings.push(`room ${rid}: часть ${k}: геометрию покрытия стяжки проверить не удалось — внутренние вырезы комнаты (holes_polygons)`);
+              continue;
+            }
             const partPoly = (roomPolygonOf(part) ?? []) as Point[];
             const partGroups = capCoversBySig(capZoneRecs(part));
             // чужая сигнатура (материала нет ни в одной исходной зоне) — проблема
-            const expSigs = new Set(expZoneRecs.map((z) => z.sig));
             for (const sig of partGroups.keys()) {
               if (!expSigs.has(sig)) {
                 add("cap", `room ${rid}: часть ${k} получила чужую стяжку (${sig}) при split`);
               }
             }
             // ожидаемое покрытие части: исходные зоны, обрезанные контуром части
-            const expPartGroups = capCoversBySig(expZoneRecs);
             for (const [sig, polys] of expPartGroups) {
-              for (const p of capCoverProblems(
+              const r = capCoverProblems(
                 sig, polys, partGroups.get(sig) ?? [], partPoly,
                 (s) => `room ${rid}: часть ${k} не унаследовала стяжку (${s}) при split`,
                 (s) => `room ${rid}: часть ${k}: лишняя стяжка (${s}) при split`,
-              )) add("cap", p);
+                (reason) => `room ${rid}: часть ${k}: геометрию покрытия стяжки проверить не удалось (${reason})`,
+              );
+              for (const p of r.problems) add("cap", p);
+              warnings.push(...r.warnings);
             }
           }
         }
@@ -2122,6 +2183,33 @@ export function finishCompare(
         const gotCaps = capSigsOf(heirRoom);
         if (srcCaps.length > 0 && (gotCaps.length === 0 || gotCaps.some((c) => !srcCaps.includes(c)))) {
           add("cap", `room ${rid}: объединённая комната потеряла стяжку (${srcCaps.join(" | ")}) при merge`);
+        }
+        // №10 (ревью 500): для однозначного случая (у всех источников один материал
+        // стяжки) сверяется геометрия ОБЪЕДИНЕННОГО покрытия источников против
+        // покрытия результата — обе стороны внутри контура объединённой комнаты.
+        // Неоднозначный случай (разные материалы у источников) — предупреждение,
+        // не молчаливое «0 проблем».
+        const srcZoneRecs = sources.flatMap((r) => capZoneRecs(r));
+        const srcSigs = [...new Set(srcZoneRecs.map((z) => z.sig))];
+        if (roomHasInnerHoles(heirRoom)) {
+          warnings.push(`room ${rid}: геометрию покрытия стяжки проверить не удалось при merge — внутренние вырезы комнаты (holes_polygons)`);
+        } else if (srcSigs.length === 1) {
+          const sig = srcSigs[0]!;
+          const heirPoly = (roomPolygonOf(heirRoom) ?? []) as Point[];
+          const heirGroups = capCoversBySig(capZoneRecs(heirRoom));
+          const r = capCoverProblems(
+            sig,
+            srcZoneRecs.filter((z) => z.sig === sig).map((z) => z.polygon),
+            heirGroups.get(sig) ?? [],
+            heirPoly,
+            (s) => `room ${rid}: объединённая комната потеряла стяжку (${s}) при merge`,
+            (s) => `room ${rid}: лишняя стяжка (${s}) при merge`,
+            (reason) => `room ${rid}: геометрию покрытия стяжки проверить не удалось при merge (${reason})`,
+          );
+          for (const p of r.problems) add("cap", p);
+          warnings.push(...r.warnings);
+        } else if (srcSigs.length > 1) {
+          warnings.push(`room ${rid}: merge с разными материалами стяжки (${srcSigs.join(" | ")}) — геометрия покрытия однозначно не сверяется, проверьте finish_get`);
         }
       }
       continue;
@@ -2182,16 +2270,27 @@ export function finishCompare(
     {
       const gotZoneRecs = capZoneRecs(match);
       const clipPoly = (roomPolygonOf(match) ?? roomPolygonOf(room) ?? []) as Point[];
-      const expGroups = capCoversBySig(expZoneRecs);
-      const gotGroups = capCoversBySig(gotZoneRecs);
-      for (const sig of new Set([...expGroups.keys(), ...gotGroups.keys()])) {
-        for (const p of capCoverProblems(
-          sig, expGroups.get(sig) ?? [], gotGroups.get(sig) ?? [], clipPoly,
-          (s) => `room ${rid}: потеряна стяжка (${s})`,
-          (s) => mode === "save"
-            ? `room ${rid}: лишняя запись стяжки на сервере (${s})`
-            : `room ${rid}: лишняя запись стяжки (${s})`,
-        )) add("cap", p);
+      // №12 (ревью 500): непустые holes_polygons у комнаты — внутренние вырезы,
+      // которые геометрическая сверка не учитывает (ей достаётся только внешний
+      // контур); fail-closed предупреждение, не молчаливое «0 проблем и 0
+      // предупреждений».
+      if (roomHasInnerHoles(match)) {
+        warnings.push(`room ${rid}: геометрию покрытия стяжки проверить не удалось — внутренние вырезы комнаты (holes_polygons)`);
+      } else {
+        const expGroups = capCoversBySig(expZoneRecs);
+        const gotGroups = capCoversBySig(gotZoneRecs);
+        for (const sig of new Set([...expGroups.keys(), ...gotGroups.keys()])) {
+          const r = capCoverProblems(
+            sig, expGroups.get(sig) ?? [], gotGroups.get(sig) ?? [], clipPoly,
+            (s) => `room ${rid}: потеряна стяжка (${s})`,
+            (s) => mode === "save"
+              ? `room ${rid}: лишняя запись стяжки на сервере (${s})`
+              : `room ${rid}: лишняя запись стяжки (${s})`,
+            (reason) => `room ${rid}: геометрию покрытия стяжки проверить не удалось (${reason})`,
+          );
+          for (const p of r.problems) add("cap", p);
+          warnings.push(...r.warnings);
+        }
       }
     }
   }
