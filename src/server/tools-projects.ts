@@ -275,45 +275,43 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         //     считается;
         //  3) пустая data при числовом save_id>0 — подпись несуществующего
         //     plan_id (468-1: сайт молча отдаёт пустую модель) — NOT_FOUND,
-        //     чтобы пустая модель не заменила рабочую копию. Любое расхождение
-        //     — отказ; ошибка чтения модели (сеть и т.п.) — предупреждение,
-        //     открытие продолжается (fail-closed гарды записи остаются).
-        try {
-          const loaded = await ctx.loadPlanModel(ctx.session(), objectId, planId);
-          if (loaded.object_id !== objectId || loaded.plan_id !== planId) {
+        //     чтобы пустая модель не заменила рабочую копию.
+        // 505 №4: открытие атомарно — привязка проверяется на ОДНОМ снимке
+        // (единственный GET), и ЭТОТ ЖЕ снимок передаётся в ctx.open: второго
+        // чтения нет, «первый GET упал — второй принёс чужую модель» исключено.
+        // Ошибка чтения модели — отказ открытия (fail-closed), прежний
+        // workspace не трогается (раньше открытие продолжалось со вторым GET).
+        const loaded = await ctx.loadPlanModel(ctx.session(), objectId, planId);
+        if (loaded.object_id !== objectId || loaded.plan_id !== planId) {
+          throw new McpError(
+            "NOT_FOUND",
+            `сервер вернул пару object/plan ${loaded.object_id}/${loaded.plan_id} вместо запрошенной ${objectId}/${planId} — привязка plan_id к объекту не подтверждена`,
+            { details: { reason: "plan_pair_mismatch", object_id: objectId, plan_id: planId, returned_object_id: loaded.object_id, returned_plan_id: loaded.plan_id } },
+          );
+        }
+        if (loaded.data_empty === true) {
+          if (/^[1-9]\d*$/.test(loaded.save_id)) {
             throw new McpError(
               "NOT_FOUND",
-              `сервер вернул пару object/plan ${loaded.object_id}/${loaded.plan_id} вместо запрошенной ${objectId}/${planId} — привязка plan_id к объекту не подтверждена`,
-              { details: { reason: "plan_pair_mismatch", object_id: objectId, plan_id: planId, returned_object_id: loaded.object_id, returned_plan_id: loaded.plan_id } },
+              `планировка ${planId} объекта ${objectId} вернулась пустой (save_id ${loaded.save_id}) — сайт молча отдаёт пустую модель на несуществующий plan_id; передайте существующий plan_id (variant_list / project_list)`,
+              { details: { reason: "empty_unconfirmed", object_id: objectId, plan_id: planId, save_id: loaded.save_id } },
             );
           }
-          if (loaded.data_empty === true) {
-            if (/^[1-9]\d*$/.test(loaded.save_id)) {
-              throw new McpError(
-                "NOT_FOUND",
-                `планировка ${planId} объекта ${objectId} вернулась пустой (save_id ${loaded.save_id}) — сайт молча отдаёт пустую модель на несуществующий plan_id; передайте существующий plan_id (variant_list / project_list)`,
-                { details: { reason: "empty_unconfirmed", object_id: objectId, plan_id: planId, save_id: loaded.save_id } },
-              );
-            }
-          } else {
-            const bodyId = String(loaded.model["id"] ?? "");
-            const bodyPlanId = String(loaded.model["plan_id"] ?? "");
-            const mismatch: string[] = [];
-            if (/^[1-9]\d*$/.test(bodyId) && bodyId !== objectId) mismatch.push(`model.id ${bodyId} ≠ ${objectId}`);
-            if (/^[1-9]\d*$/.test(bodyPlanId) && bodyPlanId !== planId) mismatch.push(`model.plan_id ${bodyPlanId} ≠ ${planId}`);
-            if (mismatch.length > 0) {
-              throw new McpError(
-                "NOT_FOUND",
-                `модель планировки ${planId} несёт id другой пары (${mismatch.join(", ")}) — план принадлежит другому объекту, открытие чужой модели запрещено`,
-                { details: { reason: "model_body_mismatch", object_id: objectId, plan_id: planId } },
-              );
-            }
+        } else {
+          const bodyId = String(loaded.model["id"] ?? "");
+          const bodyPlanId = String(loaded.model["plan_id"] ?? "");
+          const mismatch: string[] = [];
+          if (/^[1-9]\d*$/.test(bodyId) && bodyId !== objectId) mismatch.push(`model.id ${bodyId} ≠ ${objectId}`);
+          if (/^[1-9]\d*$/.test(bodyPlanId) && bodyPlanId !== planId) mismatch.push(`model.plan_id ${bodyPlanId} ≠ ${planId}`);
+          if (mismatch.length > 0) {
+            throw new McpError(
+              "NOT_FOUND",
+              `модель планировки ${planId} несёт id другой пары (${mismatch.join(", ")}) — план принадлежит другому объекту, открытие чужой модели запрещено`,
+              { details: { reason: "model_body_mismatch", object_id: objectId, plan_id: planId } },
+            );
           }
-        } catch (e) {
-          if (e instanceof McpError && e.code === "NOT_FOUND") throw e;
-          planWarnings.push(`привязка plan_id к объекту не проверена (${e instanceof Error ? e.message : "ошибка чтения модели"})`);
         }
-        const res = await ctx.open(objectId, planId);
+        const res = await ctx.open(objectId, planId, { loaded });
         res.warnings.push(...planWarnings);
         return ok(res);
       },

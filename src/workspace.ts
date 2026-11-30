@@ -343,8 +343,11 @@ export class Workspace {
    * Каноническая модель читается по HTTP (GET /setup/api/planner/).
    * opts.anon — анонимный проект: редактор открывается без аккаунтных cookies
    * (инцидент 2026-11-15), его фактические object_id/plan_id принимаются как целевые.
+   * opts.loaded — уже прочитанный снимок (505 №4): открытие проверяет и
+   * применяет ОДИН LoadedModel, повторного чтения нет; при любой ошибке
+   * проверки прежние модель, история и проект не меняются.
    */
-  async open(objectId: string, planId = "1", opts: { anon?: boolean } = {}): Promise<OpenProject> {
+  async open(objectId: string, planId = "1", opts: { anon?: boolean; loaded?: LoadedModel } = {}): Promise<OpenProject> {
     // B3 (аудит 65): id проекта/планировки — только числовые (как отдаёт сайт);
     // нечисловая строка не доходит до HTTP и не попадает в имена бэкап-файлов.
     if (!/^\d+$/.test(objectId)) {
@@ -353,26 +356,45 @@ export class Workspace {
     if (!/^\d+$/.test(planId)) {
       throw new McpError("INVALID_ARGUMENT", `plan_id должен быть числовым id планировки, получено: «${planId.slice(0, 30)}»`);
     }
-    const loaded = await this.deps.loadModel(this.deps.session, objectId, planId);
-    this.modelInternal = toModel(structuredClone(loaded.model));
+    const loaded = opts.loaded ?? await this.deps.loadModel(this.deps.session, objectId, planId);
+    // 505 №4: применяется ТОЛЬКО проверенный снимок — echo ответа сверяется с
+    // запрошенной парой до всякой мутации (гард пары 323 N5)
+    if (loaded.object_id !== objectId || loaded.plan_id !== planId) {
+      throw new McpError("NOT_FOUND", `сервер вернул пару object/plan ${loaded.object_id}/${loaded.plan_id} вместо запрошенной ${objectId}/${planId} — привязка plan_id к объекту не подтверждена`, {
+        details: { reason: "plan_pair_mismatch", object_id: objectId, plan_id: planId, returned_object_id: loaded.object_id, returned_plan_id: loaded.plan_id },
+      });
+    }
+    // --- вычисления на локальных копиях: ошибка до точки применения ничего не меняет ---
+    let parsed: Model;
+    try {
+      parsed = toModel(structuredClone(loaded.model));
+    } catch (e) {
+      throw e instanceof McpError ? e : new McpError("MODEL_PARSE_EMPTY", `модель сервера не разобрана адаптером (${e instanceof Error ? e.name : "ошибка"})`, {
+        hint: "не сохраняйте этот проект: повторите project_open",
+        details: { object_id: objectId, plan_id: planId, save_id: loaded.save_id, data_empty: loaded.data_empty ?? null },
+      });
+    }
     // Ревью v0.1.1 №2: валидная пустая модель — не потеря данных, новый или очищенный
     // проект должен открываться. MODEL_PARSE_EMPTY — только когда data непустой, разбор
     // дал пустую модель, а в сыром JSON есть объекты (схема не распознана адаптером).
     // Проверка по сырому JSON, не по save_id: save_id > 0 не доказывает наличие объектов.
-    if (modelIsContentEmpty(this.modelInternal) && loaded.data_empty === false && rawJsonHasEntities(loaded.model)) {
-      this.modelInternal = null;
+    if (modelIsContentEmpty(parsed) && loaded.data_empty === false && rawJsonHasEntities(loaded.model)) {
       throw new McpError("MODEL_PARSE_EMPTY", `сервер вернул модель с данными, но разобранная модель пустая (save_id ${loaded.save_id}) — схема данных не распознана`, {
         hint: "не сохраняйте этот проект: повторите project_open; если повторяется — модель проекта не разобрана адаптером",
         details: { object_id: objectId, plan_id: loaded.plan_id || planId, save_id: loaded.save_id, data_empty: loaded.data_empty ?? null },
       });
     }
-    this.openedEmpty = modelIsContentEmpty(this.modelInternal);
     // major 376 №3 (ИБ): уже сохранённые строки, которые редактор вставляет в
     // HTML без экранирования (имена пользовательских листов → innerHTML вкладки,
     // id/after_plan → jQuery-селекторы; подписи изображений с < > &). Редактор
     // в Chromium MCP с такими строками НЕ запускается (fail-closed), ответ
     // project_open предупреждает (warnings у OpenProjectResult в context.open).
-    this.unsafeEditorStrings = findUnsafeEditorStrings(this.modelInternal);
+    const unsafeStrings = findUnsafeEditorStrings(parsed);
+    const openedEmpty = modelIsContentEmpty(parsed);
+    // --- единственная точка применения проверенного снимка (505 №4) ---
+    this.modelInternal = parsed;
+    this.openedEmpty = openedEmpty;
+    this.unsafeEditorStrings = unsafeStrings;
     if (this.editorInternal && (this.editorInternal.objectId !== objectId || this.editorInternal.planId !== planId)) {
       await this.editorInternal.close().catch(() => {});
       this.editorInternal = null;

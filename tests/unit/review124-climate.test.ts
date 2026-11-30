@@ -87,9 +87,9 @@ function saveMock(
   };
   const deps: WorkspaceDeps = {
     session: { cookies: [] },
-    loadModel: async () => {
+    loadModel: async (_s: unknown, oid: string, pid: string) => {
       if (opts.loadModelThrowsAfter?.()) throw new McpError("SITE_ERROR", "GET-верификация упала после записи");
-      return { saveId: server.saveId, model: structuredClone(server.model), dataEmpty: false } as never;
+      return { object_id: oid, plan_id: pid, save_id: server.saveId, units: "cm", data_empty: false, model: structuredClone(server.model) } as never;
     },
     openEditor: async () => editor,
   } as unknown as WorkspaceDeps;

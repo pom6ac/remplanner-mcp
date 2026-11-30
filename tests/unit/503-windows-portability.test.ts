@@ -114,7 +114,7 @@ test("503: project_open — планировка из cookie проходит п
   const open = projectTools(ctx)["project_open"]!;
   const res = JSON.parse(text(await open.handler({ object_id: "123" }))) as { project: { planId: string }; warnings: string[] };
   assert.equal(plannerGets, 0, "перечень страницы /planner/ не используется как источник привязки (504)");
-  assert.equal(modelGets, 2, "GET привязки + GET открытия — оба по API модели");
+  assert.equal(modelGets, 1, "ОДИН GET модели: привязка и открытие — один и тот же проверенный снимок (505 №4)");
   assert.equal(res.project.planId, "42");
 });
 

@@ -571,7 +571,7 @@ function saveMock(server: SaveServer, afterSave: (s: SaveServer) => void, transf
   };
   const deps: WorkspaceDeps = {
     session: { cookies: [] },
-    loadModel: async () => ({ saveId: server.saveId, model: structuredClone(server.model), dataEmpty: false }) as never,
+    loadModel: async (_s: unknown, oid: string, pid: string) => ({ object_id: oid, plan_id: pid, save_id: server.saveId, units: "cm", data_empty: false, model: structuredClone(server.model) }) as never,
     openEditor: async () => editor,
   } as unknown as WorkspaceDeps;
   const ws = new Workspace(deps);

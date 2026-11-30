@@ -154,12 +154,13 @@ test("471 №3: явный plan_id=1 тоже проверяется (пусто
   assert.equal(payload.details?.reason, "empty_unconfirmed");
 });
 
-test("471 №3: перечень страницы в project_open не используется; сбой чтения модели — предупреждение", async () => {
+test("471 №3 + 505 №4: перечень страницы не используется; сбой чтения модели — отказ открытия (без второго GET)", async () => {
   let plannerGets = 0;
   let modelGets = 0;
   const loadModel = async (_s: unknown, _oid: unknown, pid: string): Promise<LoadedModel> => {
     modelGets++;
-    // первый GET (проверка привязки) падает — не NOT_FOUND: предупреждение, не отказ
+    // единственный GET модели падает — открытие отменяется целиком (505 №4:
+    // второго GET нет, «продолжение открытия» с другим снимком исключено)
     if (modelGets === 1) throw new Error("сеть недоступна");
     return { object_id: "123", plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: fixtureModel() as unknown as Record<string, unknown> };
   };
@@ -172,11 +173,11 @@ test("471 №3: перечень страницы в project_open не испо�
     deps: { loadModel },
   });
   const open = projectTools(ctx)["project_open"]!;
-  const res = JSON.parse(text(await open.handler({ object_id: "123", plan_id: "42" }))) as { project: { planId: string }; warnings: string[] };
+  const res = JSON.parse(text(await open.handler({ object_id: "123", plan_id: "42" }))) as { code?: string };
   assert.equal(plannerGets, 0, "перечень страницы /planner/ не используется как источник привязки (504)");
-  assert.equal(modelGets, 2, "привязка проверяется отдельным GET модели до открытия");
-  assert.ok(res.warnings.some((w) => w.includes("не проверена")), "нет предупреждения о непроверенной привязке");
-  assert.equal(res.project.planId, "42");
+  assert.equal(modelGets, 1, "второго GET нет — открытие не «продолжается» с другим снимком (505 №4)");
+  assert.equal(res.code, "INTERNAL", "сбой чтения модели — отказ открытия (fail-closed)");
+  assert.equal(ctx.workspaceOrNull, null, "рабочее пространство не создано на непроверенном снимке");
 });
 
 test("471 №3: умолчание «1» тоже проходит проверку привязки по ответу API модели", async () => {

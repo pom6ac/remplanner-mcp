@@ -228,8 +228,9 @@ export class ServerContext {
     };
   }
 
-  /** Открыть проект (загрузка по HTTP в каноническую модель). */
-  async open(objectId: string, planId = "1", opts: { anon?: boolean; session?: SessionState } = {}): Promise<{ project: OpenProject; compact: CompactModel; warnings: string[] }> {
+  /** Открыть проект (загрузка по HTTP в каноническую модель). opts.loaded —
+   *  уже проверенный снимок (505 №4): применяется без повторного GET. */
+  async open(objectId: string, planId = "1", opts: { anon?: boolean; session?: SessionState; loaded?: LoadedModel } = {}): Promise<{ project: OpenProject; compact: CompactModel; warnings: string[] }> {
     if (this.workspaceInternal === null) {
       const base = this.deps({ session: opts.session, anon: opts.anon });
       const deps: WorkspaceDeps = { ...base, ...this.depsOverride };
@@ -251,7 +252,7 @@ export class ServerContext {
     // 505 №7: план разрешается ОДИН раз — вызывающая сторона (project_open)
     // передаёт ИТОГОВУЮ пару дальше без повторного выбора (повторный
     // resolvePlanId здесь подменял бы явный «1» cookie-планом)
-    const project = await this.workspaceInternal.open(objectId, planId, { anon: opts.anon });
+    const project = await this.workspaceInternal.open(objectId, planId, { anon: opts.anon, loaded: opts.loaded });
     // major 376 №3 (ИБ): предупреждение о строках модели, которые редактор
     // вставляет в HTML без экранирования (пользовательские листы); редактор с
     // таким проектом в Chromium MCP не запускается (ensureEditor fail-closed)
