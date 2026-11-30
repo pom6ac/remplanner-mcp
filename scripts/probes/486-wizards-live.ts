@@ -107,6 +107,14 @@ const deleteOwnItemsPipes = async (list: ProbeCreated[], log: (l: string) => voi
   }
 };
 
+/** item_add/wall_add ответ: {hint, entity: {site_id}} (compactEntity) —
+ *  id строго из entity.site_id (класс ошибки инцидента 425-2: парсить верхний
+ *  уровень payload.id нельзя — его нет, «не поставлен» при фактической записи). */
+function entitySiteId(payload: Record<string, unknown> | null): string | null {
+  const e = payload?.["entity"] as AnyRec | null | undefined;
+  return e && typeof e["site_id"] === "string" ? String(e["site_id"]) : null;
+}
+
 let exitCode = 0;
 let finalChanged = false;
 const check = (ok: boolean, msg: string): void => { console.log(`${ok ? "PASS" : "FAIL"}: ${msg}`); if (!ok) exitCode = 1; };
@@ -149,11 +157,16 @@ function canonDiffWithSlopes(a: unknown, b: unknown): { slopes: number; projecti
   const found: { path: string; kind: "slope" | "projection" | "other" }[] = [];
   const slopeStub = (v: unknown): boolean =>
     v !== null && typeof v === "object" && !Array.isArray(v) && (v as AnyRec)["exist"] === false && Object.keys(v as AnyRec).length === 1;
+  // имя текущего предмета (для допуска projection только у предметов воды)
+  let currentItem: unknown = null;
   const walk = (x: unknown, y: unknown, path: string, depth: number): void => {
     if (JSON.stringify(x) === JSON.stringify(y)) return;
     if (slopeStub(x) || slopeStub(y)) { found.push({ path, kind: "slope" }); return; }
-    const projM = /^\$\.items\.[^.]+\.projection$/.exec(path);
-    if (projM && (isWaterItemName(x) || isWaterItemName(y))) { found.push({ path, kind: "projection" }); return; }
+    if (/^\$\.items\.[^.]+$/.test(path)) currentItem = x ?? y;
+    if (/^\$\.items\.[^.]+\.projection$/.test(path) && isWaterItemName(currentItem)) {
+      found.push({ path, kind: "projection" });
+      return;
+    }
     if (depth >= 6 || Array.isArray(x) !== Array.isArray(y) || x === null || y === null || typeof x !== "object" || typeof y !== "object") {
       found.push({ path, kind: "other" });
       return;
@@ -232,7 +245,7 @@ const guardedSave = async (tag: string): Promise<{ verified: boolean; saveId: st
 /** item_add в точку (mm); отказ — лог, null. */
 async function addItem(name: string, xMm: number, yMm: number, kind: string): Promise<string | null> {
   const r = await callLoose("item_add", { name, position: { center: { x: xMm, y: yMm } } });
-  const id = typeof r.payload?.["id"] === "string" ? String(r.payload["id"]) : null;
+  const id = entitySiteId(r.payload);
   if (r.ok && id) { created.push({ kind, siteId: id }); journal(); console.log(`item_add ${name}: id длиной ${id.length}`); return id; }
   console.log(`item_add ${name} отказал: ${r.err.slice(0, 200)}`);
   return null;
@@ -372,7 +385,7 @@ try {
     await roGuard!.assertUnchanged("item_add riser");
     return await (async () => {
       const r = await callLoose("item_add", { name: RISER_NAME, position: { center: { x: cx - 600, y: cy } } });
-      const id = r.ok && typeof r.payload?.["id"] === "string" ? String(r.payload["id"]) : null;
+      const id = r.ok ? entitySiteId(r.payload) : null;
       if (id) { created.push({ kind: "item", siteId: id }); journal(); console.log(`стояк поставлен: id длиной ${id.length}`); }
       else console.log(`стояк не поставлен: ${r.err.slice(0, 200)}`);
       return id;
@@ -380,8 +393,10 @@ try {
   })();
   const shieldItemId = writesStopped ? null : await (async () => {
     await roGuard!.assertUnchanged("item_add shield");
-    const r = await callLoose("item_add", { name: SHIELD_NAME, position: { center: { x: cx + 600, y: cy } } });
-    const id = r.ok && typeof r.payload?.["id"] === "string" ? String(r.payload["id"]) : null;
+    // electric_shield — anchor: wall (так же в редакторе): against_wall по стене пробы
+    const wallSite = created.find((c) => c.kind === "wall")?.siteId ?? "";
+    const r = await callLoose("item_add", { name: SHIELD_NAME, position: { against_wall: { wall_id: wallSite, offset_mm: 1500, from: "start", gap_mm: 0 } } });
+    const id = r.ok ? entitySiteId(r.payload) : null;
     if (id) { created.push({ kind: "item", siteId: id }); journal(); console.log(`тестовый щиток поставлен: id длиной ${id.length}`); }
     else console.log(`тестовый щиток не поставлен: ${r.err.slice(0, 200)}`);
     return id;
