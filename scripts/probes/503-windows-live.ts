@@ -156,17 +156,27 @@ try {
   // 1) project_open БЕЗ plan_id → планировка из cookie object_plan_id
   const opened = await call("project_open", { object_id: ids.objectId });
   if (opened.isError) {
-    log("project_open: error");
+    const code = typeof opened.json["code"] === "string" ? opened.json["code"] : "unknown";
+    log(`project_open: error code=${code}`);
     throw new Error("project_open не удался (детали в отладке вне лога)");
   }
   const openedPlan = String((opened.json["project"] as Record<string, unknown> | undefined)?.["planId"] ?? "");
   const warnings = (opened.json["warnings"] ?? []) as unknown[];
-  check(openedPlan === ids.planId, `plan_match: ${openedPlan === ids.planId ? "yes" : "no"} (печатается только совпадение; warnings_count=${warnings.length})`);
+  // диагностика выбора планировки — только статусы да/нет и номер плана dev-объекта
+  const session = ctx.session();
+  const cookieVal = (name: string): string =>
+    (session.cookies as { name: string; value: string }[]).find((c) => c.name === name)?.value ?? "";
+  const cookieObjectMatches = cookieVal("object_id") === ids.objectId;
+  const cookiePlanPresent = cookieVal("object_plan_id") !== "";
+  log(`cookie: object_id_match=${cookieObjectMatches ? "yes" : "no"} object_plan_id_present=${cookiePlanPresent ? "yes" : "no"}`);
+  log(`opened_plan_id: ${openedPlan}`);
+  check(openedPlan === ids.planId, `plan_match: ${openedPlan === ids.planId ? "yes" : "no"} (warnings_count=${warnings.length})`);
 
   // 2) render_plan → PNG (файл сохраняется для отчёта, НЕ открывается)
   const rendered = await call("render_plan", {});
   if (rendered.isError || !rendered.image) {
-    log("render_plan: error (без картинки)");
+    const code = typeof rendered.json["code"] === "string" ? rendered.json["code"] : "unknown";
+    log(`render_plan: error code=${code}`);
     throw new Error("render_plan не отдал PNG");
   }
   const pngBuf = Buffer.from(rendered.image.data, "base64");
