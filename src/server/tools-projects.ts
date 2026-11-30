@@ -5,6 +5,7 @@ import { SCENARIO_HINT, mmInt, mmPoint } from "./context.ts";
 import type { ServerContext } from "./context.ts";
 import { ok, tool, type ToolDefLike as ToolDef } from "./toolkit.ts";
 import { McpError } from "../errors.ts";
+import { effectiveCookieValue } from "../session.ts";
 import type { SessionState, SessionCookie } from "../session.ts";
 import type { SessionObjectSwitch } from "../api.ts";
 import { ensurePrivateDir, fsWriteCalls, inspectPath, writePrivateFile } from "../fs-safe.ts";
@@ -256,7 +257,9 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         const session = ctx.session();
         liveSession = session;
         if (session.account === true) {
-          const cookieObject = (session.cookies as { name: string; value: string }[]).find((c) => c.name === "object_id")?.value ?? "";
+          // 508 F3: эффективная cookie объекта (срок/домен) — истёкшая object_id
+          // не считается «объект уже выбран»
+          const cookieObject = effectiveCookieValue(session, "object_id");
           if (cookieObject !== objectId) {
             let switched: SessionObjectSwitch;
             try {
@@ -350,7 +353,9 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
           // плана): нужно независимое подтверждение конкретной пары — план в
           // ПОЛНОМ перечне объекта из проверенного cookie-контекста
           // (cookie object_id == запрошенному объекту); иначе явный отказ.
-          const cookieObject = (planSession.cookies as { name: string; value: string }[]).find((c) => c.name === "object_id")?.value ?? "";
+          // 508 F3: эффективная cookie объекта (срок/домен) — перечень чужого
+          // объекта при истёкшей object_id подтверждением пары не служит
+          const cookieObject = effectiveCookieValue(planSession, "object_id");
           let confirmed = false;
           if (cookieObject === objectId) {
             let listing: ReturnType<typeof parsePlanListing>;

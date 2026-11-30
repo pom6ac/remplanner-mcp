@@ -69,3 +69,17 @@ export function cookieHeader(state: SessionState, domain: string): string {
     .map((c) => `${c.name}=${c.value}`)
     .join("; ");
 }
+
+/**
+ * Эффективное значение cookie запроса — срок и домен учитываются так же, как в
+ * cookieHeader (508 F3): состояние сессии может хранить истёкшую object_id при
+ * ещё живой аккаунтной cookie, и решения «объект уже выбран»/«план из cookie»
+ * по такой cookie ложны — сайт в это время может держать другой объект.
+ */
+export function effectiveCookieValue(state: SessionState, name: string, domain = "remplanner.ru"): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const c = state.cookies.find(
+    (c) => c.name === name && domain.endsWith(c.domain.replace(/^\./, "")) && (c.expires === -1 || c.expires > nowSec),
+  );
+  return c?.value ?? "";
+}

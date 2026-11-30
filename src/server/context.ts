@@ -4,7 +4,7 @@ import { z } from "zod";
 import { STATE_PATH, STATE_ANON_PATH, CACHE_DIR } from "../config.ts";
 import { TOOL_COORD_LIMIT_MM } from "../limits.ts";
 import { McpError, errorToPayload } from "../errors.ts";
-import { loadSession, hasLiveCookies, type SessionState } from "../session.ts";
+import { loadSession, hasLiveCookies, effectiveCookieValue, type SessionState } from "../session.ts";
 import { createAnonProject, loadModel, renameProject, checkStatus, fetchPlannerPage, switchSessionObject, type ClientPageInfo, type LoadedModel, type SessionObjectSwitch } from "../api.ts";
 import { openEditor, openPreviewEditor, type EditorHandle } from "../editor/adapter.ts";
 import { loadCachedTools, fetchTools, extractToolsBundleName, applyToolFixes, searchTools, toToolEntry, type ToolsBundle, type ToolEntry } from "../catalog.ts";
@@ -299,8 +299,9 @@ export class ServerContext {
     // явный аргумент (включая «1») — без подмены cookie (ревью 505 №7)
     if (explicit !== "") return explicit;
     const s = session ?? this.session();
-    const cookie = (name: string): string =>
-      (s.cookies as { name: string; value: string }[]).find((c) => c.name === name)?.value ?? "";
+    // 508 F3: эффективные cookies запроса — истёкшая object_id не делает объект
+    // «выбранным» (домен/срок — как в cookieHeader, effectiveCookieValue)
+    const cookie = (name: string): string => effectiveCookieValue(s, name);
     if (cookie("object_id") === objectId) {
       const fromCookie = cookie("object_plan_id");
       if (fromCookie !== "") return fromCookie;
