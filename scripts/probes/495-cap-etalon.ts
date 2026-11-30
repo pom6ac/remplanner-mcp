@@ -20,7 +20,7 @@
 //   REMPLANNER_PROBE_READONLY_ID=… REMPLANNER_PROBE_READONLY_PLAN_ID=… \
 //   REMPLANNER_PROBE_RUN_N=1 [REMPLANNER_PROBE_WRITE_BACKUP=1] \
 //   node scripts/probes/495-cap-etalon.ts run
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -108,6 +108,46 @@ if (process.argv[2] === "check") {
   if (!existsSync(backupPath)) { console.error("нет бэкапа — check невозможен"); process.exit(1); }
   const backup = JSON.parse(readFileSync(backupPath, "utf8")) as LoadedModel;
   const got: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);  writeFileSync(join(TMP, `495-check-${Date.now()}.json`), JSON.stringify(got.model, null, 1) + "\n");
+  const diff = canonDiffStrict(backup.model, got.model);
+  console.log(`канон-дифф vs бэкап: всего ${diff.all}, скатных ${diff.slopes}, projection ${diff.projections}, иных путей ${diff.other.length}`);
+  for (const p of diff.other) console.log(`OTHER: ${p}`);
+  await closeBrowser().catch(() => {});
+  process.exit(diff.other.length === 0 && diff.slopes <= 16 ? 0 : 1);
+}
+// фаза cleanup-walls (диагностика + зачистка): удалить стены из журнала с подробным
+// белым списком ответов (счётчики/ключи), save, reopen, канон-дифф vs бэкап
+if (process.argv[2] === "cleanup-walls") {
+  const ids = probeWriteEnv();
+  const backupPath = backupPathOf(ids.objectId);
+  if (!existsSync(backupPath)) { console.error("нет бэкапа — cleanup невозможен"); process.exit(1); }
+  const backup = JSON.parse(readFileSync(backupPath, "utf8")) as LoadedModel;
+  roGuard = await readonlyGuard(ctx.session(), ids.readonlyId, ids.readonlyPlanId, readonlyRefPath(ids.readonlyId, ids.readonlyPlanId));
+  await roGuard.assertUnchanged("cleanup-before");
+  // журнал: последний файл 495-captured-etalon-*.json
+  const files = readdirSync(TMP).filter((f) => /^495-captured-etalon-.*\.json$/.test(f)).sort();
+  const jf = files[files.length - 1];
+  if (!jf) { console.error("журнал не найден — cleanup по журналу невозможен, СТОП"); await closeBrowser().catch(() => {}); process.exit(1); }
+  const j = JSON.parse(readFileSync(join(TMP, jf), "utf8")) as Journal;
+  console.log(`журнал: ${jf}, стен ${j.wall_site_ids.length}`);
+  const created: ProbeCreated[] = j.wall_site_ids.map((id) => ({ kind: "wall", siteId: id }));
+  const idsOfWalls = new Set(j.wall_site_ids);
+  const mg1 = await call("model_get", {}) as { walls?: Array<{ id: string; site_id?: string }> };
+  const found1 = (mg1["walls"] ?? []).filter((w) => w.site_id !== undefined && idsOfWalls.has(w.site_id));
+  console.log(`model_get: стен пробы найдено ${found1.length} из ${j.wall_site_ids.length}`);
+  for (let i = 0; i < found1.length; i++) {
+    const w = found1[i]!;
+    const r = await call("wall_delete", { wall_id: w.id }) as Record<string, unknown>;
+    console.log(`wall_delete #${i + 1}: коды ответа: ${Object.keys(r).sort().join(",")}`);
+  }
+  const mg2 = await call("model_get", {}) as { walls?: Array<{ site_id?: string }> };
+  const found2 = (mg2["walls"] ?? []).filter((w) => w.site_id !== undefined && idsOfWalls.has(w.site_id));
+  console.log(`model_get после удаления: стен пробы ${found2.length}`);
+  const s = await call("project_save", {}) as { verified?: boolean };
+  console.log(`save: verified=${String(s["verified"])}`);
+  await delay(5500);
+  await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
+  const got: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+  writeFileSync(join(TMP, `495-cleanup-${Date.now()}.json`), JSON.stringify(got.model, null, 1) + "\n");
   const diff = canonDiffStrict(backup.model, got.model);
   console.log(`канон-дифф vs бэкап: всего ${diff.all}, скатных ${diff.slopes}, projection ${diff.projections}, иных путей ${diff.other.length}`);
   for (const p of diff.other) console.log(`OTHER: ${p}`);
