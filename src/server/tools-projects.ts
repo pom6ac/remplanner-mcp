@@ -471,80 +471,53 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
       },
     ),
 
-    // ---------- мастера «Построить автоматически» (двухфазные, этап 488; PRO — реестр pro.ts) ----------
+    // ---------- мастера «Построить автоматически» — ТОЛЬКО ПРЕДПРОСМОТР (этап 491; PRO — реестр pro.ts) ----------
     //
-    // preview (по умолчанию): мастер исполняется настоящим кодом редактора в странице
-    // (page.evaluate) после синхронизации рабочей модели (prepareEditor, как перед
-    // экспортом); рабочая модель и сайт НЕ меняются. Ответ — полный дифф по всему
-    // проекту и preview_token. mode:'apply' + preview_token применяет ровно этот
-    // результат (STALE_PREVIEW при изменённой модели; confirm_destructive — при
-    // деструктивном диффе). Сохранение — штатный project_save после apply.
+    // Мастер исполняется настоящим кодом редактора в ОТДЕЛЬНОЙ одноразовой странице
+    // (новый контекст того же браузера с той же сессией, модель-копия; закрытие в
+    // finally), запросы-записи из неё блокируются гадом маршрутов. Рабочая модель,
+    // общая страница редактора MCP и сайт НЕ меняются. Ответ — ПРЕДЛОЖЕНИЕ (полный
+    // дифф по всему проекту, без фильтров) и подсказка по существующим инструментам
+    // MCP. Применение — вручную/точечными инструментами (item_add, pipe_add, shield_*).
 
-    water_auto_build: tool(
-      "Построить узлы и трубы воды автоматически (мастера редактора «Построить узлы»/«Построить трубы»). ПРОТОКОЛ — ДВУХФАЗНЫЙ. PRO-инструмент: на тарифе без PRO он недоступен (тарифный гейт). " +
-        "Шаг 1 — mode:'preview' (по умолчанию): мастер исполняется в редакторе на копии, НИЧЕГО не меняя в рабочей модели и на сайте; " +
-        "ответ — полный дифф по всему проекту: добавлено (added_nodes/added_collectors/added_pipes), удалено (removed_items/removed_pipes), " +
-        "перенесено (moved_nodes), объединено (merged_nodes) — и preview_token. " +
-        "Шаг 2 — mode:'apply' + preview_token: применяет ровно этот результат, если модель не изменилась с preview (иначе STALE_PREVIEW — " +
-        "выполните preview заново). Если дифф удаляет/переносит/объединяет СУЩЕСТВУЮЩИЕ элементы — apply требует confirm_destructive:true. " +
+    water_auto_build_preview: tool(
+      "Предпросмотр «Построить узлы и трубы воды автоматически» (мастера редактора «Построить узлы»/«Построить трубы»). ТОЛЬКО ПРЕДПРОСМОТР — ничего не применяет и не сохраняет. PRO-инструмент: на тарифе без PRO он недоступен (тарифный гейт). " +
+        "Мастер build_santeh_nodes/build_santeh_pipes исполняется в ОТДЕЛЬНОЙ одноразовой странице редактора на модели-копии: рабочая модель, общая страница редактора и сайт НЕ меняются; запросы-записи из одноразовой страницы блокируются (blocked_writes). " +
+        "Ответ — ПРЕДЛОЖЕНИЕ по всему проекту, без фильтров: что мастер добавил бы (added_nodes/added_collectors/added_pipes), удалил бы (removed_items/removed_pipes), перенёс бы (moved_nodes), объединил бы (merged_nodes) — и подсказка, какими существующими инструментами MCP это воспроизвести (item_add, pipe_add, item_update, item_delete, pipe_delete). " +
         "Мастер расставляет точки воды (водорозетки) от установленной сантехники и строит трубы water_pipe/water_hot_pipe/drainage_pipe " +
         "и коллекторы waterspot_collector от стояков (water, water_column_*, drainage_column, ceiling_water). nodes: false — только трубы; " +
         "pipes: false — только узлы (по умолчанию оба). " +
-        "room_ids — ТОЛЬКО фильтр отображения/проверки: дифф показывается по всему проекту; если мастер затронул что-то вне выбранных " +
-        "комнат — apply отказывает (OUT_OF_SCOPE_CHANGES) с перечнем, без частичного применения (мастер строит по всему проекту). " +
-        "Редактор открывается сам и синхронизируется с текущей моделью (как перед render_plan). Результат попадает в рабочую модель только " +
-        "после apply: проверьте (model_get) и сохраните штатным project_save. " +
-        "warnings — ключи предупреждений мастера (auto_build_*_no_pillars и т.п.).",
+        "warnings — ключи предупреждений мастера (auto_build_*_no_pillars и т.п.). Применение результата — вручную/точечными инструментами MCP либо в редакторе.",
       {
-        mode: z.enum(["preview", "apply"]).optional().describe("preview (по умолчанию) — дифф и preview_token без изменений модели; apply — применить результат preview"),
-        preview_token: z.string().optional().describe("токен из ответа preview — обязателен для mode:'apply'"),
-        confirm_destructive: z.boolean().optional().describe("подтверждение деструктивного диффа (apply удаляет/переносит/объединяет существующие элементы)"),
         nodes: z.boolean().optional().describe("строить узлы/водорозетки от сантехники (по умолчанию true)"),
         pipes: z.boolean().optional().describe("строить трубы и коллекторы от стояков (по умолчанию true)"),
-        room_ids: z.array(z.string().min(1)).optional().describe(
-          "ключи комнат (model_get R-метки → site_id): ТОЛЬКО фильтр проверки — затронутое вне этих комнат отклоняет apply (OUT_OF_SCOPE_CHANGES); по умолчанию — весь проект",
-        ),
       },
       async (a) => {
         const ws = ctx.workspace();
-        await proGate("water_auto_build");
-        // блокировка уровня обработчика, как у экспорта (443 №2): подготовка
-        // редактора, работа мастера и забор копии — под одним замком
+        await proGate("water_auto_build_preview");
+        // одноразовая страница-предпросмотр изолирована от общей, но блокировка
+        // уровня обработчика сохранена (443 №2): страница, мастер и забор копии —
+        // под одним замком
         return withExportLock(ws, async () => {
           const res = await ws.waterAutoBuild({
             nodes: a["nodes"] as boolean | undefined,
             pipes: a["pipes"] as boolean | undefined,
-            room_ids: a["room_ids"] as string[] | undefined,
-            mode: a["mode"] as "preview" | "apply" | undefined,
-            preview_token: a["preview_token"] as string | undefined,
-            confirm_destructive: a["confirm_destructive"] as boolean | undefined,
           });
           return ok(res);
         });
       },
     ),
 
-    shield_auto_build: tool(
-      "Собрать электрощиток автоматически (мастер редактора «Построить автоматически» на листе «Электрощиток»). ПРОТОКОЛ — ДВУХФАЗНЫЙ. PRO-инструмент (старшие тарифы): на тарифе без PRO он недоступен (тарифный гейт). " +
-        "Шаг 1 — mode:'preview' (по умолчанию): мастер $ShieldBuilder.build исполняется в редакторе на копии, НИЧЕГО не меняя в рабочей модели " +
-        "и на сайте; ответ — what will be erased (will_delete), созданные/удалённые модули по типам и preview_token. " +
-        "Шаг 2 — mode:'apply' + preview_token: применяет ровно этот результат, если модель не изменилась с preview (иначе STALE_PREVIEW). " +
-        "ЭТАП 489: apply ПО УМОЛЧАНИЮ ОТКЛЮЧЁН (применение мастера щитка отключено до живой проверки — NOT_LIVE_VERIFIED до любых изменений; " +
-        "используйте preview и соберите щиток в редакторе вручную); включается только переменной окружения сервера REMPLANNER_ENABLE_SHIELD_APPLY=1 (экспериментально). " +
-        "Если щиток был не в штатной начальной структуре (рейки/модули/ввод/провода будут стёрты) — apply требует confirm_destructive:true. " +
+    shield_auto_build_preview: tool(
+      "Предпросмотр «Построить автоматически» электрощитка (мастер редактора на листе «Электрощиток»). ТОЛЬКО ПРЕДПРОСМОТР: ничего не применяет и не сохраняет; применение мастера удалено (этап 491). PRO-инструмент (старшие тарифы): на тарифе без PRO он недоступен (тарифный гейт). " +
+        "Мастер $ShieldBuilder.build исполняется в ОТДЕЛЬНОЙ одноразовой странице редактора на модели-копии: рабочая модель, общая страница редактора и сайт НЕ меняются; запросы-записи из одноразовой страницы блокируются (blocked_writes). " +
+        "Ответ — ПРЕДЛОЖЕНИЕ: состав модулей по группам (типам), сколько модулей мастер добавил бы и стёр бы (will_delete — что мастер стёр бы в текущей записи) и подсказка, какими существующими инструментами MCP это воспроизвести (shield_rail_add, shield_module_add, shield_bus_add, shield_wire_add, shield_collector_add). " +
         "shield_id — id записи щитка (model.shields) или id предмета-щитка (items); цель — уникальная пара (ключ записи + id предмета): " +
         "неоднозначность/коллизия — отказ SHIELD_AMBIGUOUS до мастера. Настройки диалога задаются явно: " +
         "voltage/socket/counter (служебные модули, по умолчанию включены), type_build: uzo|diff (по умолчанию uzo), phase (по умолчанию 1 — единственная фаза, FAQ). " +
-        "Редактор открывается сам и синхронизируется с текущей моделью (как перед render_plan). Результат попадает в рабочую модель только после apply: " +
-        "проверьте (model_get) и сохраните штатным project_save. " +
-        "ОГРАНИЧЕНИЕ ОТВЕТСТВЕННОСТИ: результат — ЧЕРНОВИК. Подбор автоматов/УЗО мастером не заменяет расчёт " +
-        "электропроектировщика (скил remont-normy): номиналы и группы нужно проверить по реальной нагрузке и нормам. " +
-        "Ответ — дифф: will_delete (что стёрто), created/removed модулей по типам, состав щитка после.",
+        "ЧЕРНОВИК, НЕ ЗАМЕНА РАСЧЁТА ЭЛЕКТРОПРОЕКТИРОВЩИКА: подбор автоматов/УЗО мастером нужно проверить по реальной нагрузке и нормам (скил remont-normy). ",
       {
         shield_id: z.string().min(1).describe("id записи щитка (model.shields) или id предмета-щитка (items)"),
-        mode: z.enum(["preview", "apply"]).optional().describe("preview (по умолчанию) — дифф и preview_token без изменений модели; apply — применить результат preview (по умолчанию ОТКЛЮЧЁН до живой проверки — NOT_LIVE_VERIFIED; включается REMPLANNER_ENABLE_SHIELD_APPLY=1)"),
-        preview_token: z.string().optional().describe("токен из ответа preview — обязателен для mode:'apply'"),
-        confirm_destructive: z.boolean().optional().describe("подтверждение стирания содержимого щитка (apply непустого щитка без него — отказ WILL_DELETE)"),
         voltage: z.boolean().optional().describe("модуль контроля напряжения (по умолчанию как в диалоге редактора — включён)"),
         socket: z.boolean().optional().describe("модуль розетки щитка (по умолчанию как в диалоге редактора — включён)"),
         counter: z.boolean().optional().describe("модуль счётчика (по умолчанию как в диалоге редактора — включён)"),
@@ -553,13 +526,10 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
       },
       async (a) => {
         const ws = ctx.workspace();
-        await proGate("shield_auto_build");
+        await proGate("shield_auto_build_preview");
         return withExportLock(ws, async () => {
           const res = await ws.shieldAutoBuild({
             shield_id: a["shield_id"] as string,
-            mode: a["mode"] as "preview" | "apply" | undefined,
-            preview_token: a["preview_token"] as string | undefined,
-            confirm_destructive: a["confirm_destructive"] as boolean | undefined,
             voltage: a["voltage"] as boolean | undefined,
             socket: a["socket"] as boolean | undefined,
             counter: a["counter"] as boolean | undefined,

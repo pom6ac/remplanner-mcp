@@ -214,6 +214,75 @@ export function newContextOptions() {
 }
 
 /**
+ * Одноразовая страница-предпросмотр (этап 491): мастера автопостроения исполняются
+ * в ОТДЕЛЬНОЙ странице (новый контекст того же браузера, та же сессия), которая
+ * закрывается в finally; общая страница редактора MCP не используется и не меняется.
+ * localSave/история бандла в одноразовой странице не должны попасть на сервер:
+ * любые запросы записи (не-GET и сохранение проекта) прерываются route-перехватом
+ * на уровне контекста ДО обработчика загрузки модели — abort со счётчиком.
+ */
+
+/** Классы запросов-записей из одноразовой страницы: любой не-GET и сохранение
+ *  проекта (/setup/api/planner/save/, даже GET-формой). Экспортирована для
+ *  офлайн-тестов гарда. */
+export function isWriteRequest(method: string, url: string): boolean {
+  if (method.toUpperCase() !== "GET") return true;
+  if (/\/setup\/api\/planner\/save/i.test(url)) return true;
+  return false;
+}
+
+export type PreviewWriteGuard = {
+  /** Сколько запросов-записей одноразовой страницы заблокировано (abort). */
+  blocked: number;
+};
+
+/**
+ * Регистрация гада записи на КОНТЕКСТЕ одноразовой страницы (491, как маршрут
+ * модели — route на контексте, не на странице). Вызывается ДО openEditorInContext:
+ * его маршрут загрузки модели регистрируется позже и потому имеет приоритет для
+ * GET /setup/api/planner/?…; все прочие запросы проходят через этот гад
+ * (route.fallback → обычная отправка). Экспортирована для офлайн-тестов.
+ */
+export async function installPreviewWriteGuard(
+  context: Pick<BrowserContext, "route">,
+  guard: PreviewWriteGuard,
+): Promise<void> {
+  await context.route("**/*", async (route) => {
+    const req = route.request();
+    if (isWriteRequest(req.method(), req.url())) {
+      guard.blocked++;
+      await route.abort().catch(() => {});
+      return;
+    }
+    await route.fallback().catch(() => {});
+  });
+}
+
+export async function openPreviewEditor(
+  session: SessionState,
+  objectId: string,
+  planId = "1",
+  timeoutMs: number = BROWSER_TIMEOUT_MS,
+  opts: OpenEditorOptions = {},
+): Promise<EditorHandle> {
+  const context = await newEditorContext(session, opts);
+  try {
+    const guard: PreviewWriteGuard = { blocked: 0 };
+    await installPreviewWriteGuard(context, guard);
+    const handle = await openEditorInContext(session, objectId, planId, context, timeoutMs, opts);
+    // счётчик заблокированных записей — часть хендла одноразовой страницы
+    // (одноразовая страница закрытия в finally ждёт от вызывающего; close здесь
+    // закрывает контекст целиком)
+    const withGuard = handle as EditorHandle & { blockedWrites?: () => number };
+    withGuard.blockedWrites = () => guard.blocked;
+    return withGuard;
+  } catch (e) {
+    await context.close().catch(() => {});
+    throw e;
+  }
+}
+
+/**
  * Открывает редактор /planner/ для проекта (проект должен быть «текущим» по cookies:
  * object_id / object_plan_id / authkey / visitor_id из анонимной или аккаунтной сессии).
  * opts.anonymous — анонимный поток: cookies аккаунта запрещены; несовпадение id для
@@ -226,18 +295,28 @@ export async function openEditor(
   timeoutMs: number = BROWSER_TIMEOUT_MS,
   opts: OpenEditorOptions = {},
 ): Promise<EditorHandle> {
-  assertProjectSession(session, opts);
-  const browser = await getSharedBrowser();
-  const context: BrowserContext = await browser.newContext(newContextOptions());
+  const context = await newEditorContext(session, opts);
   try {
-    if (session.cookies.length > 0) {
-      await context.addCookies(cookieArgs(session)).catch(() => {});
-    }
     return await openEditorInContext(session, objectId, planId, context, timeoutMs, opts);
   } catch (e) {
     await context.close().catch(() => {});
     throw e;
   }
+}
+
+/**
+ * Единая точка создания контекста редактора (387 №43): РОВНО newContextOptions()
+ * (serviceWorkers: "block"), cookies сессии. Используется openEditor (общая
+ * страница) и openPreviewEditor (одноразовая страница-предпросмотр, 491).
+ */
+async function newEditorContext(session: SessionState, opts: OpenEditorOptions): Promise<BrowserContext> {
+  assertProjectSession(session, opts);
+  const browser = await getSharedBrowser();
+  const context: BrowserContext = await browser.newContext(newContextOptions());
+  if (session.cookies.length > 0) {
+    await context.addCookies(cookieArgs(session)).catch(() => {});
+  }
+  return context;
 }
 
 /**

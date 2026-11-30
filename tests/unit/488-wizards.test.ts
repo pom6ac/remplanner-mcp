@@ -1,7 +1,8 @@
-// Этап 488: двухфазные мастера автопостроения — фикс ревью 487 (3 blocker + 8 major).
-// Юнит-тесты без сети: чистые функции src/wizards.ts (полный дифф воды, скоуп
-// room_ids, уникальная пара щитка, начальная структура), инъекция страницы при
-// отсутствующем DOM (ревью 487 №6/№11), полный путь preview/apply на моке адаптера.
+// Этапы 488/491: мастера автопостроения — ТОЛЬКО ПРЕДПРОСМОТР (решение
+// координатора по ревью 490). Юнит-тесты без сети: чистые функции src/wizards.ts
+// (полный дифф воды, уникальная пара щитка, начальная структура), инъекция
+// страницы при отсутствующем DOM (ревью 487 №6/№11), полный путь предпросмотра
+// на моке адаптера (одноразовая страница, закрытие в finally, apply НЕТ).
 import "./helpers/tmp-home.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -15,18 +16,14 @@ import { McpError } from "../../src/errors.ts";
 import { proGatedTools } from "../../src/server/pro.ts";
 import {
   SHIELD_DIALOG_DEFAULTS,
-  assertRoomsExist,
   classifyWaterItem,
   isInitialShieldStructure,
-  parseWizardPreviewToken,
   resolveShieldPair,
   shieldContent,
   shieldContentSummary,
   shieldIsEmpty,
   shieldModuleIds,
   waterDiff,
-  waterOutOfScope,
-  wizardPreviewToken,
 } from "../../src/wizards.ts";
 import type { Model, Shield, ShieldRail, ShieldModule } from "../../src/model/types.ts";
 
@@ -100,65 +97,42 @@ test("488: waterDiff — объединение: труба удалённого
   assert.deepEqual(d.removed_items.map((e) => e.id), ["OLD"]);
 });
 
-test("488: waterOutOfScope — только перечень вне комнат, никаких удалений", () => {
-  const base = waterModel();
-  const next = structuredClone(base) as Model;
-  const n = next as unknown as AnyRec;
-  (n["items"] as AnyRec)["OUT"] = { id: "OUT", name: "waterspot_hot", id_room: "R9", santeh_parent_id: null, pc: { x: 5, y: 5 } };
-  (n["pipes"] as AnyRec)["TPO"] = { id: "TPO", type: "water_pipe", length: 1, items: { OUT: "waterspot" } };
-  const d = waterDiff(base, next);
-  const out = waterOutOfScope(next, d, ["R1"]);
-  assert.deepEqual(out.item_ids, ["OUT"]);
-  assert.deepEqual(out.pipe_ids, ["TPO"]);
-  // труба с вершиной в скоупе — в скоупе (строгая проверка — по вершинам из скоупа)
-  const out2 = waterOutOfScope(next, d, ["R1", "R2", "R3", "R9"]);
-  assert.deepEqual(out2.item_ids, []);
-  assert.deepEqual(out2.pipe_ids, []);
-  // труба без вершин из выбранных комнат — вне скоупа (строгая проверка)
-  const out3 = waterOutOfScope(next, d, ["R2"]);
-  assert.deepEqual(out3.pipe_ids, ["TPO"]);
-});
+// ---------- щиток: структура/пустота (ревью 487 №4) ----------
 
-test("488: assertRoomsExist — несуществующая комната NOT_FOUND", () => {
-  const m = { rooms2: { R1: {} } } as unknown as Model;
-  assert.doesNotThrow(() => assertRoomsExist(m, ["R1"]));
-  assert.equal(codeOf((() => { try { assertRoomsExist(m, ["RX"]); } catch (e) { return e; } })()), "NOT_FOUND");
-});
-
-// ---------- preview_token ----------
-
-test("488: preview_token — формат, разбор, чужой токен не разбирается", () => {
-  const t = wizardPreviewToken("water", "abcdef0123456789", "0123456789abcdef");
-  assert.equal(t, "water:abcdef0123456789:0123456789abcdef");
-  const p = parseWizardPreviewToken(t);
-  assert.deepEqual(p, { kind: "water", baseHash: "abcdef0123456789", resultHash: "0123456789abcdef" });
-  assert.equal(parseWizardPreviewToken("shield:xyz:abc"), null);
-  assert.equal(parseWizardPreviewToken("nope"), null);
-});
-
-// ---------- щиток: начальная структура и пустота (ревью 487 №4) ----------
-
-function railWith(modules: Array<{ id: string; type: string; subtype: string }>): ShieldRail {
-  const mods: Record<string, ShieldModule> = {};
-  for (const m of modules) {
-    mods[m.id] = { id: m.id, rail_id: "r1", index: 0, width: 1, type: m.type, group_number: 0, subtype: m.subtype, comment: "", ports: [] };
+function railWith(mods: Partial<ShieldModule>[]): ShieldRail {
+  const modules: Record<string, ShieldModule> = {};
+  for (const m of mods) {
+    const id = String(m.id ?? `m${Object.keys(modules).length + 1}`);
+    modules[id] = { id, rail_id: "r1", index: 0, width: 1, type: "shield_module", group_number: 0, subtype: "16A", comment: "", ports: [], ...m } as ShieldModule;
   }
-  return { id: "r1", index: 0, modules: mods };
+  return { id: "r1", index: 0, modules };
 }
 
 function shieldWithRails(rails: ShieldRail[]): Shield {
   const out: Record<string, ShieldRail> = {};
   for (const r of rails) out[r.id] = r;
-  return {
-    id: "SH1", shield_id: "IT1", on_auto_length_rails: 1, length_rails: 12,
-    rails: out, buses: {}, collectors: {},
-    inputs: { in1: { id: "in1", ports: [], index: 0, phase: 1 } },
-    wires: {}, [undefined as never]: undefined,
-  } as Shield;
+  return { id: "SH", shield_id: "IT", rails: out, inputs: {}, wires: {}, buses: {}, collectors: {} } as unknown as Shield;
 }
 
-/** Штатная начальная запись (new_rails + init_inputs, бандл 769): 1 рейка без
- *  модулей + 1 ввод с тремя исходными портами (земля/ноль/фаза, connected:0). */
+test("488: щиток в штатной начальной структуре — пуст (will_delete:null)", () => {
+  const rec = initialShieldRecord();
+  assert.equal(isInitialShieldStructure(rec), true);
+  assert.equal(shieldIsEmpty(rec), true);
+  assert.equal(shieldContent(rec).rails, 1);
+  assert.equal(shieldContent(rec).inputs, 1);
+  assert.equal(shieldIsEmpty(null), true);
+});
+
+test("491: эталон пустого щитка редактора (ui-ref-shield-empty, modules:{}) — пуст (ревью 490 №4)", () => {
+  const fixture = JSON.parse(readFileSync(join(ROOT, "tests/fixtures/ui-ref-shield-empty.json"), "utf8")) as { model?: { shields?: AnyRec } | AnyRec };
+  const shields = ((fixture.model ?? fixture) as AnyRec)["shields"] as AnyRec | undefined;
+  assert.ok(shields, "в эталоне есть записи щитка");
+  for (const rec of Object.values(shields)) {
+    assert.equal(isInitialShieldStructure(rec as never), true, "штатная структура: 1 рейка без модулей + штатный ввод");
+    assert.equal(shieldIsEmpty(rec as never), true, "пустой щиток — build() ничего пользовательского не сотрёт");
+  }
+});
+
 function initialShieldRecord(): AnyRec {
   return {
     id: "SH1", shield_id: "IT1",
@@ -177,15 +151,6 @@ function initialShieldRecord(): AnyRec {
   };
 }
 
-test("488: щиток в штатной начальной структуре — пуст (will_delete:null)", () => {
-  const rec = initialShieldRecord();
-  assert.equal(isInitialShieldStructure(rec), true);
-  assert.equal(shieldIsEmpty(rec), true);
-  assert.equal(shieldContent(rec).rails, 1);
-  assert.equal(shieldContent(rec).inputs, 1);
-  assert.equal(shieldIsEmpty(null), true);
-});
-
 test("488: добавленная пустая рейка — НЕ пусто (ревью 487 №4)", () => {
   const rec = initialShieldRecord();
   (rec["rails"] as AnyRec)["r2"] = { id: "r2", index: 1 };
@@ -197,82 +162,66 @@ test("488: добавленная пустая рейка — НЕ пусто (�
 
 test("488: штатный ввод — часть начальной структуры; лишний порт/подключение — не пусто", () => {
   const rec = initialShieldRecord();
-  // параметры ввода из эталона редактора (index/phase, 284) — часть начальной структуры
-  const recIdx = structuredClone(rec);
-  ((recIdx["inputs"] as AnyRec)["in1"] as AnyRec)["index"] = 0;
-  ((recIdx["inputs"] as AnyRec)["in1"] as AnyRec)["phase"] = 1;
-  assert.equal(shieldIsEmpty(recIdx as never), true);
-  // подключённый порт ввода — пользовательские данные
-  const rec2 = structuredClone(rec);
-  (((rec2["inputs"] as AnyRec)["in1"] as AnyRec)["ports"] as AnyRec[])[1]!["connected"] = 1;
-  assert.equal(shieldIsEmpty(rec2 as never), false);
-  // лишний ключ ввода (не index/phase) — пользовательские данные
-  const rec3 = structuredClone(rec);
-  ((rec3["inputs"] as AnyRec)["in1"] as AnyRec)["comment"] = "x";
-  assert.equal(shieldIsEmpty(rec3 as never), false);
-  // нештатная фаза ввода
-  const rec3b = structuredClone(rec);
-  ((rec3b["inputs"] as AnyRec)["in1"] as AnyRec)["phase"] = 3;
-  assert.equal(shieldIsEmpty(rec3b as never), false);
-  // нештатный набор портов
-  const rec4 = structuredClone(rec);
-  ((rec4["inputs"] as AnyRec)["in1"] as AnyRec)["ports"] = [
-    { id: "p1", type: "shield_wire_earth", connected: 0 },
-  ];
-  assert.equal(shieldIsEmpty(rec4 as never), false);
-  // провод — не пусто
-  const rec5 = structuredClone(rec);
-  (rec5["wires"] as AnyRec)["w1"] = {};
-  assert.equal(shieldIsEmpty(rec5 as never), false);
+  assert.equal(isInitialShieldStructure(rec), true);
+  const connected = structuredClone(rec);
+  (((connected["inputs"] as AnyRec)["in1"] as AnyRec)["ports"] as AnyRec[])[0]!["connected"] = 1;
+  assert.equal(isInitialShieldStructure(connected as never), false);
+  const extraPort = structuredClone(rec);
+  (((extraPort["inputs"] as AnyRec)["in1"] as AnyRec)["ports"] as AnyRec[]).push({ type: "shield_wire_earth", connected: 0 });
+  assert.equal(isInitialShieldStructure(extraPort as never), false);
 });
 
 test("488: модули — не пусто, счётчики по типам", () => {
-  const rec = initialShieldRecord();
-  (rec["rails"] as AnyRec)["r1"] = railWith([{ id: "m1", type: "shield_module_uzo", subtype: "25A/30mA" }]);
-  assert.equal(shieldIsEmpty(rec as never), false);
-  assert.deepEqual(shieldContent(rec as never).modules_by_type, { shield_module_uzo: 1 });
+  const s = shieldWithRails([railWith([{ type: "shield_module_input" }, { type: "shield_module" }])]);
+  const c = shieldContent(s as never);
+  assert.equal(c.modules_total, 2);
+  assert.deepEqual(c.modules_by_type, { shield_module_input: 1, shield_module: 1 });
+  assert.equal(shieldIsEmpty(s as never), false);
+  assert.match(shieldContentSummary(c), /модули: 2/);
 });
 
-// ---------- resolveShieldPair — уникальная пара (ревью 487 №1) ----------
-
-function modelWithShields(): Model {
-  return {
-    items: { IT1: { id: "IT1", name: "electric_shield" }, IT2: { id: "IT2", name: "sofa" } },
-    shields: { SH1: shieldWithRails([railWith([{ id: "m1", type: "shield_module", subtype: "16A" }])]) },
-  } as unknown as Model;
-}
+// ---------- resolveShieldPair (решение 488 п.3) ----------
 
 test("488: resolveShieldPair — по ключу записи и по предмету", () => {
-  const m = modelWithShields();
-  const byRecord = resolveShieldPair(m, "SH1");
-  assert.deepEqual({ shield_key: byRecord.shield_key, item_id: byRecord.item_id }, { shield_key: "SH1", item_id: "IT1" });
-  const byItem = resolveShieldPair(m, "IT1");
-  assert.equal(byItem.shield_key, "SH1");
+  const m = {
+    items: { ITSH: { id: "ITSH", name: "electric_shield" } },
+    shields: { SHX: { id: "SHX", shield_id: "ITSH", rails: {} } },
+  } as unknown as Model;
+  const byKey = resolveShieldPair(m, "SHX");
+  assert.deepEqual(byKey, { shield_key: "SHX", item_id: "ITSH", shield: (m.shields as AnyRec)["SHX"] });
+  const byItem = resolveShieldPair(m, "ITSH");
+  assert.equal(byItem.shield_key, "SHX");
+  assert.equal(byItem.item_id, "ITSH");
 });
 
 test("488: resolveShieldPair — две записи на один предмет → SHIELD_AMBIGUOUS", () => {
-  const m = modelWithShields();
-  (m.shields as AnyRec)["SH2"] = { id: "SH2", shield_id: "IT1", rails: {}, inputs: {}, wires: {}, buses: {}, collectors: {} };
-  assert.equal(codeOf((() => { try { resolveShieldPair(m, "IT1"); } catch (e) { return e; } })()), "SHIELD_AMBIGUOUS");
-  assert.equal(codeOf((() => { try { resolveShieldPair(m, "SH1"); } catch (e) { return e; } })()), "SHIELD_AMBIGUOUS");
+  const m = {
+    items: { ITSH: { id: "ITSH", name: "electric_shield" } },
+    shields: { SHX: { id: "SHX", shield_id: "ITSH" }, SHY: { id: "SHY", shield_id: "ITSH" } },
+  } as unknown as Model;
+  assert.throws(() => resolveShieldPair(m, "ITSH"), (e: unknown) => codeOf(e) === "SHIELD_AMBIGUOUS");
 });
 
 test("488: resolveShieldPair — ключ записи ≠ поле id записи → SHIELD_AMBIGUOUS", () => {
-  const m = modelWithShields();
-  ((m.shields as AnyRec)["SH1"] as AnyRec)["id"] = "OTHER";
-  assert.equal(codeOf((() => { try { resolveShieldPair(m, "SH1"); } catch (e) { return e; } })()), "SHIELD_AMBIGUOUS");
+  const m = {
+    items: { ITSH: { id: "ITSH", name: "electric_shield" } },
+    shields: { SHX: { id: "OTHER", shield_id: "ITSH" } },
+  } as unknown as Model;
+  assert.throws(() => resolveShieldPair(m, "SHX"), (e: unknown) => codeOf(e) === "SHIELD_AMBIGUOUS");
 });
 
 test("488: resolveShieldPair — отказы NOT_FOUND / INVALID_ARGUMENT; предмет без записи — пустой ключ", () => {
-  const m = modelWithShields();
-  assert.equal(codeOf((() => { try { resolveShieldPair(m, "NOPE"); } catch (e) { return e; } })()), "NOT_FOUND");
-  assert.equal(codeOf((() => { try { resolveShieldPair(m, "IT2"); } catch (e) { return e; } })()), "INVALID_ARGUMENT");
-  const noRecord = resolveShieldPair({ items: { IT9: { id: "IT9", name: "electric_shield_internal" } } } as unknown as Model, "IT9");
-  assert.equal(noRecord.shield_key, "");
-  assert.equal(noRecord.shield, null);
+  const m = {
+    items: { ITSH: { id: "ITSH", name: "electric_shield" }, SOFA: { id: "SOFA", name: "sofa" } },
+    shields: {},
+  } as unknown as Model;
+  assert.throws(() => resolveShieldPair(m, "NOPE"), (e: unknown) => codeOf(e) === "NOT_FOUND");
+  assert.throws(() => resolveShieldPair(m, "SOFA"), (e: unknown) => codeOf(e) === "INVALID_ARGUMENT");
+  const pair = resolveShieldPair(m, "ITSH");
+  assert.equal(pair.shield_key, "");
+  assert.equal(pair.item_id, "ITSH");
+  assert.equal(pair.shield, null);
 });
-
-// ---------- умолчания диалога щитка ----------
 
 test("488: SHIELD_DIALOG_DEFAULTS — однофазная, УЗО, служебные включены", () => {
   assert.deepEqual(SHIELD_DIALOG_DEFAULTS, { voltage: true, socket: true, counter: true, phase: "1", type_build: "uzo" });
@@ -371,7 +320,7 @@ const shieldArg = (over: AnyRec = {}): AnyRec => ({
   ...over,
 });
 
-test("488: инъекция щитка, DOM отсутствует — оба режима создают select С option, значение читается, элементы удалены", async () => {
+test("488: инъекция щитка, DOM отсутствует — обе настройки создают select С option, значение читается, элементы удалены", async () => {
   for (const type_build of ["uzo", "diff"] as const) {
     const body = mkEl("body");
     const win = shieldPageGlobals({ build: (w) => { (w.SHIELDS as AnyRec)["SHX"] = { id: "SHX", shield_id: "ITSH", rails: { r9: { id: "r9", index: 0, modules: { M: {} } } }, inputs: {}, wires: {}, buses: {}, collectors: {} }; } });
@@ -500,17 +449,19 @@ async function offlineClient(): Promise<Client> {
 type TextContent = { content: { type: string; text?: string }[] };
 const body = (r: unknown): string => ((r as TextContent).content ?? []).map((c) => c.text ?? "").join("");
 
-test("488: water_auto_build/shield_auto_build в реестре PRO-гейтов", () => {
+test("491: water_auto_build_preview/shield_auto_build_preview в реестре PRO-гейтов", () => {
   const gated = proGatedTools();
-  assert.ok(gated.includes("water_auto_build"), "water_auto_build в реестре");
-  assert.ok(gated.includes("shield_auto_build"), "shield_auto_build в реестре (seniorOnly-группа щитка)");
+  assert.ok(gated.includes("water_auto_build_preview"), "water_auto_build_preview в реестре");
+  assert.ok(gated.includes("shield_auto_build_preview"), "shield_auto_build_preview в реестре (seniorOnly-группа щитка)");
+  assert.ok(!gated.includes("water_auto_build"), "старого имени water_auto_build в реестре нет");
+  assert.ok(!gated.includes("shield_auto_build"), "старого имени shield_auto_build в реестре нет");
 });
 
-test("488: офлайн — гейт тарифа до редактора (NOT_AVAILABLE_ON_TARIFF на free)", async () => {
+test("491: офлайн — гейт тарифа до редактора (NOT_AVAILABLE_ON_TARIFF на free)", async () => {
   const client = await offlineClient();
   try {
     await client.callTool({ name: "project_open", arguments: { object_id: "1", plan_id: "1" } });
-    for (const [name, args] of [["water_auto_build", {}], ["shield_auto_build", { shield_id: "1" }]] as const) {
+    for (const [name, args] of [["water_auto_build_preview", {}], ["shield_auto_build_preview", { shield_id: "1" }]] as const) {
       const res = await client.callTool({ name, arguments: { ...args } });
       const payload = JSON.parse(body(res)) as { code?: string };
       assert.equal(payload.code, "NOT_AVAILABLE_ON_TARIFF", `${name}: ${body(res).slice(0, 200)}`);
@@ -520,19 +471,7 @@ test("488: офлайн — гейт тарифа до редактора (NOT_A
   }
 });
 
-test("488: water_auto_build — гейт тарифа раньше валидации room_ids (офлайн, free)", async () => {
-  const client = await offlineClient();
-  try {
-    await client.callTool({ name: "project_open", arguments: { object_id: "1", plan_id: "1" } });
-    const res = await client.callTool({ name: "water_auto_build", arguments: { room_ids: ["RX"] } });
-    const payload = JSON.parse(body(res)) as { code?: string };
-    assert.equal(payload.code, "NOT_AVAILABLE_ON_TARIFF", body(res).slice(0, 200));
-  } finally {
-    await client.close();
-  }
-});
-
-test("488: water_auto_build — nodes=false и pipes=false → INVALID_ARGUMENT (ядро, PRO-контекст)", async () => {
+test("491: water_auto_build_preview — nodes=false и pipes=false → INVALID_ARGUMENT (ядро, PRO-контекст)", async () => {
   const ctx = new ServerContext({ offlineFixture: FIXTURE, offlineTariff: "pro" });
   const ws = ctx.workspace();
   await assert.rejects(
@@ -540,16 +479,12 @@ test("488: water_auto_build — nodes=false и pipes=false → INVALID_ARGUMENT 
     (e: unknown) => codeOf(e) === "INVALID_ARGUMENT",
   );
   await assert.rejects(
-    () => ws.waterAutoBuild({ room_ids: ["RX"] }),
-    (e: unknown) => codeOf(e) === "NOT_FOUND",
-  );
-  await assert.rejects(
     () => ws.waterAutoBuild({}),
     (e: unknown) => codeOf(e) === "INVALID_ARGUMENT" && /офлайн/.test((e as McpError).message),
   );
 });
 
-// ---------- полный путь с моком адаптера: preview → apply ----------
+// ---------- полный путь с моком адаптера: ТОЛЬКО предпросмотр (491) ----------
 
 import { Workspace, type WorkspaceDeps, type EditorLike } from "../../src/workspace.ts";
 import type { LoadedModel } from "../../src/api.ts";
@@ -561,21 +496,23 @@ const COMPAT = { global_version: null, planner_version: null, bundles: [], objec
 type WizardHarness = {
   ws: Workspace;
   server: { saveId: string; model: AnyRec };
-  calls: { water: number; shield: number; lastShield: ShieldAutoBuildOpts | null };
-  editor: EditorLike;
+  calls: { water: number; shield: number; lastShield: ShieldAutoBuildOpts | null; sharedOpen: number; previewOpen: number; previewClosed: number; normalize: number };
+  shared: EditorLike;
 };
 
-function wizardHarness(opts: {
+/** Одноразовая страница-предпросмотр: свой pageModel, счётчик close, blockedWrites. */
+function previewEditorMock(opts: {
   water?: (m: AnyRec) => WaterAutoBuildRaw;
   shield?: (m: AnyRec, o: ShieldAutoBuildOpts) => AnyRec;
   normalizeTransform?: (m: AnyRec) => void;
-} = {}): WizardHarness {
-  const server = { saveId: "s1", model: structuredClone(CORRIDOR.model) as unknown as AnyRec };
-  const calls = { water: 0, shield: 0, lastShield: null as ShieldAutoBuildOpts | null };
-  let pageModel: AnyRec = structuredClone(server.model);
-  const editor: EditorLike = {
+  blocked?: number;
+  throwOnWater?: boolean;
+}, calls: WizardHarness["calls"]): EditorLike {
+  let pageModel: AnyRec | null = null;
+  return {
     objectId: "0", planId: "1",
     async normalize(m) {
+      calls.normalize++;
       pageModel = structuredClone(m) as AnyRec;
       opts.normalizeTransform?.(pageModel);
       const walls = Object.keys((pageModel as AnyRec)["walls"] as AnyRec).length;
@@ -590,20 +527,33 @@ function wizardHarness(opts: {
     },
     async waterAutoBuild(o) {
       calls.water++;
-      if (opts.water) return opts.water(pageModel);
-      return { built: true, error: null, warnings: [], created_items: [], removed_items: [], created_pipes: [], copy: structuredClone(pageModel) };
+      if (opts.throwOnWater) throw new McpError("SITE_ERROR", "мок-сбой страницы");
+      if (opts.water) return opts.water(pageModel ?? ({} as AnyRec));
+      void o;
+      return { built: true, error: null, warnings: [], created_items: [], removed_items: [], created_pipes: [], copy: structuredClone(pageModel ?? {}) };
     },
     async shieldAutoBuild(o) {
       calls.shield++;
       calls.lastShield = o;
-      if (opts.shield) return opts.shield(pageModel, o) as ShieldAutoBuildRaw;
-      return { found: true, built: true, error: null, shield_key: o.shield_key, settings: {}, copy: structuredClone(pageModel) };
+      if (opts.shield) return opts.shield(pageModel ?? ({} as AnyRec), o) as ShieldAutoBuildRaw;
+      return { found: true, built: true, error: null, shield_key: o.shield_key, settings: {}, copy: structuredClone(pageModel ?? {}) };
     },
-    async save() {
-      server.model = structuredClone(pageModel);
-      server.saveId = `s${Math.random()}`;
-      return { ok: true, saveId: server.saveId, conflict: false };
-    },
+    blockedWrites() { return opts.blocked ?? 0; },
+    async save() { throw new Error("одноразовая страница не сохраняет"); },
+    async renderPng() { return Buffer.from(""); },
+    async compatInfo() { return COMPAT as never; },
+    async close() { calls.previewClosed++; },
+  };
+}
+
+function wizardHarness(opts: Parameters<typeof previewEditorMock>[0] = {}): WizardHarness {
+  const server = { saveId: "s1", model: structuredClone(CORRIDOR.model) as unknown as AnyRec };
+  const calls: WizardHarness["calls"] = { water: 0, shield: 0, lastShield: null, sharedOpen: 0, previewOpen: 0, previewClosed: 0, normalize: 0 };
+  // общая страница редактора MCP: предпросмотром НЕ используется
+  const shared: EditorLike = {
+    objectId: "0", planId: "1",
+    async normalize() { throw new Error("общая страница не должна использоваться предпросмотром"); },
+    async save() { throw new Error("общая страница не сохраняет в тесте предпросмотра"); },
     async renderPng() { return Buffer.from(""); },
     async compatInfo() { return COMPAT as never; },
     async close() {},
@@ -613,13 +563,13 @@ function wizardHarness(opts: {
     async loadModel(): Promise<LoadedModel> {
       return { object_id: "0", plan_id: "1", save_id: server.saveId, units: "cm", data_empty: false, model: structuredClone(server.model) } as LoadedModel;
     },
-    async openEditor() { return editor; },
+    async openEditor() { calls.sharedOpen++; return shared; },
+    async openPreviewEditor() { calls.previewOpen++; return previewEditorMock(opts, calls); },
   };
-  return { ws: new Workspace(deps, { offline: false }), server, calls, editor };
+  return { ws: new Workspace(deps, { offline: false }), server, calls, shared };
 }
 
 const R1 = "_uwwgk";
-const R2 = "_lgdhy";
 
 /** Копия модели страницы с новым узлом и трубой (обратные ссылки — как ставит редактор). */
 function waterCopy(base: AnyRec, roomId: string): AnyRec {
@@ -632,116 +582,48 @@ function waterCopy(base: AnyRec, roomId: string): AnyRec {
   return m;
 }
 
-test("488: вода preview — модель не изменена, полный дифф и токен; apply применяет результат", async () => {
-  const h = wizardHarness({ water: (m) => ({ built: true, error: null, warnings: ["auto_build_water_pipes_no_pillars"], created_items: ["WSNEW"], removed_items: [], created_pipes: ["TPNEW"], copy: waterCopy(m, R1) }) });
+test("491: вода — предпросмотр на одноразовой странице: рабочая модель не изменена, apply НЕТ", async () => {
+  const h = wizardHarness({ water: (m) => ({ built: true, error: null, warnings: ["auto_build_water_pipes_no_pillars"], created_items: ["WSNEW"], removed_items: [], created_pipes: ["TPNEW"], copy: waterCopy(m, R1) }), blocked: 3 });
   await h.ws.open("0", "1");
   const beforeJson = JSON.stringify(h.ws.model);
   const preview = await h.ws.waterAutoBuild({ nodes: true, pipes: true });
   assert.equal(h.calls.water, 1);
-  assert.equal(preview.mode, "preview");
-  // рабочая модель НЕ изменена (ревью 487: preview ничего не меняет)
+  // одноразовая страница, а не общая
+  assert.equal(h.calls.previewOpen, 1);
+  assert.equal(h.calls.sharedOpen, 0);
+  // рабочая модель НЕ изменена
   assert.equal(JSON.stringify(h.ws.model), beforeJson);
-  assert.ok(preview.preview_token);
-  assert.equal(parseWizardPreviewToken(preview.preview_token!)?.kind, "water");
+  assert.ok(!((h.ws.model.items ?? {})["WSNEW"]));
+  // в типе ответа НЕТ apply-полей
+  assert.equal((preview as AnyRec)["mode"], undefined);
+  assert.equal((preview as AnyRec)["preview_token"], undefined);
+  assert.ok(!((preview as AnyRec)["out_of_scope"]));
   assert.deepEqual(preview.added_nodes.map((n) => n.id), ["WSNEW"]);
   assert.deepEqual(preview.added_pipes.map((p) => p.id), ["TPNEW"]);
   assert.deepEqual(preview.warnings, ["auto_build_water_pipes_no_pillars"]);
-  // apply по токену
-  const applied = await h.ws.waterAutoBuild({ mode: "apply", preview_token: preview.preview_token! });
-  assert.equal(applied.mode, "apply");
-  assert.equal(applied.preview_token, undefined);
-  assert.ok((h.ws.model.items ?? {})["WSNEW"]);
-  assert.ok((h.ws.model.pipes ?? {})["TPNEW"]);
-  const outcome = await h.ws.save();
-  assert.equal(outcome.verified, true);
+  // счётчик заблокированных записей одноразовой страницы — в ответе
+  assert.equal(preview.blocked_writes, 3);
+  // ответ — предложение с подсказкой инструментов воспроизведения
+  assert.match(preview.message, /ПРЕДЛОЖЕНИЕ/);
+  assert.match(preview.message, /item_add/);
+  assert.match(preview.message, /pipe_add/);
+  // одноразовая страница закрыта
+  assert.equal(h.calls.previewClosed, 1);
+  const stats = h.ws.lastWizardPreview();
+  assert.equal(stats?.kind, "water");
+  assert.equal(stats?.blocked_writes, 3);
+  assert.equal(stats?.page_closed, true);
 });
 
-test("488: apply без preview / с чужим токеном → INVALID_ARGUMENT", async () => {
-  const h = wizardHarness();
+test("491: вода — страница закрыта в finally даже при ошибке мастера", async () => {
+  const h = wizardHarness({ throwOnWater: true });
   await h.ws.open("0", "1");
-  await assert.rejects(
-    () => h.ws.waterAutoBuild({ mode: "apply" }),
-    (e: unknown) => codeOf(e) === "INVALID_ARGUMENT",
-  );
-  const preview = await h.ws.waterAutoBuild({});
-  await assert.rejects(
-    () => h.ws.waterAutoBuild({ mode: "apply", preview_token: `water:${"0".repeat(16)}:${"0".repeat(16)}` }),
-    (e: unknown) => codeOf(e) === "INVALID_ARGUMENT",
-  );
-  // щиточный токен не подходит воде
-  await assert.rejects(
-    () => h.ws.waterAutoBuild({ mode: "apply", preview_token: preview.preview_token!.replace(/^water/, "shield") }),
-    (e: unknown) => codeOf(e) === "INVALID_ARGUMENT",
-  );
+  await assert.rejects(() => h.ws.waterAutoBuild({}), (e: unknown) => codeOf(e) === "SITE_ERROR");
+  assert.equal(h.calls.previewClosed, 1, "одноразовая страница закрыта при ошибке");
+  assert.equal(h.ws.lastWizardPreview()?.page_closed, true);
 });
 
-test("488: apply после изменения модели → STALE_PREVIEW (ревью 487 №5)", async () => {
-  const h = wizardHarness({ water: (m) => ({ built: true, error: null, warnings: [], created_items: ["WSNEW"], removed_items: [], created_pipes: ["TPNEW"], copy: waterCopy(m, R1) }) });
-  await h.ws.open("0", "1");
-  const preview = await h.ws.waterAutoBuild({});
-  // модель изменилась после preview
-  h.ws.apply("item_add", (m) => {
-    (m.items ??= {})["EXTRA"] = { id: "EXTRA", name: "sofa", pc: { x: 0, y: 0 } } as never;
-  });
-  await assert.rejects(
-    () => h.ws.waterAutoBuild({ mode: "apply", preview_token: preview.preview_token! }),
-    (e: unknown) => codeOf(e) === "STALE_PREVIEW",
-  );
-  assert.ok(!((h.ws.model.items ?? {})["WSNEW"]));
-  // повторный preview даёт новый рабочий токен
-  const preview2 = await h.ws.waterAutoBuild({});
-  await h.ws.waterAutoBuild({ mode: "apply", preview_token: preview2.preview_token! });
-  assert.ok((h.ws.model.items ?? {})["WSNEW"]);
-});
-
-test("488: room_ids — только фильтр проверки: затронутое вне комнат → OUT_OF_SCOPE_CHANGES без частичного применения (решение 488 п.2)", async () => {
-  const h = wizardHarness({ water: (m) => ({ built: true, error: null, warnings: [], created_items: ["WSNEW"], removed_items: [], created_pipes: ["TPNEW"], copy: waterCopy(m, "_other") }) });
-  await h.ws.open("0", "1");
-  const beforeJson = JSON.stringify(h.ws.model);
-  const preview = await h.ws.waterAutoBuild({ room_ids: [R1] });
-  assert.ok(preview.out_of_scope);
-  assert.deepEqual(preview.out_of_scope.item_ids, ["WSNEW"]);
-  await assert.rejects(
-    () => h.ws.waterAutoBuild({ mode: "apply", preview_token: preview.preview_token! }),
-    (e: unknown) => {
-      assert.equal(codeOf(e), "OUT_OF_SCOPE_CHANGES");
-      assert.deepEqual((e as McpError).details, { item_ids: ["WSNEW"], pipe_ids: ["TPNEW"] });
-      return true;
-    },
-  );
-  // ничего не применилось и не удалилось
-  assert.equal(JSON.stringify(h.ws.model), beforeJson);
-  // повторный preview без room_ids — применяем весь дифф
-  const preview2 = await h.ws.waterAutoBuild({});
-  await h.ws.waterAutoBuild({ mode: "apply", preview_token: preview2.preview_token! });
-  assert.ok((h.ws.model.items ?? {})["WSNEW"]);
-});
-
-test("488: вода — деструктивный дифф (удаление существующего узла) → apply требует confirm_destructive", async () => {
-  const h = wizardHarness({
-    water: (m) => {
-      const copy = waterCopy(m, R1);
-      delete (copy["items"] as AnyRec)["EXOLD"];
-      return { built: true, error: null, warnings: [], created_items: ["WSNEW"], removed_items: [], created_pipes: ["TPNEW"], copy };
-    },
-  });
-  await h.ws.open("0", "1");
-  h.ws.apply("item_add", (m) => {
-    (m.items ??= {})["EXOLD"] = { id: "EXOLD", name: "waterspot_hot", id_room: R1, pc: { x: 1, y: 1 } } as never;
-  });
-  const preview = await h.ws.waterAutoBuild({});
-  assert.deepEqual(preview.removed_items.map((e) => e.id), ["EXOLD"]);
-  await assert.rejects(
-    () => h.ws.waterAutoBuild({ mode: "apply", preview_token: preview.preview_token! }),
-    (e: unknown) => codeOf(e) === "WILL_DELETE",
-  );
-  assert.ok((h.ws.model.items ?? {})["EXOLD"], "без подтверждения ничего не удалено");
-  await h.ws.waterAutoBuild({ mode: "apply", preview_token: preview.preview_token!, confirm_destructive: true });
-  assert.ok(!((h.ws.model.items ?? {})["EXOLD"]));
-  assert.ok((h.ws.model.items ?? {})["WSNEW"]);
-});
-
-test("488: вода — poll_timeout страницы → отказ без мутации (ревью 487 №5)", async () => {
+test("491: вода — poll_timeout страницы → отказ без мутации (ревью 487 №5)", async () => {
   const h = wizardHarness({
     water: (m) => ({ built: true, error: null, warnings: [], created_items: ["WSNEW"], removed_items: [], created_pipes: ["TPNEW"], poll_timeout: true, copy: waterCopy(m, R1) }),
   });
@@ -752,9 +634,10 @@ test("488: вода — poll_timeout страницы → отказ без му
     (e: unknown) => codeOf(e) === "EDITOR_COPY_UNSTABLE",
   );
   assert.equal(JSON.stringify(h.ws.model), beforeJson);
+  assert.equal(h.calls.previewClosed, 1);
 });
 
-test("488: вода — созданные id берутся из итоговых словарей: призрачный id страницы не попадает в дифф (ревью 487 №7)", async () => {
+test("491: вода — созданные id берутся из итоговых словарей: призрачный id страницы не попадает в дифф (ревью 487 №7)", async () => {
   const h = wizardHarness({
     water: (m) => ({ built: true, error: null, warnings: [], created_items: ["WSNEW", "GHOST"], removed_items: [], created_pipes: ["TPNEW", "PGHOST"], copy: waterCopy(m, R1) }),
   });
@@ -764,7 +647,7 @@ test("488: вода — созданные id берутся из итоговы
   assert.deepEqual(preview.added_pipes.map((e) => e.id), ["TPNEW"]);
 });
 
-test("488: атомарность — расхождение стен страницы с рабочей копией: отказ без мутации", async () => {
+test("491: атомарность — расхождение стен страницы с рабочей копией: отказ без мутации", async () => {
   const h = wizardHarness({
     water: (m) => {
       const copy = waterCopy(m, R1);
@@ -782,7 +665,7 @@ test("488: атомарность — расхождение стен стран
   assert.equal(JSON.stringify(h.ws.model), before);
 });
 
-test("488: вода — потеря чужой коллекции в копии страницы (щиток, предмет) → отказ (ревью 487 №5)", async () => {
+test("491: вода — потеря чужой коллекции в копии страницы (щиток, предмет) → отказ (ревью 487 №5)", async () => {
   const h = wizardHarness({
     water: (m) => {
       const copy = waterCopy(m, R1);
@@ -802,11 +685,26 @@ test("488: вода — потеря чужой коллекции в копии
   );
 });
 
-// ---------- щиток: полный путь ----------
+test("491: вода — деструктивный дифф (удаление существующего узла) — только в предложении, модель не тронута", async () => {
+  const h = wizardHarness({
+    water: (m) => {
+      const copy = waterCopy(m, R1);
+      delete (copy["items"] as AnyRec)["EXOLD"];
+      return { built: true, error: null, warnings: [], created_items: ["WSNEW"], removed_items: [], created_pipes: ["TPNEW"], copy };
+    },
+  });
+  await h.ws.open("0", "1");
+  h.ws.apply("item_add", (m) => {
+    (m.items ??= {})["EXOLD"] = { id: "EXOLD", name: "waterspot_hot", id_room: R1, pc: { x: 1, y: 1 } } as never;
+  });
+  const preview = await h.ws.waterAutoBuild({});
+  assert.deepEqual(preview.removed_items.map((e) => e.id), ["EXOLD"]);
+  assert.ok(!((h.ws.model.items ?? {})["EXOLD"] === undefined), "существующий узел на месте");
+  assert.ok((h.ws.model.items ?? {})["EXOLD"]);
+  assert.ok(!((h.ws.model.items ?? {})["WSNEW"]), "нового узла из предложения в модели нет");
+});
 
-// 489: apply щитка по умолчанию ОТКЛЮЧЁН (NOT_LIVE_VERIFIED) — существующие
-// тесты полного пути apply гоняются с экспериментальной переменной окружения.
-process.env["REMPLANNER_ENABLE_SHIELD_APPLY"] = "1";
+// ---------- щиток: полный путь предпросмотра ----------
 
 function shieldPageCopy(base: AnyRec, mutate: (copy: AnyRec) => void): AnyRec {
   const copy = structuredClone(base);
@@ -816,7 +714,7 @@ function shieldPageCopy(base: AnyRec, mutate: (copy: AnyRec) => void): AnyRec {
 
 const shieldMod = (id: string): AnyRec => ({ id, rail_id: "r1", index: 0, width: 2, type: "shield_module_input", group_number: 0, subtype: "50A", comment: "", ports: [] });
 
-test("488: щиток preview→apply — дифф, will_delete:null пустому, запись применена", async () => {
+test("491: щиток — предпросмотр: дифф, will_delete:null пустому, модель не изменена, страница закрыта", async () => {
   const h = wizardHarness({
     shield: (m) => ({
       found: true, built: true, error: null, shield_key: "SHX", settings: {},
@@ -830,84 +728,50 @@ test("488: щиток preview→apply — дифф, will_delete:null пусто�
         };
       }),
     }),
+    blocked: 2,
   });
   await h.ws.open("0", "1");
   h.ws.apply("item_add", (m) => {
     (m.items ??= {})["ITSH"] = { id: "ITSH", name: "electric_shield", pc: { x: 100, y: 100 }, width: 20, depth: 12, angle: 0, plan: { shield: 1 } } as never;
   });
+  const before = JSON.stringify(h.ws.model);
   const preview = await h.ws.shieldAutoBuild({ shield_id: "ITSH" });
-  assert.equal(preview.mode, "preview");
   assert.equal(preview.shield_key, "SHX");
-  void 0;
   assert.equal(preview.item_id, "ITSH");
   assert.equal(preview.will_delete, null);
-  assert.equal(preview.destructive, false);
   assert.equal(preview.created_modules_total, 1);
   assert.deepEqual(preview.modules_by_type_after, { shield_module_input: 1 });
-  assert.ok(preview.message.includes("ЧЕРНОВИК"), preview.message);
-  // модель не изменена до apply
+  assert.equal(preview.blocked_writes, 2);
+  // ответ — предложение: состав по группам, черновик, подсказка shield_*
+  assert.match(preview.message, /ПРЕДЛОЖЕНИЕ|предпросмотр/);
+  assert.match(preview.message, /ЧЕРНОВИК/);
+  assert.match(preview.message, /shield_module_add/);
+  assert.match(preview.message, /не заменяет расчёт|НЕ ЗАМЕНА РАСЧЁТА/);
+  // модель не изменена
+  assert.equal(JSON.stringify(h.ws.model), before);
   assert.ok(!((h.ws.model.shields ?? {})["SHX"]));
-  const applied = await h.ws.shieldAutoBuild({ shield_id: "ITSH", mode: "apply", preview_token: preview.preview_token! });
-  assert.equal(applied.mode, "apply");
-  assert.equal(applied.created_modules_total, 1);
-  assert.ok((h.ws.model.shields ?? {})["SHX"]);
+  // одноразовая страница, а не общая; закрыта
+  assert.equal(h.calls.sharedOpen, 0);
+  assert.equal(h.calls.previewOpen, 1);
+  assert.equal(h.calls.previewClosed, 1);
+  const stats = h.ws.lastWizardPreview();
+  assert.equal(stats?.kind, "shield");
+  assert.equal(stats?.page_closed, true);
 });
 
-test("489: щиток apply по умолчанию → NOT_LIVE_VERIFIED до любых изменений, модель не меняется", async () => {
-  const h = wizardHarness({
-    shield: (m) => ({
-      found: true, built: true, error: null, shield_key: "SHX", settings: {},
-      copy: shieldPageCopy(m, (copy) => {
-        const shields = (copy["shields"] ??= {}) as AnyRec;
-        shields["SHX"] = {
-          id: "SHX", shield_id: "ITSH", on_auto_length_rails: 1, length_rails: 12,
-          rails: { r1: { id: "r1", index: 0, modules: { MOD1: shieldMod("MOD1") } } },
-          inputs: { IN1: { id: "IN1", ports: [], index: 0, phase: 1 } },
-          wires: {}, buses: {}, collectors: {},
-        };
-      }),
-    }),
-  });
-  await h.ws.open("0", "1");
-  h.ws.apply("item_add", (m) => {
-    (m.items ??= {})["ITSH"] = { id: "ITSH", name: "electric_shield", pc: { x: 100, y: 100 }, width: 20, depth: 12, angle: 0, plan: { shield: 1 } } as never;
-  });
-  const preview = await h.ws.shieldAutoBuild({ shield_id: "ITSH" });
-  assert.equal(preview.mode, "preview");
-  const modelBefore = JSON.stringify(h.ws.model);
-  const saved = process.env["REMPLANNER_ENABLE_SHIELD_APPLY"];
-  delete process.env["REMPLANNER_ENABLE_SHIELD_APPLY"];
-  try {
-    await assert.rejects(
-      () => h.ws.shieldAutoBuild({ shield_id: "ITSH", mode: "apply", preview_token: preview.preview_token! }),
-      (e: unknown) =>
-        codeOf(e) === "NOT_LIVE_VERIFIED" &&
-        /preview/.test((e as McpError).message) &&
-        /REMPLANNER_ENABLE_SHIELD_APPLY/.test((e as McpError).hint ?? ""),
-    );
-    // модель не изменена, токен preview не потрачен
-    assert.equal(JSON.stringify(h.ws.model), modelBefore);
-    // с переменной — прежнее поведение: тот же токен применяется
-    process.env["REMPLANNER_ENABLE_SHIELD_APPLY"] = "1";
-    const applied = await h.ws.shieldAutoBuild({ shield_id: "ITSH", mode: "apply", preview_token: preview.preview_token! });
-    assert.equal(applied.mode, "apply");
-    assert.ok((h.ws.model.shields ?? {})["SHX"]);
-  } finally {
-    if (saved === undefined) delete process.env["REMPLANNER_ENABLE_SHIELD_APPLY"];
-    else process.env["REMPLANNER_ENABLE_SHIELD_APPLY"] = saved;
-  }
-});
-
-test("488: щиток — пара (ключ записи + id предмета) уходит на страницу вместе (решение 488 п.3)", async () => {
+test("491: щиток — пара (ключ записи + id предмета) уходит на страницу вместе (решение 488 п.3)", async () => {
+  const setup = (ws: Workspace): void => {
+    ws.apply("item_add", (m) => {
+      (m.items ??= {})["ITSH"] = { id: "ITSH", name: "electric_shield", plan: { shield: 1 } } as never;
+      (m.shields ??= {})["SHX"] = {
+        id: "SHX", shield_id: "ITSH", rails: { r1: { id: "r1", index: 0, modules: {} } },
+        inputs: {}, wires: {}, buses: {}, collectors: {},
+      } as never;
+    });
+  };
   const h = wizardHarness();
   await h.ws.open("0", "1");
-  h.ws.apply("item_add", (m) => {
-    (m.items ??= {})["ITSH"] = { id: "ITSH", name: "electric_shield", plan: { shield: 1 } } as never;
-    (m.shields ??= {})["SHX"] = {
-      id: "SHX", shield_id: "ITSH", rails: { r1: { id: "r1", index: 0, modules: {} } },
-      inputs: {}, wires: {}, buses: {}, collectors: {},
-    } as never;
-  });
+  setup(h.ws);
   const h2 = wizardHarness({
     shield: (m) => ({
       found: true, built: true, error: null, shield_key: "SHX", settings: {},
@@ -921,20 +785,14 @@ test("488: щиток — пара (ключ записи + id предмета)
     }),
   });
   await h2.ws.open("0", "1");
-  h2.ws.apply("item_add", (m) => {
-    (m.items ??= {})["ITSH"] = { id: "ITSH", name: "electric_shield", plan: { shield: 1 } } as never;
-    (m.shields ??= {})["SHX"] = {
-      id: "SHX", shield_id: "ITSH", rails: { r1: { id: "r1", index: 0, modules: {} } },
-      inputs: {}, wires: {}, buses: {}, collectors: {},
-    } as never;
-  });
+  setup(h2.ws);
   await h2.ws.shieldAutoBuild({ shield_id: "SHX" });
   assert.equal(h2.calls.shield, 1);
   assert.equal(h2.calls.lastShield?.shield_key, "SHX");
   assert.equal(h2.calls.lastShield?.shield_item_id, "ITSH");
 });
 
-test("488: щиток — непустой (нестандартная структура): apply без confirm → WILL_DELETE, с confirm — применяется", async () => {
+test("491: щиток — непустой (нестандартная структура): will_delete с составом, модель не тронута", async () => {
   const h = wizardHarness({
     shield: (m) => ({
       found: true, built: true, error: null, shield_key: "SHY", settings: {},
@@ -959,28 +817,18 @@ test("488: щиток — непустой (нестандартная стру�
       wires: {}, buses: {}, collectors: {},
     } as never;
   });
+  const before = JSON.stringify(h.ws.model);
   const preview = await h.ws.shieldAutoBuild({ shield_id: "SHY" });
   assert.ok(preview.will_delete);
-  assert.equal(preview.destructive, true);
-  assert.ok(preview.message.includes("confirm_destructive"), preview.message);
-  // preview ничего не поменял
-  assert.equal(h.calls.shield, 1);
-  await assert.rejects(
-    () => h.ws.shieldAutoBuild({ shield_id: "ITSH", mode: "apply", preview_token: preview.preview_token! }),
-    (e: unknown) => codeOf(e) === "WILL_DELETE",
-  );
-  const shieldsBefore = JSON.stringify(h.ws.model.shields);
-  assert.equal(JSON.stringify(h.ws.model.shields), shieldsBefore);
-  await h.ws.shieldAutoBuild({ shield_id: "ITSH", mode: "apply", preview_token: preview.preview_token!, confirm_destructive: true });
-  assert.deepEqual((h.ws.model.shields as AnyRec)["SHY"], {
-    id: "SHY", shield_id: "ITSH", on_auto_length_rails: 1, length_rails: 12,
-    rails: { r1: { id: "r1", index: 0, modules: { MOD1: shieldMod("MOD1") } } },
-    inputs: { IN1: { id: "IN1", ports: [], index: 0, phase: 1 } },
-    wires: {}, buses: {}, collectors: {},
-  });
+  assert.match(preview.message, /стёр бы/);
+  // предпросмотр ничего не поменял и не предложил apply
+  assert.equal(JSON.stringify(h.ws.model), before);
+  assert.equal((preview as AnyRec)["mode"], undefined);
+  assert.equal((preview as AnyRec)["preview_token"], undefined);
+  assert.equal((preview as AnyRec)["destructive"], undefined);
 });
 
-test("488: щиток — чужая запись изменена в копии страницы → SHIELD_SIDE_EFFECT (ревью 487 №5)", async () => {
+test("491: щиток — чужая запись изменена в копии страницы → SHIELD_SIDE_EFFECT (ревью 487 №5)", async () => {
   const h = wizardHarness({
     shield: (m) => ({
       found: true, built: true, error: null, shield_key: "SHX", settings: {},
@@ -1006,9 +854,10 @@ test("488: щиток — чужая запись изменена в копии
   );
   // модель не изменена
   assert.ok(!((h.ws.model.shields ?? {})["SHX"]));
+  assert.equal(h.calls.previewClosed, 1);
 });
 
-test("488: щиток — соседняя запись потеряна в копии страницы → отказ (ревью 487 №5)", async () => {
+test("491: щиток — соседняя запись потеряна в копии страницы → отказ (ревью 487 №5)", async () => {
   const h = wizardHarness({
     shield: (m) => ({
       found: true, built: true, error: null, shield_key: "SHX", settings: {},
@@ -1033,7 +882,7 @@ test("488: щиток — соседняя запись потеряна в ко
   );
 });
 
-test("488: щиток — устаревшая копия (запись не изменилась) → EDITOR_COPY_UNSTABLE (ревью 487 №5)", async () => {
+test("491: щиток — устаревшая копия (запись не изменилась) → EDITOR_COPY_UNSTABLE (ревью 487 №5)", async () => {
   const h = wizardHarness({
     shield: (m) => ({
       found: true, built: true, error: null, shield_key: "SHY", settings: {},
@@ -1061,9 +910,10 @@ test("488: щиток — устаревшая копия (запись не и�
     () => h.ws.shieldAutoBuild({ shield_id: "SHY" }),
     (e: unknown) => codeOf(e) === "EDITOR_COPY_UNSTABLE",
   );
+  assert.equal(h.calls.previewClosed, 1);
 });
 
-test("488: щиток — poll_timeout страницы → отказ", async () => {
+test("491: щиток — poll_timeout страницы → отказ", async () => {
   const h = wizardHarness({
     shield: (m) => {
       const copy = structuredClone(m);
@@ -1083,34 +933,7 @@ test("488: щиток — poll_timeout страницы → отказ", async (
     () => h.ws.shieldAutoBuild({ shield_id: "ITSH" }),
     (e: unknown) => codeOf(e) === "EDITOR_COPY_UNSTABLE",
   );
-});
-
-test("488: щиток — apply после изменения модели → STALE_PREVIEW", async () => {
-  const h = wizardHarness({
-    shield: (m) => ({
-      found: true, built: true, error: null, shield_key: "SHX", settings: {},
-      copy: shieldPageCopy(m, (copy) => {
-        const shields = (copy["shields"] ??= {}) as AnyRec;
-        shields["SHX"] = {
-          id: "SHX", shield_id: "ITSH", rails: { r1: { id: "r1", index: 0, modules: { MOD1: shieldMod("MOD1") } } },
-          inputs: {}, wires: {}, buses: {}, collectors: {},
-        };
-      }),
-    }),
-  });
-  await h.ws.open("0", "1");
-  h.ws.apply("item_add", (m) => {
-    (m.items ??= {})["ITSH"] = { id: "ITSH", name: "electric_shield", plan: {} } as never;
-  });
-  const preview = await h.ws.shieldAutoBuild({ shield_id: "ITSH" });
-  h.ws.apply("item_add", (m) => {
-    (m.items ??= {})["EXTRA"] = { id: "EXTRA", name: "sofa", pc: { x: 0, y: 0 } } as never;
-  });
-  await assert.rejects(
-    () => h.ws.shieldAutoBuild({ shield_id: "ITSH", mode: "apply", preview_token: preview.preview_token! }),
-    (e: unknown) => codeOf(e) === "STALE_PREVIEW",
-  );
-  assert.ok(!((h.ws.model.shields ?? {})["SHX"]));
+  assert.equal(h.calls.previewClosed, 1);
 });
 
 test("488: shieldModuleIds — id модулей по рейкам", () => {

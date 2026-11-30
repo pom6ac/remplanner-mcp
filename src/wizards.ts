@@ -1,25 +1,18 @@
-// Мастера «Построить автоматически» — ДВУХФАЗНЫЕ (этап 488, фикс ревью 487):
-//   preview (по умолчанию) — мастер исполняется в странице на синхронизированной
-//   копии, рабочая модель и сайт НЕ меняются; ответ — полный дифф по всему проекту
-//   (добавлено / удалено / перенесено / объединено) и preview_token
-//   (хеш модели до + хеш результата);
-//   mode:"apply" + preview_token — применяет ровно этот результат, если модель
-//   не изменилась с preview (иначе STALE_PREVIEW); если дифф удаляет/переносит/
-//   объединяет СУЩЕСТВУЮЩИЕ элементы — apply требует confirm_destructive:true.
+// Мастера «Построить автоматически» — ТОЛЬКО ПРЕДПРОСМОТР (этап 491, решение
+// координатора по ревью 490): мастера исполняются в ОТДЕЛЬНОЙ одноразовой
+// странице (новый контекст того же браузера с той же сессией, модель-копия),
+// которая закрывается в finally; общая страница редактора MCP не используется,
+// рабочая модель и сайт НЕ меняются. Применения результата мастером НЕТ:
+// ответ — ПРЕДЛОЖЕНИЕ (что мастер добавил бы/удалил/перенёс, по всему проекту,
+// без фильтров) и подсказка, какими существующими инструментами MCP это
+// воспроизвести (item_add/pipe_add — вода; shield_* — модули щитка).
 //
-//   water_auto_build  {nodes?, pipes?, room_ids?, mode?, preview_token?, confirm_destructive?} —
-//     глобалы build_santeh_nodes()/build_santeh_pipes() (бандл 769);
-//     room_ids — ТОЛЬКО фильтр отображения/проверки: если мастер затронул что-то
-//     вне выбранных комнат — apply отказывает (OUT_OF_SCOPE_CHANGES) с перечнем,
-//     без частичного применения (решение координатора 488 п.2);
-//   shield_auto_build {shield_id, mode?, preview_token?, confirm_destructive?, voltage?, ...} —
-//     window.$ShieldBuilder.build() — ДЕСТРУКТИВЕН: SHIELDS[id.shield].clear()
-//     стирает рейки/модули/ввод/провода. Цель — уникальная пара (ключ записи
-//     щитка + ID предмета); страница проверяет единственность, при
-//     неоднозначности/коллизии — отказ до build (решение координатора 488 п.3).
+//   water_auto_build_preview  {nodes?, pipes?} — глобалы build_santeh_nodes()/
+//     build_santeh_pipes() (бандл 769);
+//   shield_auto_build_preview {shield_id, voltage?, ...} — window.$ShieldBuilder.build().
 //
-// Здесь — чистые функции без сети. Оркестрация (prepareEditor → page.evaluate →
-// preview/apply) — src/workspace.ts; страница — PAGE.waterAutoBuild /
+// Здесь — чистые функции без сети. Оркестрация (одноразовая страница →
+// page.evaluate) — src/workspace.ts; страница — PAGE.waterAutoBuild /
 // PAGE.shieldAutoBuild (src/editor/inject.js). Результат мастера — ЧЕРНОВИК, не
 // проект: подбор автоматов/УЗО мастером не заменяет расчёт электропроектировщика
 // (скил remont-normy, граница ответственности) — текст в описании и ответе.
@@ -137,76 +130,6 @@ export function waterDiff(base: Model, result: Model): {
   return { added_nodes: addedNodes, added_collectors: addedCollectors, added_pipes: addedPipes, removed_items: removedItems, removed_pipes: removedPipes, moved_nodes: movedNodes, merged_nodes: mergedNodes };
 }
 
-export type WaterOutOfScope = { item_ids: string[]; pipe_ids: string[] };
-
-/**
- * Скоуп room_ids — только проверка (решение координатора 488 п.2): перечисляет,
- * какие элементы диффа затронуты ВНЕ выбранных комнат — apply такой результат
- * отказывает целиком (OUT_OF_SCOPE_CHANGES), частичного применения нет.
- * Предмет — вне скоупа, если его id_room известен и не входит в список;
- * труба — если среди её вершин-предметов НЕТ вершины из выбранных комнат
- * (строгая проверка: труба, ведущая хоть одной вершиной наружу, затронула
- * внешнюю комнату — перечисляется в отказе).
- */
-export function waterOutOfScope(
-  result: Model,
-  diff: ReturnType<typeof waterDiff>,
-  roomIds: readonly string[],
-): WaterOutOfScope {
-  const scope = new Set(roomIds);
-  const itemIds: string[] = [];
-  const seen = new Set<string>();
-  const checkItem = (e: { id: string; room_id: string | null }): void => {
-    if (seen.has(e.id)) return;
-    if (e.room_id !== null && !scope.has(e.room_id)) { itemIds.push(e.id); seen.add(e.id); }
-  };
-  for (const e of [...diff.added_nodes, ...diff.added_collectors, ...diff.removed_items]) checkItem(e);
-  for (const e of diff.moved_nodes) checkItem(e);
-  for (const e of diff.merged_nodes) {
-    const it = itemsOf(result)[e.to_id];
-    checkItem({ id: e.from_id, room_id: itemsOf(result)[e.from_id]?.id_room ?? null });
-    checkItem({ id: e.to_id, room_id: it?.id_room ?? null });
-  }
-  const pipeIds: string[] = [];
-  for (const p of [...diff.added_pipes, ...diff.removed_pipes]) {
-    const pipe = pipesOf(result)[p.id] ?? { items: {} as Record<string, string> };
-    let inScope = false;
-    for (const vid of Object.keys(pipe.items ?? {})) {
-      const room = itemsOf(result)[vid]?.id_room ?? null;
-      if (room !== null && scope.has(room)) { inScope = true; break; }
-    }
-    if (!inScope) pipeIds.push(p.id);
-  }
-  return { item_ids: itemIds, pipe_ids: pipeIds };
-}
-
-/** Валидация room_ids: несуществующая комната — NOT_FOUND (до вызова редактора). */
-export function assertRoomsExist(model: Model, roomIds: readonly string[]): void {
-  const rooms = (model.rooms2 ?? model.rooms1 ?? {}) as Record<string, unknown>;
-  for (const id of roomIds) {
-    if (!rooms[id]) {
-      throw new McpError("NOT_FOUND", `комната ${id} не найдена в модели — room_ids принимает ключи rooms2 (model_get)`);
-    }
-  }
-}
-
-// ---------- preview_token ----------
-
-/**
- * Токен предпросмотра (решение координатора 488 п.1): хеш модели до + хеш
- * результата. apply принимает ровно этот результат, если модель не изменилась
- * с preview (иначе STALE_PREVIEW).
- */
-export function wizardPreviewToken(kind: "water" | "shield", baseHash: string, resultHash: string): string {
-  return `${kind}:${baseHash}:${resultHash}`;
-}
-
-export function parseWizardPreviewToken(token: string): { kind: "water" | "shield"; baseHash: string; resultHash: string } | null {
-  const m = /^(water|shield):([0-9a-f]{16}):([0-9a-f]{16})$/.exec(token);
-  if (!m) return null;
-  return { kind: m[1] as "water" | "shield", baseHash: m[2]!, resultHash: m[3]! };
-}
-
 // ---------- щиток ----------
 
 /** Счётчики содержимого записи щитка — перечень того, что сотрёт $ShieldBuilder.build(). */
@@ -261,7 +184,10 @@ export function isInitialShieldStructure(shield: Record<string, unknown> | null 
   if (railList.length > 1) return false;
   for (const rail of railList) {
     const railKeys = Object.keys(rail).filter((k) => k !== "id");
-    if (railKeys.some((k) => k !== "index")) return false;
+    // ревью 490 №4: штатный рейка сериализуется с ключом modules (пустой словарь
+    // у новой рейки, эталон ui-ref-shield-empty.json) — пустой modules не делает
+    // щиток непустым, наполнение делает
+    if (railKeys.some((k) => k !== "index" && k !== "modules")) return false;
     if (rail["index"] !== undefined && rail["index"] !== 0) return false;
     if (rail["modules"] !== undefined && Object.keys(rail["modules"] as object).length > 0) return false;
   }
@@ -310,7 +236,8 @@ export function shieldIsEmpty(shield: Record<string, unknown> | null | undefined
   return isInitialShieldStructure(s);
 }
 
-/** Короткая человекочитаемая строка содержимого для текста отказа WILL_DELETE. */
+/** Короткая человекочитаемая строка содержимого записи щитка (will_delete в ответе
+ *  предпросмотра: что мастер стёр бы в текущей записи). */
 export function shieldContentSummary(c: ShieldContent): string {
   const parts: string[] = [];
   if (c.modules_total > 0) {
@@ -413,9 +340,6 @@ export function shieldModuleIds(shield: Record<string, unknown> | null | undefin
 // ---------- результаты инструментов ----------
 
 export type WaterAutoBuildResult = {
-  mode: "preview" | "apply";
-  /** Токен предпросмотра — только в ответе preview. */
-  preview_token?: string;
   built: { nodes: boolean; pipes: boolean };
   added_nodes: WaterItemEntry[];
   added_collectors: WaterItemEntry[];
@@ -424,21 +348,18 @@ export type WaterAutoBuildResult = {
   removed_pipes: WaterPipeEntry[];
   moved_nodes: WaterMovedEntry[];
   merged_nodes: WaterMergedEntry[];
-  /** Затронуто вне выбранных комнат (room_ids) — только для preview с room_ids. */
-  out_of_scope: WaterOutOfScope | null;
+  /** Заблокировано запросов-записей из одноразовой страницы (гад записи, 491). */
+  blocked_writes: number;
   warnings: string[];
   message: string;
 };
 
 export type ShieldAutoBuildResult = {
-  mode: "preview" | "apply";
-  preview_token?: string;
   shield_key: string;
   item_id: string;
-  /** Что будет стёрто (null — щиток в штатной начальной структуре, стирать нечего). */
+  /** Что мастер стёр бы в текущей записи (null — щиток в штатной начальной
+   *  структуре, стирать нечего). */
   will_delete: ShieldContent | null;
-  /** Дифф удаляет существующие элементы — apply требует confirm_destructive:true. */
-  destructive: boolean;
   created_modules_total: number;
   removed_modules_total: number;
   modules_by_type_after: Record<string, number>;
@@ -446,6 +367,8 @@ export type ShieldAutoBuildResult = {
   wires: number;
   buses: number;
   collectors: number;
+  /** Заблокировано запросов-записей из одноразовой страницы (гад записи, 491). */
+  blocked_writes: number;
   warnings: string[];
   message: string;
 };

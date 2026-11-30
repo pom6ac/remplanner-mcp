@@ -116,9 +116,9 @@ function minimalArgs(tool: string): Record<string, unknown> {
     if (tool === "shield_wire_add") return { item_id: "1", type: "shield_wire_phase", source: { module_id: "m1", port: 1 }, target: { module_id: "m2", port: 1 } };
     if (tool === "shield_wire_delete") return { item_id: "1", wire_id: "1" };
     // этап 486: мастер щитка — гейт до проверок аргументов
-    if (tool === "shield_auto_build") return { shield_id: "1" };
+    if (tool === "shield_auto_build_preview") return { shield_id: "1" };
   }
-  if (tool === "water_auto_build") return {};
+  if (tool === "water_auto_build_preview") return {};
   if (tool === "project_export_pdf") return {};
   if (tool === "project_export_png") return {};
   switch (tool) {

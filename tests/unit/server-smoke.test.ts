@@ -19,8 +19,8 @@ const EXPECTED_TOOLS = [
   "project_rename", "project_export_plan", "project_import_plan", "project_clear",
   // этап 433: экспорт чертежей для бригады (PRO)
   "project_export_pdf", "project_export_png",
-  // этап 486: мастера «Построить автоматически» (вода, щиток; PRO)
-  "water_auto_build", "shield_auto_build",
+  // этап 486/491: мастера «Построить автоматически» — только предпросмотр (PRO)
+  "water_auto_build_preview", "shield_auto_build_preview",
   "floor_list", "plan_list", "undo", "redo", "editor_status",
   // §7.2
   "wall_add", "walls_add_polyline", "room_add_rect", "room_add_polygon", "wall_update",
