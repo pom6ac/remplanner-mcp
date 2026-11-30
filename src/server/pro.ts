@@ -95,6 +95,9 @@ export const PRO_TOOL_GROUPS: readonly ProToolGroup[] = [
   // #build_pipe_santeh_button; отчёт 430 п.4, coverage §3 «Построить автоматически»).
   { tools: ["water_auto_build_preview"], editorKeys: ["build_node_santeh_button", "build_pipe_santeh_button (кнопки «Построить автоматически», вода; отчёт 430 п.4)"], label: "мастер автопостроения водоснабжения" },
   { tools: [...SHIELD_TOOLS, "shield_auto_build_preview"], editorKeys: ["shield"], seniorOnly: true, label: "конструктор электрощитка" },
+  // Этап 495: стяжка — apply-инструменты листа «Стяжка» (cap_*; снятие floor_cap_remove
+  // не гейтится — ластик). Частичный гейт по ключу — PRO_PARTIAL_TOOLS.floor_cap_set.
+  { tools: ["floor_cap_set"], editorKeys: ["cap_wet", "cap_halfwet", "cap_dry", "cap_finish (бандл: план floor_cap)"], label: "стяжка (лист «Стяжка»)" },
 ] as const;
 
 /**
@@ -186,6 +189,13 @@ export const PRO_PARTIAL_TOOLS: Record<string, ProPartial> = {
   room_isolation_apply: {
     editorKeys: ["isolation_cotton", "isolation_penoplex", "isolation_zips", "isolation_soundline", "isolation_membrane", "isolation_roll"],
     label: "изоляция (лист «Изоляция»)",
+  },
+  // стяжка (этап 495, лист «Стяжка»): все 4 apply-ключа is_pro (бандл: план
+  // floor_cap → [cap_dry, cap_finish, cap_halfwet, cap_wet]; отчёт 430 п.5);
+  // снятие не гейтится (ластик)
+  floor_cap_set: {
+    editorKeys: ["cap_wet", "cap_halfwet", "cap_dry", "cap_finish"],
+    label: "стяжка (лист «Стяжка»)",
   },
 };
 

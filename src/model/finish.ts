@@ -279,6 +279,164 @@ export function removeFloorFinish(model: Model, roomRef: string): void {
   room.floors = floors;
 }
 
+// ---------- Стяжка (лист «Стяжка», план floor_cap, этап 495) ----------
+// Ключи apply-инструментов листа — cap_wet/cap_halfwet/cap_dry/cap_finish
+// (бандл 429: "floor_cap"===e → t=[cap_dry, cap_finish, cap_halfwet, cap_wet];
+// все четыре is_pro — отчёт 430 п.5). Записи — rooms2[].caps: зоны стяжки
+// (та же механика зон, что floors/ceilings; режутся zone_floor_cap-делителями).
+// Эталон клика UI — проба 495 (tmp/495-etalon-cap_*.json, временная комната
+// dev-объекта; формат = serialize класса Cap бандла): {polygon, exist} + при
+// exist:true {id, type, height, finish, pc, area_childs}; height — в СМ модели
+// (контекстное меню #cm-floor-cap--height: 6.5 в UI → height 6.5 = 65 мм).
+// Семантика клика (бандл cursor_click, plan "floor_cap"):
+//  - cap_wet/cap_halfwet/cap_dry: exist=true, type=kind; height=8 (см), только
+//    если height не задан или 0 — заданная толщина сохраняется;
+//  - cap_finish: exist=true, finish=1 — type/height НЕ трогаются (конструктор
+//    Cap: «Нивелирующая стяжка» → finish=1, height=0, type="");
+//  - повторный клик тем же инструментом — no-op.
+// Снятие — ластик/контекстное меню [action="delete"] (Cap.delete): запись
+// заменяется на {polygon, exist:false} — id прежней записи НЕ сохраняется.
+// Толщина стяжки над трубами (СП 29 п. 8.2) инструментом не проверяется —
+// см. audit_layout и скил remont-normy (описание floor_cap_set).
+
+/** Виды стяжки листа «Стяжка» (ключи apply-инструментов, все is_pro). */
+export const CAP_KINDS = ["cap_wet", "cap_halfwet", "cap_dry", "cap_finish"] as const;
+export type CapKind = (typeof CAP_KINDS)[number];
+
+/** Толщина стяжки по умолчанию — 8 см (бандл: r.height=8 при пустом/нулевом height). */
+export const CAP_DEFAULT_HEIGHT_CM = 8;
+
+/** Гард толщины инструмента (мм); ограничений ввода редактора в бандле нет. */
+export const CAP_THICKNESS_MIN_MM = 1;
+export const CAP_THICKNESS_MAX_MM = 1000;
+
+export type CapSetParams = {
+  /** Толщина стяжки, мм (height записи в см = мм/10). */
+  thicknessMm?: number;
+  /** Индекс зоны стяжки (0 — вся комната; зоны режутся zone_floor_cap-делителями). */
+  zoneIndex?: number;
+};
+
+/** Живые зоны стяжки комнаты (exist:true с типом или финишем) — общий слой
+ *  чтения (finish_get, компакт, сверка) — по образцу ceilingFinishZones. */
+export function capFinishZones(room: RoomRec): Array<{ index: number; type: string; heightCm: number; finish: boolean }> {
+  const arr = Array.isArray(room.caps) ? room.caps as Array<Record<string, unknown>> : [];
+  const out: Array<{ index: number; type: string; heightCm: number; finish: boolean }> = [];
+  arr.forEach((c, index) => {
+    if (!c || c["exist"] !== true) return;
+    const type = typeof c["type"] === "string" ? c["type"] : "";
+    const heightCm = num(c["height"]) ?? 0;
+    const finish = Boolean(c["finish"]);
+    if (!type && !finish) return;
+    out.push({ index, type, heightCm, finish });
+  });
+  return out;
+}
+
+/**
+ * Задать стяжку в зоне комнаты (клик apply-инструмента листа «Стяжка»).
+ * Запись мутируется in place, как клик бандла: прочие поля прежней записи
+ * (polygon/edges/pc/area_childs и любые ключи) сохраняются; id сохраняется,
+ * новый — только у записи без него. cap_finish ставит finish=1 (тип и толщина
+ * не трогаются); повторный вызов тем же kind без thickness_mm — no-op (already).
+ */
+export function setCapFinish(model: Model, roomRef: string, kind: CapKind, params: CapSetParams = {}): { id: string; zoneIndex: number; already: boolean } {
+  if (!(CAP_KINDS as readonly string[]).includes(kind)) {
+    throw new McpError("INVALID_ARGUMENT", `неизвестный вид стяжки «${kind}» (допустимо: ${CAP_KINDS.join(", ")})`);
+  }
+  if (params.thicknessMm !== undefined) {
+    if (kind === "cap_finish") {
+      throw new McpError("INVALID_ARGUMENT", "thickness_mm с cap_finish не задаётся — нивелирующая стяжка не имеет толщины (бандл: клик cap_finish пишет только finish=1; конструктор Cap — finish=1, height=0, type=\"\")");
+    }
+    if (!Number.isFinite(params.thicknessMm) || params.thicknessMm < CAP_THICKNESS_MIN_MM || params.thicknessMm > CAP_THICKNESS_MAX_MM) {
+      throw new McpError("INVALID_ARGUMENT", `thickness_mm должен быть числом от ${CAP_THICKNESS_MIN_MM} до ${CAP_THICKNESS_MAX_MM} мм`);
+    }
+  }
+  const { room } = resolveRoom(model, roomRef);
+  const caps = Array.isArray(room.caps) ? [...room.caps as Array<Record<string, unknown>>] : [];
+  while (caps.length < 1) caps.push({ exist: false });
+  const zi = params.zoneIndex ?? 0;
+  if (!Number.isInteger(zi) || zi < 0 || zi >= caps.length) {
+    throw new McpError("INVALID_ARGUMENT", `zone должен быть целым числом от 0 до ${caps.length - 1} (зон стяжки: ${caps.length})`);
+  }
+  const prev = (caps[zi] ?? {}) as Record<string, unknown>;
+  const polygon = room.polygon ?? room.points ?? [];
+  const entry: Record<string, unknown> = { ...structuredClone(prev) };
+  if (typeof entry["id"] !== "string" || entry["id"] === "") entry["id"] = `_cap${newId(8)}`;
+  if (!Array.isArray(entry["polygon"]) || (entry["polygon"] as unknown[]).length < 3) {
+    entry["polygon"] = polygon.map((p) => ({ x: r2(p.x), y: r2(p.y) }));
+  }
+  if (entry["pc"] === undefined && room.pc) entry["pc"] = { x: r2(room.pc.x), y: r2(room.pc.y) };
+  // area_childs — производная карта площадей дочерних зон (Cap.serialize всегда
+  // пишет её у живой записи, эталон 495); при записи пустая — редактор пересчитывает
+  if (entry["area_childs"] === undefined) entry["area_childs"] = {};
+  let already = false;
+  if (kind === "cap_finish") {
+    if (entry["finish"]) {
+      already = true;
+    } else {
+      entry["finish"] = 1;
+    }
+    // type/height кликом не трогаются; у записи без них — умолчания конструктора
+    // Cap (type="", height=0) — состав полей как в эталоне cap_finish_entry
+    if (typeof entry["type"] !== "string") entry["type"] = "";
+    if (entry["height"] === undefined) entry["height"] = 0;
+  } else {
+    already = entry["exist"] === true && entry["type"] === kind && params.thicknessMm === undefined;
+    entry["type"] = kind;
+    // толщина: явная — задаётся (мм → см); иначе сохраняется заданная (>0);
+    // иначе умолчание редактора 8 см
+    if (params.thicknessMm !== undefined) entry["height"] = r2(params.thicknessMm / 10);
+    else if (!(num(entry["height"]) ?? 0 > 0)) entry["height"] = CAP_DEFAULT_HEIGHT_CM;
+    if (entry["finish"] === undefined) entry["finish"] = 0;
+  }
+  entry["exist"] = true;
+  caps[zi] = entry;
+  room.caps = caps;
+  return { id: String(entry["id"]), zoneIndex: zi, already };
+}
+
+export type CapRemoveParams = { zoneIndex?: number };
+
+/**
+ * Снять стяжку (ластик/контекстное меню листа «Стяжка», Cap.delete): каждая
+ * снятая запись заменяется на {polygon, exist:false} — id не сохраняется
+ * (бандл: i.caps[e]={polygon:this.polygon, exist:!1}). Без zone — все живые
+ * зоны комнаты; с zone — только она.
+ */
+export function removeCapFinish(model: Model, roomRef: string, params: CapRemoveParams = {}): { removed: number } {
+  const { room } = resolveRoom(model, roomRef);
+  const caps = Array.isArray(room.caps) ? [...room.caps as Array<Record<string, unknown>>] : [];
+  while (caps.length < 1) caps.push({ exist: false });
+  const polygon = room.polygon ?? room.points ?? [];
+  const stub = (prev?: Record<string, unknown>): Record<string, unknown> => ({
+    exist: false,
+    polygon: Array.isArray(prev?.["polygon"]) && (prev!["polygon"] as unknown[]).length >= 3
+      ? structuredClone(prev!["polygon"])
+      : polygon.map((p) => ({ x: r2(p.x), y: r2(p.y) })),
+  });
+  let removed = 0;
+  if (params.zoneIndex !== undefined) {
+    const zi = params.zoneIndex;
+    if (!Number.isInteger(zi) || zi < 0 || zi >= caps.length) {
+      throw new McpError("INVALID_ARGUMENT", `zone должен быть целым числом от 0 до ${caps.length - 1} (зон стяжки: ${caps.length})`);
+    }
+    if (caps[zi]?.["exist"] === true) {
+      caps[zi] = stub(caps[zi]);
+      removed++;
+    }
+  } else {
+    for (let i = 0; i < caps.length; i++) {
+      if (caps[i]?.["exist"] === true) {
+        caps[i] = stub(caps[i]);
+        removed++;
+      }
+    }
+  }
+  room.caps = caps;
+  return { removed };
+}
+
 /**
  * Подъём пола (f0offset, этап 347): контекстное меню покрытия пола
  * (#cm-floor--floor0-offset, бандл @3532222). Значение в см: LIB.lengthInSystemUnits →
@@ -1225,6 +1383,19 @@ function ceilingSigsOf(room: RoomRec): string[] {
 }
 
 /**
+ * Сигнатуры живых зон стяжки комнаты (этап 495): тип + толщина (см) + финиш.
+ * Зонирование стяжки (zone_floor_cap-делители) режет запись на несколько —
+ * сверка идёт «подмножество»: каждая ожидаемая зона покрывается записью got
+ * (дополнительные записи зонирования не красятся), потеря зоны с ДРУГОЙ
+ * сигнатурой — красится.
+ */
+function capSigsOf(room: RoomRec): string[] {
+  return capFinishZones(room)
+    .map((z) => JSON.stringify({ type: z.type, height: Math.round(z.heightCm * 100) / 100, finish: z.finish ? 1 : 0 }))
+    .sort();
+}
+
+/**
  * Отделка по зонам потолка для публичного ответа (этап 312, ревью 311 №1;
  * ревью 313 A — общий слой для finishList, model_get (compact.ts) и
  * roomHasFloorCeiling): записи exist===true с материалом, по порядку контейнера
@@ -1623,6 +1794,7 @@ export const FINISH_LOSS_KINDS = [
   "floor", "wall_side",
   "plaster", "isolation",
   "foreign_ceiling",
+  "cap",
 ] as const;
 export type FinishLossKind = (typeof FINISH_LOSS_KINDS)[number];
 /** problem с кодом вида: text — ровно та же строка, что и в problems. */
@@ -1662,6 +1834,9 @@ export const FINISH_LOSS_REGISTRY: readonly FinishLossRule[] = [
   // (проба 339 .orca-reports/tmp/339-foreign-probe.ts: после removeCeilingFinish
   // problems пусты). Снятую отделку комнаты наносят заново после операции.
   { kind: "foreign_ceiling", label: "чужое покрытие потолка", tool: "finish_ceiling_remove", order: 10 },
+  // стяжка (этап 495, лист «Стяжка»): записи rooms2[].caps не переживают
+  // исчезновение/слияние комнаты — снятие до операции ластиком стяжки
+  { kind: "cap", label: "стяжку", tool: "floor_cap_remove", order: 11 },
 ];
 
 export type FinishCompareResult = { problems: string[]; warnings: string[]; losses: FinishLoss[] };
@@ -1726,18 +1901,21 @@ export function finishCompare(
     // отделка ВСЕХ зон во всех ветках (ревью 311 №2): сверка только по ceilings[0]
     // пропускала потерю зоны [1] при изменившемся контуре, split и merge
     const expCeils = ceilingSigsOf(room);
+    const expCaps = capSigsOf(room);
     if (!gid) {
-      if (!expFloor && expCeils.length === 0) continue; // только стены — сверяются по рёбрам ниже
+      if (!expFloor && expCeils.length === 0 && expCaps.length === 0) continue; // только стены — сверяются по рёбрам ниже
       if (mode === "save") {
         // строго: комната на сервере не совпала по контуру — освобождений нет (ревью 98 N1)
         if (expFloor) add("floor", `room ${rid}: комната исчезла или изменилась на сервере — покрытие пола (${expFloor.cover}) потеряно`);
         if (expCeils.length > 0) add(ceilingKind(room), `room ${rid}: комната исчезла или изменилась на сервере — покрытие потолка потеряно (${expCeils.join(" | ")})`);
+        if (expCaps.length > 0) add("cap", `room ${rid}: комната исчезла или изменилась на сервере — стяжка потеряна (${expCaps.join(" | ")})`);
         continue;
       }
       const heir = heirOf.get(rid) ?? null;
       if (!heir) {
         if (expFloor) add("floor", `room ${rid}: потеряно покрытие пола (${expFloor.cover}) при split/merge`);
         if (expCeils.length > 0) add(ceilingKind(room), `room ${rid}: потеряно покрытие потолка (${expCeils.join(" | ")}) при split/merge`);
+        if (expCaps.length > 0) add("cap", `room ${rid}: потеряна стяжка (${expCaps.join(" | ")}) при split/merge`);
         continue;
       }
       const heirRoom = got[heir.key]!;
@@ -1779,6 +1957,31 @@ export function finishCompare(
             add(ceilingKind(room), `room ${rid}: ни одна часть split не унаследовала покрытие потолка (${uncovered.join(" | ")})`);
           }
         }
+        // стяжка (этап 495): зоны стяжки переносятся тем же механизмом зон, что
+        // пол/потолок (бандл: restorer для caps в одном списке с floors/ceilings) —
+        // та же сверка, что у потолка: подмножество исходного в каждой части,
+        // объединение частей покрывает исходное
+        if (expCaps.length > 0) {
+          const allowed = new Set(expCaps);
+          const covered = new Set<string>();
+          for (const k of heir.partKeys) {
+            const partCaps = capSigsOf(got[k]!);
+            if (partCaps.length === 0) {
+              add("cap", `room ${rid}: часть ${k} не унаследовала стяжку (${expCaps.join(" | ")}) при split`);
+              continue;
+            }
+            const foreign = partCaps.filter((c) => !allowed.has(c));
+            if (foreign.length > 0) {
+              add("cap", `room ${rid}: часть ${k} получила чужую стяжку (${foreign.join(" | ")}) при split`);
+              continue;
+            }
+            for (const c of partCaps) covered.add(c);
+          }
+          const uncovered = [...allowed].filter((c) => !covered.has(c));
+          if (uncovered.length > 0) {
+            add("cap", `room ${rid}: ни одна часть split не унаследовала стяжку (${uncovered.join(" | ")})`);
+          }
+        }
       } else {
         // merge: объединённая комната сохраняет покрытие ОДНОГО из источников
         // (эталон 98: merge-diff-floors — floor_tile, merge-one-floor — laminate+потолок).
@@ -1800,6 +2003,12 @@ export function finishCompare(
           if (gotCeils.length === 0 || gotCeils.some((c) => !allowed.has(c))) {
             add(ceilingKind(room), `room ${rid}: объединённая комната потеряла покрытие потолка (${srcCeils.join(" | ")}) при merge`);
           }
+        }
+        // стяжка при merge (этап 495): у результата есть стяжка источников и нет чужой
+        const srcCaps = sources.flatMap((r) => capSigsOf(r));
+        const gotCaps = capSigsOf(heirRoom);
+        if (srcCaps.length > 0 && (gotCaps.length === 0 || gotCaps.some((c) => !srcCaps.includes(c)))) {
+          add("cap", `room ${rid}: объединённая комната потеряла стяжку (${srcCaps.join(" | ")}) при merge`);
         }
       }
       continue;
@@ -1847,6 +2056,21 @@ export function finishCompare(
       if (expCeils.length !== gotCeils.length || expCeils.some((c, i) => c !== gotCeils[i])) {
         // n4 ревью 337: complex — по записям комнат (exp и got), не по правой части текста
         add(ceilingKind(room, match), `room ${rid}: покрытие потолка не совпало (${expCeils.join(" | ") || "нет"} → ${gotCeils.join(" | ") || "нет"})`);
+      }
+    }
+    // стяжка (этап 495): подмножество — каждая ожидаемая зона покрывается записью
+    // got; дополнительные записи got — штатное зонирование стяжки делителями
+    // (zone_floor_cap режет запись на несколько с той же сигнатурой)
+    if (expCaps.length > 0) {
+      const gotCaps = [...capSigsOf(match)];
+      const lost: string[] = [];
+      for (const w of expCaps) {
+        const idx = gotCaps.indexOf(w);
+        if (idx === -1) lost.push(w);
+        else gotCaps.splice(idx, 1);
+      }
+      if (lost.length > 0) {
+        add("cap", `room ${rid}: потеряна стяжка (${[...new Set(lost)].join(" | ")})`);
       }
     }
   }
@@ -2403,6 +2627,16 @@ export function finishList(model: Model, roomRef?: string): Record<string, unkno
           complex: z.complex,
           ...(z.complex && z.level2 !== undefined ? { level2: z.level2 } : {}),
           ...(z.complex && z.material2 !== undefined ? { material2: z.material2 } : {}),
+        })),
+      } : {}),
+      ...(capFinishZones(room).length > 0 ? {
+        // стяжка по зонам (этап 495): zone — индекс записи caps (с 1), kind — ключ
+        // инструмента ("" — только нивелирующая, finish=1)
+        caps: capFinishZones(room).map((z) => ({
+          zone: z.index + 1,
+          ...(z.type ? { kind: z.type } : {}),
+          thickness_mm: Math.round(z.heightCm * 10),
+          finish: z.finish,
         })),
       } : {}),
       walls,
