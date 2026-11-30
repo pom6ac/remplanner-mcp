@@ -4,6 +4,7 @@ import { ServerContext } from "./server/context.ts";
 import { projectTools } from "./server/tools-projects.ts";
 import { planTools } from "./server/tools-plan.ts";
 import { auditTools } from "./server/tools-audit.ts";
+import { albumTools } from "./server/tools-album.ts";
 import { variantTools } from "./server/tools-variants.ts";
 import { registerSkillResources } from "./server/resources-skills.ts";
 
@@ -18,7 +19,7 @@ export function buildServer(ctx: ServerContext): McpServer {
       "Для проектов квартиры сначала прочитайте скил «Нормы и практика проектирования квартиры» " +
       "(ресурс remplanner://skills/remont-normy/SKILL.md): MCP-инструменты умеют рисовать план, но нормы не проверяют.",
   });
-  const defs = { ...projectTools(ctx), ...planTools(ctx), ...auditTools(), ...variantTools(ctx) };
+  const defs = { ...projectTools(ctx), ...planTools(ctx), ...auditTools(), ...albumTools(), ...variantTools(ctx) };
   for (const [name, def] of Object.entries(defs)) {
     server.registerTool(name, { description: def.description, inputSchema: def.inputSchema, annotations: def.annotations }, def.handler);
   }
