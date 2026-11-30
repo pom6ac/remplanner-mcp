@@ -336,7 +336,6 @@ function runInject(source: string, win: AnyRec, dom: { selects?: Record<string, 
   return p;
 }
 
-const SHIELD_PAGE_MODEL = { shields: {} };
 
 function shieldPageGlobals(opts: { build?: (win: AnyRec) => void; extraRecord?: AnyRec } = {}): AnyRec {
   const win: AnyRec = {
@@ -347,7 +346,9 @@ function shieldPageGlobals(opts: { build?: (win: AnyRec) => void; extraRecord?: 
     id: {},
     $ShieldBuilder: { build() { opts.build?.(win); } },
     $Project: { restore() { win.restored = true; }, draw() {} },
-    project: { localSave() {}, copy: () => structuredClone(win.copyModel ?? SHIELD_PAGE_MODEL) },
+    // как на странице: copy('server') — сериализуемый словарь (живые SHIELDS —
+    // экземпляры классов с циклами, прогон 488-2)
+    project: { localSave() {}, copy: () => ({ shields: JSON.parse(JSON.stringify(win.SHIELDS)) as AnyRec }) },
     l10n: null,
   };
   if (opts.extraRecord) (win.SHIELDS as AnyRec)["SHY"] = opts.extraRecord;

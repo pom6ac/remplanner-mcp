@@ -502,9 +502,17 @@ export const PAGE = {
       finish();
       return;
     }
-    // снимок всех записей SHIELDS до build — сверка «изменилась только целевая»
-    const beforeJson = {};
-    for (const k in w.SHIELDS) beforeJson[k] = JSON.stringify(w.SHIELDS[k]);
+    // снимок записей SHIELDS до build — сверка «изменилась только целевая».
+    // Живые SHIELDS — экземпляры классов с циклическими ссылками (Rail.shield →
+    // Shield, прогон 488-2): снимок — только по сериализуемой copy('server').
+    try { w.project.localSave(); } catch (e) { /* не критично */ }
+    const shieldsOfCopy = () => {
+      try {
+        const c = JSON.parse(JSON.stringify(w.project.copy('server')));
+        return c && c.shields ? c.shields : null;
+      } catch (e) { return null; }
+    };
+    const beforeShields = shieldsOfCopy();
     const prevShield = w.id && typeof w.id === 'object' ? w.id.shield : undefined;
     try {
       if (w.id && typeof w.id === 'object') w.id.shield = key;
@@ -529,8 +537,16 @@ export const PAGE = {
         if (!(prev !== null && json === prev)) res.poll_timeout = true;
         // изменилась только целевая запись? иначе откат страницы и отказ
         let sideEffect = false;
-        for (const k in w.SHIELDS) {
-          if (k !== key && beforeJson[k] !== JSON.stringify(w.SHIELDS[k])) sideEffect = true;
+        const afterShields = shieldsOfCopy();
+        if (!beforeShields || !afterShields) {
+          res.error = 'shield_snapshot_unavailable';
+        } else {
+          for (const k in beforeShields) {
+            if (k !== key && JSON.stringify(beforeShields[k]) !== JSON.stringify(afterShields[k])) sideEffect = true;
+          }
+          for (const k in afterShields) {
+            if (k !== key && !(k in beforeShields)) sideEffect = true;
+          }
         }
         if (sideEffect) {
           res.error = 'shield_side_effect';

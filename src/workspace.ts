@@ -1370,7 +1370,6 @@ export class Workspace {
     if (raw.poll_timeout) {
       throw new McpError("EDITOR_COPY_UNSTABLE", "копия страницы не стабилизировалась после мастера щитка — результат не принимается, повторите preview");
     }
-    console.error("DBG raw keys:", Object.keys(raw ?? {}).join(","), "hasCopy:", raw && "copy" in raw, "shield_key:", raw.shield_key);
     // сверка копии страницы: вне shields — по набору id
     this.assertWizardCopy(base, raw.copy, new Set(["shields"]), new Set(), "мастер щитка");
     const copyShields = (raw.copy["shields"] ?? {}) as Record<string, Record<string, unknown>>;

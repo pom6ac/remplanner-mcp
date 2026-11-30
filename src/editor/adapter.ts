@@ -642,6 +642,9 @@ export function buildHandle(
           hint: "повторите preview; при повторении сверьте бандл ($ShieldBuilder.build, проба 430 п.4)",
         });
       }
+      if (res.error === "shield_snapshot_unavailable") {
+        throw new McpError("EDITOR_COPY_UNSTABLE", "снимок записей щитка на странице недоступен — результат не принимается, повторите preview");
+      }
       if (!res.found || res.error !== null) {
         throw new McpError("SITE_ERROR", `мастер щитка не сработал (${res.error ?? "no_shield_builder"}) — страница могла быть изменена, повторите`, {
           hint: "при повторении сверьте бандл ($ShieldBuilder.build, проба 430 п.4); щиток деструктивен — проверьте модель (model_get) перед повтором",
