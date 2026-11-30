@@ -487,6 +487,25 @@ export class Workspace {
   }
 
   /**
+   * 512: save-операция, начатая в прежнем поколении workspace (project_open
+   * другого проекта применился во время save), не пишет состояние workspace
+   * нового поколения: хост сохранения сверяет поколение после каждого await
+   * и в колбэках записи состояния (onVerified/onSaved/setRoomsCache);
+   * устаревшее — явная ошибка без записи. afterSiteWrite — проверка после
+   * записи на сайт: в сообщении уточняется, что рабочая копия нового проекта
+   * не изменена, а результат записи на сайт — в собственном ответе save.
+   */
+  private assertSaveGeneration(gen: number, afterSiteWrite: boolean): void {
+    if (this.generation === gen) return;
+    throw new McpError(
+      "WORKSPACE_GENERATION_CHANGED",
+      afterSiteWrite
+        ? "поколение workspace сменилось во время сохранения (открыт другой проект) — сохранение прежнего проекта на сайте выполнено/завершилось по своему ответу, рабочая копия нового проекта не изменена"
+        : "поколение workspace сменилось во время сохранения (открыт другой проект) — сохранение прежнего проекта прервано, рабочая копия нового проекта не изменена",
+    );
+  }
+
+  /**
    * Мутация стен (design §12.5, T28): клон → правило Node → normalize → проверки §12.4
    * (isOverWall, потерянная связь, рост errors) → замена канонической копии.
    * Любая ошибка оставляет рабочую модель нетронутой. Пакет операций (полилиния,
@@ -1018,19 +1037,28 @@ export class Workspace {
    *  workspace. Существующий seam WorkspaceDeps/EditorLike сохранён; writeBackup
    *  и история undo/redo (dirty/undo-взаимодействие) остаются в Workspace. */
   private saveHost(): SaveHost {
+    // 512: поколение фиксируется при создании хоста — все колбэки хоста и
+    // проверки оркестрации сверяются с ним; сменившееся поколение (project_open
+    // другого проекта во время save) запрещает запись в workspace.
+    const gen = this.generation;
     return {
       deps: this.deps,
       project: this.project,
       openedEmpty: () => this.openedEmpty,
       model: () => this.modelInternal!,
-      setRoomsCache: (rooms) => { this.roomsCache = rooms; },
+      setRoomsCache: (rooms) => {
+        this.assertSaveGeneration(gen, false);
+        this.roomsCache = rooms;
+      },
       roomSaveBase: () => this.roomSaveBase,
       roomChangePolicy: (nowWalls) => this.roomChangePolicy(nowWalls),
       roomFieldEditedRooms: () => this.roomFieldEdited,
       hasEditor: () => this.editorInternal !== null,
       ensureEditor: () => this.ensureEditor(),
       writeBackup: () => this.writeBackup(),
+      assertCurrentGeneration: () => this.assertSaveGeneration(gen, false),
       onVerified: (model) => {
+        this.assertSaveGeneration(gen, true);
         this.modelInternal = model;
         // база сверки комнат — серверная истина после записи (этап 128);
         // правки полей (этап 347) теперь в базе — отметки снимаются
@@ -1038,6 +1066,7 @@ export class Workspace {
         this.roomFieldEdited = new Set();
       },
       onSaved: () => {
+        this.assertSaveGeneration(gen, true);
         this.snapshots = [];
         this.historyIndex = -1;
         this.pushSnapshot("saved");
