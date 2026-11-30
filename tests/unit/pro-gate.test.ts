@@ -161,6 +161,9 @@ function minimalArgs(tool: string): Record<string, unknown> {
       return { point: { x: 0, y: 0 }, text: "тест" };
     case "comment_update":
       return { comment_id: "1" };
+    // этап 495: стяжка
+    case "floor_cap_set":
+      return { room_id: "R1", kind: "cap_wet" };
     // этап 375: «Нарисовать элемент»
     case "freeline_add":
     case "thick_line_add":

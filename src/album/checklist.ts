@@ -88,7 +88,10 @@ function builtinSheets(cm: CompactModel): Expectation[] {
     cm.rigels.length +
     cm.zone_delimiters.filter((z) => z.type === "zone_ceiling").length;
   const hydro = cm.zone_delimiters.filter((z) => z.type === "zone_hydroisolation").length;
-  const floorCap = cm.zone_delimiters.filter((z) => z.type === "zone_floor_cap").length;
+  // стяжка (этап 495): зоны-делители И живые записи rooms2[].caps
+  const floorCapZones = cm.zone_delimiters.filter((z) => z.type === "zone_floor_cap").length;
+  const floorCapRooms = cm.rooms.filter((r) => (r.caps?.length ?? 0) > 0).length;
+  const floorCap = floorCapZones + floorCapRooms;
   const isolationRooms = cm.rooms.filter((r) => (r.isolations?.walls?.length ?? 0) > 0).length;
   const plasterRooms = cm.rooms.filter((r) => (r.plasters?.walls?.length ?? 0) > 0 || r.plasters?.ceiling !== undefined).length;
   const projectionsRooms = cm.rooms.filter((r) => r.prs && !r.prs.hidden).length;
@@ -231,7 +234,7 @@ function builtinSheets(cm: CompactModel): Expectation[] {
     {
       key: "floor_cap", title: title("floor_cap"),
       applicable: floorCap > 0 ? yes() : no(),
-      basis: `зоны стяжки: ${floorCap}`,
+      basis: `зоны стяжки: ${floorCapZones}, помещения со стяжкой: ${floorCapRooms}`,
     },
     {
       key: "projections", title: title("projections"),

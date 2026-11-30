@@ -7,7 +7,7 @@ import { projectionLength, type Segment } from "./geometry.ts";
 import { parseSwitchVertexId } from "./electric.ts";
 import { zoneDelimiterList } from "./zone.ts";
 import { ceilingRigelList } from "./ceiling-rigels.ts";
-import { ceilingFinishZones } from "./finish.ts";
+import { ceilingFinishZones, capFinishZones } from "./finish.ts";
 import { liningPartsOfRoom, ceilingLiningOfRoom } from "./plaster.ts";
 import { unescapeCommentText } from "./dims.ts";
 import { zoneNumbersByEditorRule } from "./room-fields.ts";
@@ -104,6 +104,11 @@ export type CompactRoom = {
   isolations?: {
     walls?: Array<{ wall: string | null; type: string; layer: number }>;
   };
+  /** Стяжка комнаты (лист «Стяжка», этап 495): живые зоны (kind "" — только
+   *  нивелирующая, finish). zone — номер зоны, с 1 (ревью 496 №3: то же
+   *  соглашение, что у floor_cap_set/remove и finish_get). Выводится только
+   *  когда записи есть. */
+  caps?: Array<{ zone: number; kind: string; thickness_mm: number; finish: boolean }>;
   /** Настройки развёрток комнаты (этап 389): hidden — «скрыть развёртки»,
    *  first_edge — ребро «первой» развёртки (null — авто), disabled_edges —
    *  скрытые развёртки (индексы рёбер). */
@@ -694,6 +699,8 @@ export function compactModel(model: Model, rooms?: RoomPolygon[]): CompactModel 
         }
       : undefined;
     const compactIsolations = isolationWalls.length > 0 ? { walls: isolationWalls } : undefined;
+    // стяжка комнаты (этап 495): живые зоны caps, только когда записи есть
+    const compactCaps = room2 ? capFinishZones(room2 as Parameters<typeof capFinishZones>[0]) : [];
     return {
       id: `R${i + 1}`,
       name,
@@ -709,6 +716,9 @@ export function compactModel(model: Model, rooms?: RoomPolygon[]): CompactModel 
       ceiling: ceilingZone ? ceilingZone.material : null,
       ...(compactPlasters ? { plasters: compactPlasters } : {}),
       ...(compactIsolations ? { isolations: compactIsolations } : {}),
+      ...(compactCaps.length > 0 ? {
+        caps: compactCaps.map((z) => ({ zone: z.index + 1, kind: z.type, thickness_mm: Math.round(z.heightCm * 10), finish: z.finish })),
+      } : {}),
       ...(room2 ? { prs: (({ hidden, firstEdge, disabledEdges }) => ({ hidden, first_edge: firstEdge, disabled_edges: disabledEdges }))(prsStateOf(room2 as Parameters<typeof prsStateOf>[0])) } : {}),
     };
     });

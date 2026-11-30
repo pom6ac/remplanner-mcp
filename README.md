@@ -178,7 +178,8 @@ remplanner://skills/remont-normy/references/electrics.md  # heating, finishing
   по ключу: `item_add` — is_pro-позиции каталога (точки воды, розетки, выключатели, коробки,
   датчики), `finish_floor_set`/`finish_wall_set` — PRO-покрытия (керамогранит, метлах, мозаика,
   фартук и др.), `finish_floor_anchor_set` — точка начала укладки (`anchor_floor`),
-  `room_plaster_apply`/`room_isolation_apply` — штукатурка и изоляция (этап 450). Удаление
+  `room_plaster_apply`/`room_isolation_apply` — штукатурка и изоляция (этап 450),
+  `floor_cap_set` — стяжка (этап 495). Удаление
   (delete/remove) не гейтится: ластик в редакторе не помечен is_pro.
   В офлайн-режиме (`REMPLANNER_OFFLINE_FIXTURE`) тариф неизвестен и трактуется как бесплатный —
   все PRO-инструменты и is_pro-ключи отказывают.
@@ -348,6 +349,12 @@ room_plaster_apply / room_plaster_remove  # штукатурка (лист «Ш�
                           #  лист «Штукатурка» альбома PDF включается сам, когда записи есть
 room_isolation_apply / room_isolation_remove  # изоляция стен (лист «Изоляция», PRO): kind=
                           #  isolation_cotton|penoplex|zips|soundline|membrane|roll, scope room/wall
+floor_cap_set / floor_cap_remove  # стяжка (лист «Стяжка», PRO; этап 495): kind=
+                          #  cap_wet|cap_halfwet|cap_dry (толщина thickness_mm, умолчание 80) или
+                          #  cap_finish (нивелирующая, без толщины); zone — номер зоны, с 1,
+                          #  как в finish_get/model_get; лист «Стяжка» альбома PDF включается сам,
+                          #  когда записи есть; толщину над трубами (СП 29 п. 8.2) инструмент не
+                          #  проверяет — audit_layout и скил remont-normy; снятие — floor_cap_remove
 zone_ceiling_add / zone_ceiling_remove  # линии-разделители зон потолка (PRO): концы
                           #  на рёбрах комнаты или гранях ригелей/закладных, без пересечений
 zone_floor_add / zone_hydroisolation_add / zone_floor_cap_add  # разделители зон

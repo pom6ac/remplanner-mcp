@@ -48,6 +48,7 @@ import {
   FLOOR_MOLDING_TYPES, setFloorMolding, removeFloorMolding, setCeilingMolding, removeCeilingMolding,
   addCeilingNiche, removeCeilingNiche,
   setFloorOffset, setFloorAnchor,
+  CAP_KINDS, setCapFinish, removeCapFinish,
 } from "../model/finish.ts";
 import { setRoomName, setRoomColor } from "../model/room-fields.ts";
 import {
@@ -2704,6 +2705,65 @@ export function planTools(ctx: ServerContext): Record<string, ToolDefLike> {
         return ok({
           room_id: a["room_id"], scope: a["scope"], wall_id: a["wall_id"] ?? null,
           parts: res.parts, hint: SCENARIO_HINT,
+        });
+      },
+    ),
+
+    // ---------- Стяжка (лист «Стяжка», план floor_cap, этап 495) ----------
+    // Ключи apply — cap_wet/cap_halfwet/cap_dry/cap_finish (бандл 429, все is_pro —
+    // отчёт 430 п.5); формат записи rooms2[].caps — эталон клика UI этапа 495
+    // (отчёт .orca-reports/495-cap.md) + бандл (class Cap, serialize). Зонирование
+    // стяжки — zone_floor_cap_add/remove (PRO, есть с этапа 296). Снятие НЕ
+    // гейтится — ластик листа не помечен is_pro (pro.ts).
+    floor_cap_set: tool(
+      "Задать стяжку в комнате или зоне комнаты (лист «Стяжка»; PRO). kind — ключ: cap_wet " +
+        "(пескобетонная), cap_halfwet (полусухая), cap_dry (сухая), cap_finish (нивелирующая/финишная). " +
+        "thickness_mm — толщина стяжки в мм (умолчание редактора 80 мм; заданная ранее толщина без " +
+        "thickness_mm сохраняется); для cap_finish толщина не задаётся. zone — номер зоны стяжки, С 1 " +
+        "(номера — как в finish_get/model_get; после зонирования zone_floor_cap; по умолчанию 1 — вся комната). Повторный вызов тем же kind " +
+        "без thickness_mm — no-op (already). Толщину стяжки над трубами (СП 29 п. 8.2) инструмент НЕ " +
+        "проверяет — после расстановки прогоните audit_layout и скил remont-normy. Записи переживают " +
+        "split/merge, как пол/потолок; потеря при перепланировке — проблема сверки отделки при " +
+        "сохранении с подсказкой снятия floor_cap_remove до операции. " +
+        "После правки вызывайте model_validate и project_save.",
+      {
+        room_id: z.string().min(1).describe("метка R<n> из model_get или id комнаты"),
+        kind: z.string().min(1).describe(`вид стяжки (${CAP_KINDS.join(", ")})`),
+        thickness_mm: z.number().finite().optional().describe("толщина стяжки, мм (умолчание редактора 80; для cap_finish не задаётся)"),
+        zone: z.number().finite().int().min(1).optional().describe("номер зоны стяжки, с 1 (без зонирования 1 — вся комната; после зонирования 1 — ПЕРВАЯ зона, не вся комната; номера — из finish_get/model_get)"),
+      },
+      async (a) => {
+        const ws = wsOf();
+        await proGateKey("floor_cap_set", a["kind"] as string);
+        const res = ws.apply("floor_cap_set", (m) => setCapFinish(m, a["room_id"] as string, a["kind"] as never, {
+          thicknessMm: a["thickness_mm"] as number | undefined,
+          zone: a["zone"] as number | undefined,
+        }));
+        return ok({
+          room_id: a["room_id"], kind: a["kind"], cap_id: res.id, zone: res.zone,
+          ...(res.already ? { already: true } : {}),
+          hint: SCENARIO_HINT,
+        });
+      },
+    ),
+
+    floor_cap_remove: tool(
+      "Снять стяжку (ластик листа «Стяжка»). Без zone — со всех зон комнаты; zone — номер зоны " +
+        "стяжки из finish_get/model_get caps, С 1. Записи заменяются заглушкой {exist:false} " +
+        "(как Cap.delete редактора). После правки вызывайте model_validate и project_save.",
+      {
+        room_id: z.string().min(1).describe("метка R<n> из model_get или id комнаты"),
+        zone: z.number().finite().int().min(1).optional().describe("номер зоны стяжки из finish_get/model_get, с 1 (по умолчанию — все зоны комнаты)"),
+      },
+      async (a) => {
+        const ws = wsOf();
+        const res = ws.apply("floor_cap_remove", (m) => removeCapFinish(m, a["room_id"] as string, {
+          zone: a["zone"] as number | undefined,
+        }));
+        return ok({
+          room_id: a["room_id"], removed: res.removed,
+          ...(res.removed === 0 ? { warnings: ["живых записей стяжки в комнате нет — модель не менялась"] } : {}),
+          hint: SCENARIO_HINT,
         });
       },
     ),
