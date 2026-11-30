@@ -77,10 +77,16 @@ function captureCookies(res: Response, session: SessionState): void {
   }
 }
 
-/** Путь без query для сообщений об ошибках: query может содержать authkey (находка №1 ревью). */
+/** Токен перехода «открыть» в pathname (сегмент вида oid<id>o<token>) —
+ *  маршрут перехода несёт одноразовый токен сессии: наружу идёт только метка
+ *  маршрута (ревью 505 №1; safePath раньше удалял лишь query). */
+const TRANSITION_TOKEN_RE = /\/oid\d+o[A-Za-z0-9]{6,}\//g;
+
+/** Путь для сообщений об ошибках: query удаляется (authkey), маршрут перехода
+ *  маскируется (ревью 505 №1). */
 export function safePath(path: string): string {
   const q = path.indexOf("?");
-  const base = q === -1 ? path : path.slice(0, q);
+  const base = (q === -1 ? path : path.slice(0, q)).replace(TRANSITION_TOKEN_RE, "/oid…/");
   return base.length > 120 ? `${base.slice(0, 117)}…` : base;
 }
 

@@ -242,7 +242,10 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
               try {
                 await ctx.switchSessionObject(session, objectId);
               } catch (e) {
-                planWarnings.push(`текущий объект сессии не переключен на запрошенный (штатный переход «открыть» из ЛК): ${e instanceof Error ? e.message : "ошибка"} — редактор может открыться на объекте из прежних cookie`);
+                // ревью 505 №1: сообщение ошибки транспорта может содержать маршрут
+                // перехода (pathname с токеном сессии) — наружу идёт только код
+                const code = e instanceof McpError ? e.code : "SITE_ERROR";
+                planWarnings.push(`текущий объект сессии не переключен на запрошенный (штатный переход «открыть» из ЛК): ошибка ${code} — редактор может открыться на объекте из прежних cookie`);
               }
             }
           }
