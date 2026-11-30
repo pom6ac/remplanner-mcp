@@ -140,16 +140,12 @@ try {
   // ---------- временная комната (журнал ID до записи) ----------
   const addRes = await call("room_add_rect", {
     origin: ROOM_ORIGIN, width: ROOM_W, depth: ROOM_D, wall_thickness: 100,
-  }) as { rooms?: Array<{ site_id?: string }>; walls?: Array<{ site_id?: string }> };
-  const roomId = (addRes["rooms"] ?? []).map((r) => r["site_id"]).find((s): s is string => typeof s === "string" && s !== "");
-  const wallIds = (addRes["walls"] ?? []).map((w) => w["site_id"]).filter((s): s is string => typeof s === "string" && s !== "");
-  journal = { ...(roomId !== undefined ? { room_id: roomId } : {}), wall_site_ids: wallIds };
-  journalWrite();
-  check(typeof roomId === "string" && roomId !== "" && wallIds.length >= 3,
-    `room_add_rect: комната создана (комната+стены в журнале: ${journalPath(journalN).split("/").pop()}, стен ${wallIds.length})`);
-  if (typeof roomId !== "string" || roomId === "") throw new Error("room_add_rect не вернул site_id комнаты — СТОП (мутация без ID)");
-  const rid: string = roomId;
-
+  }) as { entity?: { rooms?: unknown[]; walls?: Array<{ site_id?: string }> } };
+  const wallIds = ((addRes["entity"] ?? {})["walls"] ?? [])
+    .map((w) => (w as { site_id?: string })["site_id"])
+    .filter((s): s is string => typeof s === "string" && s !== "");
+  check(wallIds.length >= 3, `room_add_rect: стены созданы (${wallIds.length}, site_id в журнале)`);
+  if (wallIds.length < 3) throw new Error("room_add_rect не вернул site_id стен — СТОП (мутация без ID)");
   const saveVerified = async (tag: string): Promise<void> => {
     const s = await guardedSave(roGuard!, async () => call("project_save", {}))(tag) as { verified?: boolean };
     check(s["verified"] === true, `save (${tag}): verified=${String(s["verified"])}`);
@@ -159,6 +155,44 @@ try {
   await delay(5500);
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
   await assertEditorPlanMatch(editorOf(), ids.planId);
+
+  // rooms2-ключ временной комнаты — по ЕЁ СОБСТВЕННОМУ внутреннему контуру
+  // (создан этой пробой; совпадение всех вершин с допуском 0.5 см), не поиск
+  // по чужой геометрии; ключ в журнал до любых кликов
+  const wsModel = ((ctx as unknown as { workspaceOrNull: { model: Model } | null }).workspaceOrNull!.model) as Model;
+  const rooms2Now = (wsModel.rooms2 ?? {}) as Record<string, Record<string, unknown>>;
+  const innerCm = [
+    { x: ROOM_ORIGIN.x / 10, y: ROOM_ORIGIN.y / 10 },
+    { x: (ROOM_ORIGIN.x + ROOM_W) / 10, y: ROOM_ORIGIN.y / 10 },
+    { x: (ROOM_ORIGIN.x + ROOM_W) / 10, y: (ROOM_ORIGIN.y + ROOM_D) / 10 },
+    { x: ROOM_ORIGIN.x / 10, y: (ROOM_ORIGIN.y + ROOM_D) / 10 },
+  ];
+  const samePt = (a: { x: number; y: number }, b: { x: number; y: number }): boolean => Math.abs(a.x - b.x) <= 0.5 && Math.abs(a.y - b.y) <= 0.5;
+  let rid: string | null = null;
+  for (const [key, r] of Object.entries(rooms2Now)) {
+    const poly = (r["polygon"] ?? []) as Array<{ x: number; y: number }>;
+    if (poly.length !== innerCm.length) continue;
+    // обход с любой вершины, любое направление
+    for (const rev of [false, true]) {
+      const pts = rev ? [...poly].reverse() : poly;
+      let ok = true;
+      for (let off = 0; off < 4; off++) {
+        let all = true;
+        for (let i = 0; i < 4; i++) {
+          if (!samePt(pts[(i + off) % 4]!, innerCm[i]!)) { all = false; break; }
+        }
+        if (all) { ok = true; off = 4; } else { ok = false; }
+      }
+      if (ok) { rid = key; break; }
+    }
+    if (rid) break;
+  }
+  check(rid !== null, "rooms2-ключ временной комнаты найден по её контуру (в журнале)");
+  if (!rid) throw new Error("rooms2-ключ временной комнаты не найден — СТОП");
+  const rid2: string = rid;
+  journal = { ...journal, room_id: rid2 };
+  journalWrite();
+
   const page = editorOf()!.page;
 
   // ---------- съём эталонов кликом (клики на сервер не сохраняются) ----------
