@@ -249,9 +249,11 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         } catch {
           // офлайн-режим: сессии нет — переключение не требуется
         }
-        // 503: планировка — явный plan_id, иначе cookie object_plan_id при
-        // совпадении object_id, иначе «1» (см. ServerContext.resolvePlanId)
-        const planId = ctx.resolvePlanId(objectId, explicitPlanId ?? "");
+        // 503/505 №7: планировка — явный plan_id (ЛЮБОЙ, включая «1»), иначе
+        // cookie object_plan_id при совпадении object_id, иначе «1»
+        // (см. ServerContext.resolvePlanId). Отсутствие аргумента и явный «1»
+        // различаются: явный выбор пользователя cookie не подменяет.
+        const planId = ctx.resolvePlanId(objectId, explicitPlanId);
         // 468 (P1) + 504: привязка plan_id к объекту — ДО переключения рабочего
         // пространства и ТОЛЬКО по достоверному источнику — ответу API модели
         // (GET /setup/api/planner/): он отдаёт модель ИМЕННО запрошенной пары

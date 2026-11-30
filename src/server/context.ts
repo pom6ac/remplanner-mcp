@@ -248,7 +248,10 @@ export class ServerContext {
         (this.depsOverride?.openPreviewEditor ?? base.openPreviewEditor!)(s, objectId, planId, { ...editorOpts, anonymous: editorOpts?.anonymous ?? anon });
       this.workspaceInternal = new Workspace(deps);
     }
-    const project = await this.workspaceInternal.open(objectId, this.resolvePlanId(objectId, planId), { anon: opts.anon });
+    // 505 №7: план разрешается ОДИН раз — вызывающая сторона (project_open)
+    // передаёт ИТОГОВУЮ пару дальше без повторного выбора (повторный
+    // resolvePlanId здесь подменял бы явный «1» cookie-планом)
+    const project = await this.workspaceInternal.open(objectId, planId, { anon: opts.anon });
     // major 376 №3 (ИБ): предупреждение о строках модели, которые редактор
     // вставляет в HTML без экранирования (пользовательские листы); редактор с
     // таким проектом в Chromium MCP не запускается (ensureEditor fail-closed)
@@ -259,25 +262,30 @@ export class ServerContext {
   }
 
   /**
-   * Планировка проекта: явный plan_id, иначе cookie object_plan_id при совпадении
-   * object_id, иначе "1". Номер планировки не равен "1" (живой случай: проект
-   * 123456 → plan 654321): GET по plan_id=1 отдаёт не тот лист, а редактор
-   * открывается на 654321 и первое же изменение падает EDITOR_PROJECT_MISMATCH.
-   * Публичный: project_open (tools-projects) проверяет привязку plan_id к
-   * объекту по ИТОГОВОМУ номеру — выбор из cookie не должен обходить эту
-   * проверку (P1, PR #70).
+   * Планировка проекта: явный plan_id (ЛЮБОЙ, включая «1» — ревью 505 №7:
+   * отсутствие аргумента и явная строка «1» различаются, явный выбор
+   * пользователя cookie не подменяет), иначе — не передан: cookie
+   * object_plan_id при совпадении object_id, иначе «1». Номер планировки не
+   * равен «1» (живой случай: проект 123456 → plan 654321): GET по plan_id=1
+   * отдаёт не тот лист, а редактор открывается на 654321 и первое же изменение
+   * падает EDITOR_PROJECT_MISMATCH. Публичный: project_open (tools-projects)
+   * проверяет привязку plan_id к объекту по ИТОГОВОМУ номеру — выбор из cookie
+   * не должен обходить эту проверку (P1, PR #70).
+   * session — сессия для cookie-ветки (505 №8: копия сессии после перехода
+   * «открыть»; по умолчанию — текущая сессия контекста).
    */
-  resolvePlanId(objectId: string, requested: string): string {
-    const explicit = requested.trim();
-    if (explicit !== "" && explicit !== "1") return explicit;
-    const session = this.session();
+  resolvePlanId(objectId: string, requested?: string, session?: SessionState): string {
+    const explicit = (requested ?? "").trim();
+    // явный аргумент (включая «1») — без подмены cookie (ревью 505 №7)
+    if (explicit !== "") return explicit;
+    const s = session ?? this.session();
     const cookie = (name: string): string =>
-      (session.cookies as { name: string; value: string }[]).find((c) => c.name === name)?.value ?? "";
+      (s.cookies as { name: string; value: string }[]).find((c) => c.name === name)?.value ?? "";
     if (cookie("object_id") === objectId) {
       const fromCookie = cookie("object_plan_id");
       if (fromCookie !== "") return fromCookie;
     }
-    return explicit !== "" ? explicit : "1";
+    return "1";
   }
 
   /**

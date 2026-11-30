@@ -44,8 +44,14 @@ test("503: resolvePlanId — без явного plan_id берётся cookie �
   withCookies([{ name: "object_id", value: "123" }, { name: "object_plan_id", value: "42" }]);
   const ctx = new ServerContext();
   assert.equal(ctx.resolvePlanId("123", ""), "42");
-  // явный «1» (умолчание) тоже замещается cookie
-  assert.equal(ctx.resolvePlanId("123", "1"), "42");
+  assert.equal(ctx.resolvePlanId("123", undefined), "42");
+});
+
+test("505 №7: resolvePlanId — явный «1» НЕ подменяется cookie (отсутствие аргумента ≠ явная «1»)", () => {
+  withCookies([{ name: "object_id", value: "123" }, { name: "object_plan_id", value: "42" }]);
+  const ctx = new ServerContext();
+  assert.equal(ctx.resolvePlanId("123", "1"), "1", "явный plan_id «1» — выбор пользователя, cookie не подменяет");
+  assert.equal(ctx.resolvePlanId("123", " 1 "), "1", "пробелы не превращают «1» в «не передан»");
 });
 
 test("503: resolvePlanId — cookie другого объекта игнорируется", () => {
@@ -54,7 +60,6 @@ test("503: resolvePlanId — cookie другого объекта игнорир
   assert.equal(ctx.resolvePlanId("123", ""), "1");
   assert.equal(ctx.resolvePlanId("123", "1"), "1");
 });
-
 test("503: resolvePlanId — нет cookie / пустой object_plan_id → «1»", () => {
   withCookies([{ name: "sid", value: "x" }]);
   const ctx = new ServerContext();
@@ -166,6 +171,20 @@ test("504: пустая модель при числовом save_id>0 — NOT_F
   const okCtx = cookieCtx({ listing: LISTING_NO_42, byPlan: { "42": { data_empty: true, model: {}, save_id: "0" } } });
   const good = JSON.parse(text(await projectTools(okCtx)["project_open"]!.handler({ object_id: "123", plan_id: "42" }))) as { project: { planId: string } };
   assert.equal(good.project.planId, "42", "никогда не сохранявшийся проект открывается пустым");
+});
+
+test("505 №7: project_open — явный plan_id «1» при cookie того же объекта открывает план 1, а не cookie-план", async () => {
+  withCookies([{ name: "object_id", value: "123" }, { name: "object_plan_id", value: "42" }]);
+  let requested = "";
+  const loadModel = async (_s: unknown, _oid: unknown, pid: string): Promise<LoadedModel> => {
+    requested = pid;
+    return { object_id: "123", plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: fixtureModel() as unknown as Record<string, unknown> };
+  };
+  const ctx = new ServerContext({ loadModel: loadModel as never, deps: { loadModel } });
+  const open = projectTools(ctx)["project_open"]!;
+  const res = JSON.parse(text(await open.handler({ object_id: "123", plan_id: "1" }))) as { project: { planId: string } };
+  assert.equal(requested, "1", "привязка проверяется по явной паре 123/1, а не по подменённой cookie");
+  assert.equal(res.project.planId, "1");
 });
 
 test("503: project_open — cookie другого объекта: план «1», страница перечня не читается", async () => {
