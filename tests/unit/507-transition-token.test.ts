@@ -13,7 +13,7 @@ import { ServerContext } from "../../src/server/context.ts";
 import { projectTools } from "../../src/server/tools-projects.ts";
 import { STATE_PATH } from "../../src/config.ts";
 import { saveSession, type SessionState } from "../../src/session.ts";
-import type { LoadedModel } from "../../src/api.ts";
+import { switchSessionObject, type LoadedModel } from "../../src/api.ts";
 import type { Model } from "../../src/model/types.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
@@ -41,6 +41,9 @@ const text = (r: { content: Array<{ type: string; text?: string }> }): string =>
 // Синтетический маркер: форма токена перехода (oid<id>o<токен ≥6 символов>).
 const MARKER = "oid123oQw7AbC9Xz";
 
+// Короткий синтетический токен (3 символа) — как отдаёт ЛК (api.ts допускает \d+).
+const CLIENT_HTML_SHORT = `<html><body><a class="open" href="/planner/oid123o456/">открыть</a></body></html>`;
+
 test("505 №1: safePath маскирует маршрут перехода (pathname), query и так удалён", () => {
   const p = `/planner/${MARKER}/?next=%2Fclient%2F`;
   const masked = safePath(p);
@@ -57,6 +60,49 @@ test("505 №1: safePath короткий — маска не вырезаетс
   const p = `/planner/${MARKER}/${longTail}`;
   const masked = safePath(p);
   assert.ok(!masked.includes("o" + "AbC9Xz"), "обрезка не вернула хвост токена");
+});
+
+// 508 №1 (blocker): api.ts принимает числовой токен ЛЮБОЙ длины
+// (/planner/oid<id>o<\d+>/), а safePath маскировал только от 6 символов —
+// короткий токен сохранялся в сообщении ошибки транспорта.
+const SHORT_MARKER = "oid123o456";
+
+test("508 №1: safePath маскирует короткий токен (меньше 6 символов)", () => {
+  const masked = safePath(`/planner/${SHORT_MARKER}/`);
+  assert.ok(!masked.includes(SHORT_MARKER), "короткий токен в сообщении ошибки");
+  assert.ok(masked.includes("/planner/oid…/"), "осталась только метка маршрута");
+});
+
+test("508 №1: короткий токен не проходит через настоящий транспорт (стаб fetch) в ошибку switchSessionObject", async () => {
+  const session: SessionState = {
+    cookies: [{ name: "object_id", value: "999", domain: "remplanner.ru", path: "/", expires: -1 }],
+    account: true,
+  };
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
+    const url = String(input);
+    if (url.includes("/client/")) {
+      return new Response(CLIENT_HTML_SHORT, { status: 200 });
+    }
+    if (url.includes("/planner/oid123o456/")) {
+      // ошибка транспорта на ссылке перехода: сообщение формирует safePath
+      return new Response("server error", { status: 500 });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+  try {
+    await assert.rejects(
+      switchSessionObject(session, "123"),
+      (e: unknown) => {
+        const msg = e instanceof Error ? e.message : String(e);
+        assert.ok(!msg.includes(SHORT_MARKER), `короткий токен в сообщении ошибки транспорта: ${msg}`);
+        assert.ok(msg.includes("/planner/oid…/"), `в ошибке ожидается маска маршрута, получено: ${msg}`);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
 test("505 №1: маркер не попадает в ответ MCP project_open ни в warnings, ни в ошибки", async () => {
