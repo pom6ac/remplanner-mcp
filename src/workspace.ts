@@ -248,6 +248,12 @@ export class Workspace {
   /** 508 F2: незавершённая смена поколения workspace (закрытие редактора
    *  прежнего проекта) — операции редактора (ensureEditor) ждут её конца. */
   private generationChange: Promise<unknown> | null = null;
+  /** 510 R1/R2: номер поколения workspace — растёт в единственной точке
+   *  применения нового проекта (open). Операции, начатые в прежнем поколении
+   *  (clone до await) и удерживающие await (ensureEditor/normalize/openEditor),
+   *  сверяют номер после каждого await: устаревшее поколение — явная ошибка
+   *  БЕЗ записи в workspace нового поколения. */
+  private generation = 0;
 
   /** Отметить комнату с правкой пользовательских полей (этап 347). */
   markRoomFieldEdited(roomId: string): void {
@@ -421,6 +427,9 @@ export class Workspace {
       }
     }
     // --- единственная точка применения проверенного снимка (505 №4, синхронная) ---
+    // 510 R1/R2: смена поколения фиксируется здесь же — все операции, начатые
+    // в прежнем поколении, отвергаются проверкой после их await
+    this.generation++;
     this.modelInternal = parsed;
     this.openedEmpty = openedEmpty;
     this.unsafeEditorStrings = unsafeStrings;
@@ -466,6 +475,18 @@ export class Workspace {
   }
 
   /**
+   * 510 R1: операция, начатая в прежнем поколении workspace (клон модели снят
+   * до await), не применяется к workspace нового поколения: после КАЖДОГО await
+   * (ensureEditor, normalize) поколение сверяется; устаревшее — явная ошибка
+   * без записи (modelInternal, project и dirty нового поколения не меняются).
+   */
+  private assertCurrentGeneration(gen: number): void {
+    if (this.generation !== gen) {
+      throw new McpError("WORKSPACE_GENERATION_CHANGED", "поколение workspace сменилось во время операции (открыт другой проект) — мутация отменена без записи, повторите операцию для текущего проекта");
+    }
+  }
+
+  /**
    * Мутация стен (design §12.5, T28): клон → правило Node → normalize → проверки §12.4
    * (isOverWall, потерянная связь, рост errors) → замена канонической копии.
    * Любая ошибка оставляет рабочую модель нетронутой. Пакет операций (полилиния,
@@ -474,6 +495,7 @@ export class Workspace {
    */
   async applyWalls<T>(label: string, fn: (model: Model) => T): Promise<WallMutation<T>> {
     if (!this.project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
+    const gen = this.generation;
     const clone = structuredClone(this.modelInternal!);
     // ревью 108 R10: диагностика несоединённых концов ДО мутации — по рабочей модели
     // (каноническая копия после последней нормализации/загрузки с сервера); отклоняются
@@ -493,6 +515,9 @@ export class Workspace {
       warnings.push("EDITOR_REQUIRED_FOR_ROOMS");
     } else {
       const editor = await this.ensureEditor();
+      // 510 R1: пока операция ждала редактор, мог примениться project_open
+      // другого поколения — устаревшая мутация не доходит до normalize
+      this.assertCurrentGeneration(gen);
       const prepared = structuredClone(clone);
       prepareForRestore(prepared);
       const norm = await editor.normalize(prepared as unknown as Record<string, unknown>);
@@ -890,6 +915,10 @@ export class Workspace {
           details: { lost_cables: lostCablesNorm, cables_mismatches: cablesGraphNorm, cables_connection_mismatches: cablesConnNorm, socket_group_mismatches: subsNorm, finish_mismatches: finishNorm.problems, demolition_mismatches: demolitionNorm, dims_mismatches: dimsNorm, climate_mismatches: climateNorm, shield_mismatches: shieldsNorm, zone_mismatches: [...zoneNorm.problems, ...zoneResurrected.problems], warmwall_mismatches: warmNorm.problems, ceiling_rigel_mismatches: ceilingRigelNorm.problems },
         });
       }
+      // 510 R1: вторая проверка — в единственной точке применения результата
+      // (normalize — await, за него поколение могло смениться; проверки между
+      // ним и применением синхронны)
+      this.assertCurrentGeneration(gen);
       // нормализованная копия становится канонической
       const prevModelRooms = (this.modelInternal!["rooms2"] ?? this.modelInternal!["rooms1"]) as Record<string, unknown> | undefined;
       this.modelInternal = toModel(structuredClone(norm.model as unknown as Record<string, unknown>));
@@ -1514,18 +1543,12 @@ export class Workspace {
     assertModelSafeForEditor(this.model);
     if (!this.editorInternal) {
       const p = this.project!;
-      // инцидент 2026-11-15: анонимный проект — редактор без аккаунтных cookies;
-      // аккаунтный проект — чужой object_id редактора запрещён
       this.editorInternal = await this.deps.openEditor(this.deps.session, p.objectId, p.planId, { anonymous: p.anon });
       const compat = (this.editorInternal as { compat?: { object_id?: string | null; plan_id?: string | null } }).compat;
       if (p.anon) {
-        // редактор анонимного проекта создаёт СВОИ object_id/plan_id (body data-атрибуты):
-        // сохранение и верификационный GET должны идти туда, куда реально пишет редактор
         if (compat?.object_id) p.objectId = compat.object_id;
         if (compat?.plan_id) p.planId = compat.plan_id;
       } else {
-        // фактические id — из адаптера (страница); при недоступности сверки её ловит
-        // предсохранительная проверка в adapter.save
         const compat = await this.editorInternal.compatInfo().catch(() => null);
         const mismatch: string[] = [];
         if (compat?.object_id && compat.object_id !== p.objectId) mismatch.push(`object_id ${compat.object_id} ≠ ${p.objectId}`);
