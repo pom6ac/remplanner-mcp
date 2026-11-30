@@ -31,7 +31,7 @@ import { loadModel, type LoadedModel } from "../../src/api.ts";
 import { gitRepoRoot } from "../../src/repo-root.ts";
 import type { Model } from "../../src/model/types.ts";
 import type { EditorHandle } from "../../src/editor/adapter.ts";
-import { sig } from "./probe-sig.ts";
+import { canon, sig } from "./probe-sig.ts";
 import { canonDiffStrict } from "./probe-canon.ts";
 import { assertEditorPlanMatch, assertTargetPair, finalExitCode, guardedSave, probeWriteEnv, readonlyGuard, readonlyRefPath } from "./probe-guard.ts";
 import { deleteWallsBySiteIds, type ProbeCreated } from "./probe-restore.ts";
@@ -108,7 +108,7 @@ if (process.argv[2] === "check") {
   if (!existsSync(backupPath)) { console.error("нет бэкапа — check невозможен"); process.exit(1); }
   const backup = JSON.parse(readFileSync(backupPath, "utf8")) as LoadedModel;
   const got: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);  writeFileSync(join(TMP, `495-check-${Date.now()}.json`), JSON.stringify(got.model, null, 1) + "\n");
-  const diff = canonDiffStrict(backup.model, got.model);
+  const diff = canonDiffStrict(canon(backup.model), canon(got.model));
   console.log(`канон-дифф vs бэкап: всего ${diff.all}, скатных ${diff.slopes}, projection ${diff.projections}, иных путей ${diff.other.length}`);
   for (const p of diff.other) console.log(`OTHER: ${p}`);
   await closeBrowser().catch(() => {});
@@ -157,7 +157,7 @@ if (process.argv[2] === "cleanup-walls") {
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
   const got: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
   writeFileSync(join(TMP, `495-cleanup-${Date.now()}.json`), JSON.stringify(got.model, null, 1) + "\n");
-  const diff = canonDiffStrict(backup.model, got.model);
+  const diff = canonDiffStrict(canon(backup.model), canon(got.model));
   console.log(`канон-дифф vs бэкап: всего ${diff.all}, скатных ${diff.slopes}, projection ${diff.projections}, иных путей ${diff.other.length}`);
   for (const p of diff.other) console.log(`OTHER: ${p}`);
   await closeBrowser().catch(() => {});
@@ -330,7 +330,7 @@ try {
   // ---------- КОНТРОЛЬ: клики не сохранялись — сервер == бэкап ----------
   const mid: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
   writeFileSync(join(TMP, `495-mid-${runN}.json`), JSON.stringify(mid.model, null, 1) + "\n");
-  const midDiff = canonDiffStrict(backup.model, mid.model);
+  const midDiff = canonDiffStrict(canon(backup.model), canon(mid.model));
   console.log(`контроль (сервер после кликов): всего ${midDiff.all}, скатных ${midDiff.slopes}, projection ${midDiff.projections}, иных путей ${midDiff.other.length}${midDiff.other.length > 0 ? `: ${midDiff.other.slice(0, 5).join("; ")}` : ""}`);
   check(midDiff.other.length === 0, "контроль: сервер после кликов == бэкапу (клики не сохранялись)");
 
@@ -344,7 +344,7 @@ try {
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
   const got: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
   writeFileSync(join(TMP, `495-final-${runN}.json`), JSON.stringify(got.model, null, 1) + "\n");
-  const diff = canonDiffStrict(backup.model, got.model);
+  const diff = canonDiffStrict(canon(backup.model), canon(got.model));
   console.log(`канон-дифф vs бэкап: всего ${diff.all}, скатных ${diff.slopes}, projection ${diff.projections}, иного ${diff.other.length}`);
   check(diff.other.length === 0, `канон-дифф: иного (не скаты/projection) нет${diff.other.length > 0 ? `: ${diff.other.slice(0, 5).join("; ")}` : ""}`);
   check(diff.slopes <= 16, `канон-дифф: скатных заглушек ${diff.slopes} (допуск ≤ 16)`);
@@ -357,7 +357,7 @@ try {
     if (existsSync(backupPath)) {
       const after = await loadModel(ctx.session(), ids.objectId, ids.planId);
       const bm = (JSON.parse(readFileSync(backupPath, "utf8")) as LoadedModel).model as Model;
-      const diff = canonDiffStrict(bm, after.model as Model);
+      const diff = canonDiffStrict(canon(bm), canon(after.model as Model));
       console.error(`sig (catch) vs backup: всего ${diff.all}, иного ${diff.other.length}`);
     }
   } catch (ce) { console.error("sig (catch) недоступен:", String((ce as Error).message).slice(0, 150)); }
