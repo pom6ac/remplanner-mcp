@@ -1984,7 +1984,7 @@
       "type": "number"
      },
      "zone": {
-      "description": "номер зоны стяжки, с 1 (1 — вся комната; номера — из finish_get/model_get)",
+      "description": "номер зоны стяжки, с 1 (без зонирования 1 — вся комната; после зонирования 1 — ПЕРВАЯ зона, не вся комната; номера — из finish_get/model_get)",
       "type": "integer",
       "minimum": 1,
       "maximum": 9007199254740991

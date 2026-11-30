@@ -12,6 +12,7 @@ export {
   canonicalPolygon, polygonsEqual, roomPolygonOf, matchRoomsByContour,
 };
 import { McpError } from "../errors.ts";
+import { intersectionArea } from "./poly-bool.ts";
 
 // Отделка (фаза 2, раздел «Отделка», этап 94, 2026-11-17). Материалы/покрытия
 // пола, стен и потолка хранятся редактором не отдельными коллекциями, а в комнатах
@@ -1425,24 +1426,80 @@ function capZoneRecs(room: RoomRec): Array<{ sig: string; polygon: Point[] }> {
   return out;
 }
 
-/** Сигнатуры совпадают и запись got лежит в области зоны exp (доля покрытия
- *  ≥ CAP_ZONE_COVER): строгий матч для save (перестановка материалов между
- *  зонами с разными полигонами не проходит). Запись без полигона (и без
- *  контура комнаты) — сверка только по сигнатуре. */
-const CAP_ZONE_COVER = 0.9;
-function capZoneCovers(ez: { sig: string; polygon: Point[] }, gz: { sig: string; polygon: Point[] }): boolean {
-  if (ez.sig !== gz.sig) return false;
-  if (ez.polygon.length < 3 || gz.polygon.length < 3 || polygonArea(ez.polygon) <= 0 || polygonArea(gz.polygon) <= 0) return true;
-  return overlapShare(ez.polygon, gz.polygon) >= CAP_ZONE_COVER;
+/**
+ * Покрытие стяжки по материалам (ревью 498 №4а/4б — единый подход координатора):
+ * сверка по ПОКРЫТИЮ, а не по записям. Для каждого материала (сигнатура
+ * тип+толщина+finish) берётся объединение полигонов записей, обрезанное ТЕКУЩИМ
+ * контуром комнаты, и сравнивается в обе стороны: площадь симметрической разности
+ * (потеря + лишнее) против допуска. Сетка выборки не годится: доля пересечения
+ * относительно одной стороны пропускала увеличение покрытия вдвое (№4а), а сумма
+ * долей по записям — дубликат зоны (№4б); шаг сетки оставляет узкие зоны без
+ * точек (follow-up ревью 498). Операции объединения/пересечения — poly-bool.ts
+ * (точно для простых многоугольников, направление обхода не важно).
+ */
+
+/** Допуск площади покрытия: 1% площади текущего контура комнаты, минимум 1 см².
+ *  Обоснование: штатные операции (зонирование записей, перегенерация нарезки,
+ *  округление вершин) меняют объединение покрытия в пределах шума границы —
+ *  доли процента; реальная потеря/избыток (пропала половина зоны, запись на
+ *  чужой области, чужой материал) покрывает десятки процентов комнаты. */
+const CAP_COVER_TOL_SHARE = 0.01;
+
+function capCoverTolCm2(clipPoly: Point[]): number {
+  return Math.max(polygonArea(clipPoly) * CAP_COVER_TOL_SHARE, 1);
 }
 
-/** Сигнатуры совпадают и области пересекаются (доля ≥ 0.5 в любую сторону):
- *  «та же область» для normalize — части зонирования лежат в своей зоне.
- *  Разные зоны комнаты не пересекаются. */
-function capZoneOverlaps(ez: { sig: string; polygon: Point[] }, gz: { sig: string; polygon: Point[] }): boolean {
-  if (ez.sig !== gz.sig) return false;
-  if (ez.polygon.length < 3 || gz.polygon.length < 3 || polygonArea(ez.polygon) <= 0 || polygonArea(gz.polygon) <= 0) return true;
-  return overlapShare(ez.polygon, gz.polygon) >= 0.5 || overlapShare(gz.polygon, ez.polygon) >= 0.5;
+/** Живые зоны стяжки, сгруппированные по сигнатуре материала: сигнатура →
+ *  список полигонов записей (объединение — покрытие материала). */
+function capCoversBySig(recs: Array<{ sig: string; polygon: Point[] }>): Map<string, Point[][]> {
+  const out = new Map<string, Point[][]>();
+  for (const r of recs) {
+    const list = out.get(r.sig) ?? [];
+    list.push(r.polygon);
+    out.set(r.sig, list);
+  }
+  return out;
+}
+
+/**
+ * Сверка покрытия одного материала в обе стороны (ревью 498 №4а/4б/№7): loss —
+ * ожидаемое покрытие внутри контура, которого нет (потеря), extra — фактическое
+ * покрытие внутри контура сверх ожидаемого (лишнее). Тексты обеих сторон задаёт
+ * вызывающий (формулировки режимов/веток различаются). Полигона нет у одной из
+ * сторон или у контура — сверка только по наличию записей материала.
+ */
+function capCoverProblems(
+  sig: string,
+  expPolys: Point[][],
+  gotPolys: Point[][],
+  clipPoly: Point[],
+  lossText: (sig: string) => string,
+  extraText: (sig: string) => string,
+): string[] {
+  const problems: string[] = [];
+  const hasExp = expPolys.length > 0;
+  const hasGot = gotPolys.length > 0;
+  if (!hasExp && !hasGot) return problems;
+  // быстрый путь (follow-up ревью 498): равные контуры записи с обеих сторон —
+  // узкая зона (полоса 1000×0,2 в комнате 1000×400) сверяется без площадей
+  if (expPolys.length === 1 && gotPolys.length === 1 && polygonsEqual(expPolys[0]!, gotPolys[0]!)) return problems;
+  // сверка по площади возможна, только если геометрия есть у контура и у всех
+  // записей обеих сторон; иначе — сверка только по наличию записей материала
+  // (пустой список полигонов геометрически корректен: зона целиком вне области)
+  const geomOk = clipPoly.length >= 3 && polygonArea(clipPoly) > 0 &&
+    expPolys.every((p) => p.length >= 3) && gotPolys.every((p) => p.length >= 3);
+  if (!geomOk) {
+    if (hasExp && !hasGot) problems.push(lossText(sig));
+    if (!hasExp && hasGot) problems.push(extraText(sig));
+    return problems;
+  }
+  const inter = intersectionArea(expPolys, gotPolys);
+  const loss = intersectionArea(expPolys, [clipPoly]) - inter; // ожидаемое, которого нет
+  const extra = intersectionArea(gotPolys, [clipPoly]) - inter; // фактическое сверх ожидаемого
+  const tol = capCoverTolCm2(clipPoly);
+  if (loss > tol) problems.push(lossText(sig));
+  if (extra > tol) problems.push(extraText(sig));
+  return problems;
 }
 
 /**
@@ -2009,37 +2066,33 @@ export function finishCompare(
             add(ceilingKind(room), `room ${rid}: ни одна часть split не унаследовала покрытие потолка (${uncovered.join(" | ")})`);
           }
         }
-        // стяжка (этап 495): зоны стяжки переносятся тем же механизмом зон, что
-        // пол/потолок (бандл: restorer для caps в одном списке с floors/ceilings) —
-        // та же сверка, что у потолка: подмножество исходного в каждой части,
-        // объединение частей покрывает исходное
-        if (expCaps.length > 0) {
-          const allowed = new Set(expCaps);
-          const covered = new Set<string>();
+        // стяжка (этап 495; ревью 498 №4в): сверка по ПОКРЫТИЮ каждой части —
+        // ожидаемое покрытие части = пересечение исходных зон С КОНТУРОМ ЭТОЙ
+        // ЧАСТИ, фактическое = объединение записей части, обрезанное тем же
+        // контуром; сравнение в обе стороны. Множество сигнатур само по себе
+        // ничего не ловит: при перестановке wet/dry между наследниками части
+        // показывают «чужой» материал на всей своей области.
+        if (expZoneRecs.length > 0) {
           for (const k of heir.partKeys) {
-            const partCaps = capSigsOf(got[k]!);
-            if (partCaps.length === 0) {
-              // след. за major (ревью 496): часть без стяжки — потеря, только если
-              // в её область попадает ожидаемая зона стяжки; когда вся исходная
-              // покрытая зона осталась у другого наследника, пустая часть легальна
-              const partPoly = (roomPolygonOf(got[k]!) ?? []) as Point[];
-              const touches = expZoneRecs.some((ez) =>
-                ez.polygon.length >= 3 && partPoly.length >= 3 &&
-                (overlapShare(ez.polygon, partPoly) >= 0.5 || overlapShare(partPoly, ez.polygon) >= 0.5),
-              );
-              if (touches) add("cap", `room ${rid}: часть ${k} не унаследовала стяжку (${expCaps.join(" | ")}) при split`);
-              continue;
+            const part = got[k]!;
+            const partPoly = (roomPolygonOf(part) ?? []) as Point[];
+            const partGroups = capCoversBySig(capZoneRecs(part));
+            // чужая сигнатура (материала нет ни в одной исходной зоне) — проблема
+            const expSigs = new Set(expZoneRecs.map((z) => z.sig));
+            for (const sig of partGroups.keys()) {
+              if (!expSigs.has(sig)) {
+                add("cap", `room ${rid}: часть ${k} получила чужую стяжку (${sig}) при split`);
+              }
             }
-            const foreign = partCaps.filter((c) => !allowed.has(c));
-            if (foreign.length > 0) {
-              add("cap", `room ${rid}: часть ${k} получила чужую стяжку (${foreign.join(" | ")}) при split`);
-              continue;
+            // ожидаемое покрытие части: исходные зоны, обрезанные контуром части
+            const expPartGroups = capCoversBySig(expZoneRecs);
+            for (const [sig, polys] of expPartGroups) {
+              for (const p of capCoverProblems(
+                sig, polys, partGroups.get(sig) ?? [], partPoly,
+                (s) => `room ${rid}: часть ${k} не унаследовала стяжку (${s}) при split`,
+                (s) => `room ${rid}: часть ${k}: лишняя стяжка (${s}) при split`,
+              )) add("cap", p);
             }
-            for (const c of partCaps) covered.add(c);
-          }
-          const uncovered = [...allowed].filter((c) => !covered.has(c));
-          if (uncovered.length > 0) {
-            add("cap", `room ${rid}: ни одна часть split не унаследовала стяжку (${uncovered.join(" | ")})`);
           }
         }
       } else {
@@ -2118,44 +2171,27 @@ export function finishCompare(
         add(ceilingKind(room, match), `room ${rid}: покрытие потолка не совпало (${expCeils.join(" | ") || "нет"} → ${gotCeils.join(" | ") || "нет"})`);
       }
     }
-    // стяжка (этап 495; ревью 496 №4): сверка с привязкой зона↔полигон записи —
-    // сигнатура (тип/толщина/finish) проверяется в области СВОЕЙ зоны, поэтому
-    // перестановка материалов между зонами не проходит. normalize: разбиение зоны
-    // на части с тем же материалом в соответствующей области легально
-    // (zone_floor_cap режет запись на несколько); save: строго, обе стороны
-    // соответствия — снятая зона (пустой слот) и лишняя запись сервера красятся.
+    // стяжка (этап 495; ревью 498 №4а/4б/№7): сверка по ПОКРЫТИЮ каждого материала
+    // (объединение полигонов записей сигнатуры) в обе стороны, обрезанное ТЕКУЩИМ
+    // контуром комнаты got: расширение покрытия сверх ожидаемого красится так же,
+    // как потеря (№4а), дубликат записи не удваивает покрытие (№4б), а при
+    // перепланировке (перенос стены) ожидаемое покрытие считается внутри нового
+    // контура (№7). normalize: разбиение зоны на части с тем же материалом в
+    // соответствующей области легально (зонирование режет запись) — объединение
+    // не меняется; save: те же площади, формулировки «на сервере».
     {
       const gotZoneRecs = capZoneRecs(match);
-      if (mode === "save") {
-        const used = new Set<number>();
-        for (const ez of expZoneRecs) {
-          const gi = gotZoneRecs.findIndex((gz, i) => !used.has(i) && capZoneCovers(ez, gz));
-          if (gi === -1) add("cap", `room ${rid}: потеряна стяжка зоны (${ez.sig})`);
-          else used.add(gi);
-        }
-        for (let i = 0; i < gotZoneRecs.length; i++) {
-          if (!used.has(i)) add("cap", `room ${rid}: лишняя запись стяжки на сервере (${gotZoneRecs[i]!.sig})`);
-        }
-      } else if (expZoneRecs.length > 0) {
-        for (const ez of expZoneRecs) {
-          const parts = gotZoneRecs.filter((gz) => capZoneOverlaps(ez, gz));
-          if (parts.length === 0) {
-            add("cap", `room ${rid}: потеряна стяжка (${ez.sig})`);
-            continue;
-          }
-          // покрытие зоны частями зонирования: сумма площадей пересечений с её полигоном
-          // (доля overlapShare считается от площади зоны exp)
-          if (ez.polygon.length >= 3 && polygonArea(ez.polygon) > 0) {
-            const area = polygonArea(ez.polygon);
-            const covered = parts.reduce(
-              (s, gz) => s + (gz.polygon.length >= 3 ? overlapShare(ez.polygon, gz.polygon) * area : 0),
-              0,
-            );
-            if (covered < 0.9 * area) {
-              add("cap", `room ${rid}: потеряна стяжка зоны (${ez.sig})`);
-            }
-          }
-        }
+      const clipPoly = (roomPolygonOf(match) ?? roomPolygonOf(room) ?? []) as Point[];
+      const expGroups = capCoversBySig(expZoneRecs);
+      const gotGroups = capCoversBySig(gotZoneRecs);
+      for (const sig of new Set([...expGroups.keys(), ...gotGroups.keys()])) {
+        for (const p of capCoverProblems(
+          sig, expGroups.get(sig) ?? [], gotGroups.get(sig) ?? [], clipPoly,
+          (s) => `room ${rid}: потеряна стяжка (${s})`,
+          (s) => mode === "save"
+            ? `room ${rid}: лишняя запись стяжки на сервере (${s})`
+            : `room ${rid}: лишняя запись стяжки (${s})`,
+        )) add("cap", p);
       }
     }
   }

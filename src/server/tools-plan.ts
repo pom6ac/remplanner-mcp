@@ -2730,7 +2730,7 @@ export function planTools(ctx: ServerContext): Record<string, ToolDefLike> {
         room_id: z.string().min(1).describe("метка R<n> из model_get или id комнаты"),
         kind: z.string().min(1).describe(`вид стяжки (${CAP_KINDS.join(", ")})`),
         thickness_mm: z.number().finite().optional().describe("толщина стяжки, мм (умолчание редактора 80; для cap_finish не задаётся)"),
-        zone: z.number().finite().int().min(1).optional().describe("номер зоны стяжки, с 1 (1 — вся комната; номера — из finish_get/model_get)"),
+        zone: z.number().finite().int().min(1).optional().describe("номер зоны стяжки, с 1 (без зонирования 1 — вся комната; после зонирования 1 — ПЕРВАЯ зона, не вся комната; номера — из finish_get/model_get)"),
       },
       async (a) => {
         const ws = wsOf();
