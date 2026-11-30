@@ -183,7 +183,7 @@ function routePage(payload: string, opts: { method?: string; fetchFails?: boolea
     request: (): { method(): string } => ({ method: () => method }),
     fetch: async () => {
       if (opts.fetchFails) throw new Error("network down");
-      return { text: async () => payloadBox.current };
+      return { text: async () => payloadBox.current, status: () => 200 };
     },
     fulfill: async () => { calls.fulfill++; },
     abort: async () => { calls.abort++; },

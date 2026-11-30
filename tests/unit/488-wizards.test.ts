@@ -80,9 +80,58 @@ test("488: waterDiff — добавлено/удалено/перенесено 
   assert.deepEqual(d.removed_items.map((e) => e.id), ["OLD"]);
   assert.deepEqual(d.removed_pipes.map((e) => e.id), ["TP2"]);
   assert.deepEqual(d.merged_nodes, []);
+  assert.deepEqual(d.changed_pipes, []);
+  assert.deepEqual(d.unexplained, []);
   // идентичность: пустой дифф
   const d0 = waterDiff(base, structuredClone(base));
-  assert.equal(d0.added_nodes.length + d0.added_pipes.length + d0.removed_items.length + d0.removed_pipes.length + d0.moved_nodes.length, 0);
+  assert.equal(
+    d0.added_nodes.length + d0.added_pipes.length + d0.changed_pipes.length + d0.removed_items.length +
+    d0.removed_pipes.length + d0.moved_nodes.length + d0.unexplained.length, 0);
+});
+
+test("493: waterDiff — изменённая труба с прежним id (смена концов при том же id) → changed_pipes (493 №3)", () => {
+  const base = waterModel();
+  const next = structuredClone(base) as Model;
+  const n = next as unknown as AnyRec;
+  // труба TP1 под тем же id сменила конечный узел и длину — списки
+  // добавления/удаления пусты, изменение видно в changed_pipes
+  const tp1 = (n["pipes"] as AnyRec)["TP1"] as AnyRec;
+  tp1["items"] = { N2: "waterspot" };
+  tp1["length"] = 9.9;
+  const d = waterDiff(base, next);
+  assert.deepEqual(d.added_pipes, []);
+  assert.deepEqual(d.removed_pipes, []);
+  assert.deepEqual(d.changed_pipes.map((p) => p.id), ["TP1"]);
+  assert.equal(d.changed_pipes[0]!.connected, 1);
+  assert.equal(d.changed_pipes[0]!.length_m, 9.9);
+  assert.deepEqual(d.merged_nodes, [], "узлы живы — объединения нет");
+});
+
+test("493: waterDiff — перенос существующего коллектора → moved_nodes (493 №3)", () => {
+  const base = waterModel();
+  const next = structuredClone(base) as Model;
+  // N2 — коллектор (waterspot_collector): сменился pc при том же id
+  (((next as unknown as AnyRec)["items"] as AnyRec)["N2"] as AnyRec)["pc"] = { x: 25, y: 20 };
+  const d = waterDiff(base, next);
+  assert.deepEqual(d.moved_nodes.map((m) => m.id), ["N2"]);
+  assert.equal(d.moved_nodes[0]!.name, "waterspot_collector");
+  assert.deepEqual(d.unexplained, [], "перенос коллектора объяснён — unexplained нет");
+});
+
+test("493: waterDiff — прочие необъяснённые изменения → unexplained (493 №3)", () => {
+  const m = waterModel() as unknown as AnyRec;
+  m["shields"] = { SH1: { id: "SH1", shield_id: "IT", rails: {} } };
+  const base = m as unknown as Model;
+  const next = structuredClone(base) as Model;
+  const n = next as unknown as AnyRec;
+  // существующий узел сменил комнату (не pc) — дифф воды это не объясняет
+  ((n["items"] as AnyRec)["N1"] as AnyRec)["id_room"] = "R9";
+  // запись вне items/pipes с тем же ключом изменилась
+  (((n["shields"] as AnyRec)["SH1"] as AnyRec)["rails"] as AnyRec)["r9"] = { id: "r9", index: 0 };
+  const d = waterDiff(base, next);
+  assert.deepEqual(d.moved_nodes, [], "смена комнаты — не перенос");
+  assert.ok(d.unexplained.some((u) => u.collection === "items" && u.id === "N1"), String(JSON.stringify(d.unexplained)));
+  assert.ok(d.unexplained.some((u) => u.collection === "shields" && u.id === "SH1"), String(JSON.stringify(d.unexplained)));
 });
 
 test("488: waterDiff — объединение: труба удалённого узла перешла к выжившему", () => {
@@ -208,6 +257,30 @@ test("488: resolveShieldPair — ключ записи ≠ поле id запи�
     shields: { SHX: { id: "OTHER", shield_id: "ITSH" } },
   } as unknown as Model;
   assert.throws(() => resolveShieldPair(m, "SHX"), (e: unknown) => codeOf(e) === "SHIELD_AMBIGUOUS");
+});
+
+test("493: resolveShieldPair — id означает и запись A→B, и предмет A с записью C→A → SHIELD_AMBIGUOUS (493 №4)", () => {
+  const m = {
+    items: {
+      A: { id: "A", name: "electric_shield" },
+      B: { id: "B", name: "electric_shield" },
+      C: { id: "C", name: "electric_shield" },
+    },
+    shields: {
+      A: { id: "A", shield_id: "B" }, // ключ A → предмет B
+      C: { id: "C", shield_id: "A" }, // предмет A → запись C
+    },
+  } as unknown as Model;
+  assert.throws(() => resolveShieldPair(m, "A"), (e: unknown) => codeOf(e) === "SHIELD_AMBIGUOUS");
+});
+
+test("493: resolveShieldPair — оба пространства id дают одну пару — пара возвращается (493 №4)", () => {
+  const m = {
+    items: { ITSH: { id: "ITSH", name: "electric_shield" } },
+    shields: { ITSH: { id: "ITSH", shield_id: "ITSH" } },
+  } as unknown as Model;
+  const p = resolveShieldPair(m, "ITSH");
+  assert.deepEqual({ shield_key: p.shield_key, item_id: p.item_id }, { shield_key: "ITSH", item_id: "ITSH" });
 });
 
 test("488: resolveShieldPair — отказы NOT_FOUND / INVALID_ARGUMENT; предмет без записи — пустой ключ", () => {
@@ -500,13 +573,15 @@ type WizardHarness = {
   shared: EditorLike;
 };
 
-/** Одноразовая страница-предпросмотр: свой pageModel, счётчик close, blockedWrites. */
+/** Одноразовая страница-предпросмотр: свой pageModel, счётчик close, blockedWrites.
+ *  closeReject — отказ close() (493 №2): ошибка закрытия должна пробрасываться. */
 function previewEditorMock(opts: {
   water?: (m: AnyRec) => WaterAutoBuildRaw;
   shield?: (m: AnyRec, o: ShieldAutoBuildOpts) => AnyRec;
   normalizeTransform?: (m: AnyRec) => void;
   blocked?: number;
   throwOnWater?: boolean;
+  closeReject?: string;
 }, calls: WizardHarness["calls"]): EditorLike {
   let pageModel: AnyRec | null = null;
   return {
@@ -542,7 +617,10 @@ function previewEditorMock(opts: {
     async save() { throw new Error("одноразовая страница не сохраняет"); },
     async renderPng() { return Buffer.from(""); },
     async compatInfo() { return COMPAT as never; },
-    async close() { calls.previewClosed++; },
+    async close() {
+      calls.previewClosed++;
+      if (opts.closeReject) throw new Error(opts.closeReject);
+    },
   };
 }
 
@@ -621,6 +699,72 @@ test("491: вода — страница закрыта в finally даже пр
   await assert.rejects(() => h.ws.waterAutoBuild({}), (e: unknown) => codeOf(e) === "SITE_ERROR");
   assert.equal(h.calls.previewClosed, 1, "одноразовая страница закрыта при ошибке");
   assert.equal(h.ws.lastWizardPreview()?.page_closed, true);
+});
+
+test("493: вода — отказ закрытия страницы пробрасывается после успешного build, page_closed не ставится (493 №2)", async () => {
+  const h = wizardHarness({ closeReject: "context.close: цельная страница не закрыта" });
+  await h.ws.open("0", "1");
+  await assert.rejects(
+    () => h.ws.waterAutoBuild({}),
+    (e: unknown) => e instanceof Error && /context.close/.test(e.message),
+    "ошибка закрытия видна клиенту вместо успешного результата",
+  );
+  assert.equal(h.calls.previewClosed, 1, "close вызван");
+  assert.equal(h.ws.lastWizardPreview()?.page_closed ?? false, false, "page_closed=true только после подтверждения");
+});
+
+test("493: вода — отказ закрытия после НЕУСПЕШНОГО build: ошибка закрытия пробрасывается, page_closed=false (493 №2)", async () => {
+  const h = wizardHarness({ throwOnWater: true, closeReject: "close broken" });
+  await h.ws.open("0", "1");
+  await assert.rejects(
+    () => h.ws.waterAutoBuild({}),
+    (e: unknown) => e instanceof Error && /close broken/.test(e.message),
+    "отказ close не подавлен даже при ошибке мастера",
+  );
+  assert.equal(h.calls.previewClosed, 1);
+  assert.equal(h.ws.lastWizardPreview()?.page_closed ?? false, false);
+});
+
+test("493: вода — изменённая труба с прежним id в предложении (changed_pipes, 493 №3)", async () => {
+  const h = wizardHarness({
+    water: (m) => {
+      const copy = waterCopy(m, R1);
+      // существующая труба TP0 (добавлена в рабочую модель ниже) под тем же id сменила концы
+      ((copy["pipes"] as AnyRec)["TP0"] as AnyRec)["items"] = { WSNEW: "waterspot" };
+      return { built: true, error: null, warnings: [], created_items: ["WSNEW"], removed_items: [], created_pipes: ["TPNEW"], copy };
+    },
+  });
+  await h.ws.open("0", "1");
+  h.ws.apply("pipe_add", (m) => {
+    (m.pipes ??= {})["TP0"] = { id: "TP0", type: "water_pipe", length: 2, items: {} } as never;
+  });
+  const preview = await h.ws.waterAutoBuild({});
+  assert.deepEqual(preview.changed_pipes.map((p) => p.id), ["TP0"]);
+  assert.match(preview.message, /изменил бы трубы: 1/);
+  assert.doesNotMatch(preview.message, /изменений нет/);
+});
+
+test("493: вода — необъяснённые изменения: warning «неполным», никогда «изменений нет» (493 №3)", async () => {
+  const h = wizardHarness({
+    water: (m) => {
+      const copy = waterCopy(m, R1);
+      // существующий предмет сменил комнату — дифф воды это не объясняет
+      const id = Object.keys(copy["items"] as AnyRec).find((k) => k !== "WSNEW")!;
+      ((copy["items"] as AnyRec)[id] as AnyRec)["id_room"] = "RZZ";
+      return { built: true, error: null, warnings: [], created_items: ["WSNEW"], removed_items: [], created_pipes: ["TPNEW"], copy };
+    },
+  });
+  await h.ws.open("0", "1");
+  h.ws.apply("item_add", (m) => {
+    (m.items ??= {})["S1"] = { id: "S1", name: "sofa", pc: { x: 5, y: 5 } } as never;
+  });
+  const preview = await h.ws.waterAutoBuild({});
+  assert.ok(preview.unexplained.some((u) => u.collection === "items" && u.id === "S1"), JSON.stringify(preview.unexplained));
+  assert.ok(preview.warnings.some((w) => w.includes("неполным")), JSON.stringify(preview.warnings));
+  assert.match(preview.message, /необъяснённых изменений/);
+  assert.doesNotMatch(preview.message, /изменений нет/);
+  // рабочая модель не изменена
+  assert.ok(h.ws.model.items?.["S1"]);
 });
 
 test("491: вода — poll_timeout страницы → отказ без мутации (ревью 487 №5)", async () => {
@@ -790,6 +934,60 @@ test("491: щиток — пара (ключ записи + id предмета)
   assert.equal(h2.calls.shield, 1);
   assert.equal(h2.calls.lastShield?.shield_key, "SHX");
   assert.equal(h2.calls.lastShield?.shield_item_id, "ITSH");
+});
+
+test("493: щиток — страница вернула чужой ключ записи → SHIELD_PAIR_MISMATCH (493 №4)", async () => {
+  // пара выбрана по ключу SHX (→ ITSH); страница вернула ключ SHOTHER — не выбранный
+  const h = wizardHarness({
+    shield: (m) => ({
+      found: true, built: true, error: null, shield_key: "SHOTHER", settings: {},
+      copy: shieldPageCopy(m, (copy) => {
+        const shields = (copy["shields"] ??= {}) as AnyRec;
+        shields["SHOTHER"] = {
+          id: "SHOTHER", shield_id: "ITSH", rails: { r1: { id: "r1", index: 0, modules: { MOD1: shieldMod("MOD1") } } },
+          inputs: {}, wires: {}, buses: {}, collectors: {},
+        };
+      }),
+    }),
+  });
+  await h.ws.open("0", "1");
+  h.ws.apply("item_add", (m) => {
+    (m.items ??= {})["ITSH"] = { id: "ITSH", name: "electric_shield", plan: { shield: 1 } } as never;
+    (m.shields ??= {})["SHX"] = { id: "SHX", shield_id: "ITSH", rails: { r1: { id: "r1", index: 0, modules: {} } }, inputs: {}, wires: {}, buses: {}, collectors: {} } as never;
+  });
+  await assert.rejects(
+    () => h.ws.shieldAutoBuild({ shield_id: "SHX" }),
+    (e: unknown) => codeOf(e) === "SHIELD_PAIR_MISMATCH",
+  );
+  // модель не изменена, страница закрыта
+  assert.ok(!((h.ws.model.shields ?? {})["SHOTHER"]));
+  assert.equal(h.calls.previewClosed, 1);
+});
+
+test("493: щиток — запись в копии ссылается на другой предмет → SHIELD_PAIR_MISMATCH (493 №4)", async () => {
+  // пара выбрана по ключу SHX (→ ITSH), страница вернула ключ SHX, но запись
+  // ссылается на ITOTHER
+  const h = wizardHarness({
+    shield: (m) => ({
+      found: true, built: true, error: null, shield_key: "SHX", settings: {},
+      copy: shieldPageCopy(m, (copy) => {
+        const shields = (copy["shields"] ??= {}) as AnyRec;
+        shields["SHX"] = {
+          id: "SHX", shield_id: "ITOTHER", rails: { r1: { id: "r1", index: 0, modules: { MOD1: shieldMod("MOD1") } } },
+          inputs: {}, wires: {}, buses: {}, collectors: {},
+        };
+      }),
+    }),
+  });
+  await h.ws.open("0", "1");
+  h.ws.apply("item_add", (m) => {
+    (m.items ??= {})["ITSH"] = { id: "ITSH", name: "electric_shield", plan: { shield: 1 } } as never;
+    (m.shields ??= {})["SHX"] = { id: "SHX", shield_id: "ITSH", rails: { r1: { id: "r1", index: 0, modules: {} } }, inputs: {}, wires: {}, buses: {}, collectors: {} } as never;
+  });
+  await assert.rejects(
+    () => h.ws.shieldAutoBuild({ shield_id: "SHX" }),
+    (e: unknown) => codeOf(e) === "SHIELD_PAIR_MISMATCH",
+  );
 });
 
 test("491: щиток — непустой (нестандартная структура): will_delete с составом, модель не тронута", async () => {

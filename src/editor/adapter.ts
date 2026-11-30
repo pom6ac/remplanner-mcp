@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { BrowserContext, Page } from "playwright-core";
+import type { BrowserContext, Page, Route } from "playwright-core";
 import { getSharedBrowser } from "../browser.ts";
 import { BASE_URL, BROWSER_TIMEOUT_MS } from "../config.ts";
 import { McpError } from "../errors.ts";
@@ -214,47 +214,146 @@ export function newContextOptions() {
 }
 
 /**
- * Одноразовая страница-предпросмотр (этап 491): мастера автопостроения исполняются
- * в ОТДЕЛЬНОЙ странице (новый контекст того же браузера, та же сессия), которая
- * закрывается в finally; общая страница редактора MCP не используется и не меняется.
- * localSave/история бандла в одноразовой странице не должны попасть на сервер:
- * любые запросы записи (не-GET и сохранение проекта) прерываются route-перехватом
- * на уровне контекста ДО обработчика загрузки модели — abort со счётчиком.
+ * Одноразовая страница-предпросмотр (этап 491; гард — 493 №1, решение координатора
+ * по ревью 492): мастера автопостроения исполняются в ОТДЕЛЬНОЙ странице (новый
+ * контекст того же браузера, та же сессия), которая закрывается в finally; общая
+ * страница редактора MCP не используется и не меняется. Сетевая граница — ЗАПРЕТ
+ * ПО УМОЛЧАНИЮ: ОДИН обработчик на ВСЕ запросы контекста (маска звёздочка-слэш-
+ * звёздочка), внутри которого и allowlist, и загрузка модели (отдельной
+ * регистрацией маршрута модели обойти его нельзя, порядок регистрации не важен).
+ * Разрешены только GET/HEAD к origin
+ * редактора по точному allowlist путей; всё остальное (любой не-GET, другой
+ * origin, неизвестный путь) — abort со счётчиком blocked. Загрузка модели —
+ * route.fetch с maxRedirects:0: любое перенаправление — fail-closed abort.
  */
 
-/** Классы запросов-записей из одноразовой страницы: любой не-GET и сохранение
- *  проекта (/setup/api/planner/save/, даже GET-формой). Экспортирована для
- *  офлайн-тестов гарда. */
-export function isWriteRequest(method: string, url: string): boolean {
-  if (method.toUpperCase() !== "GET") return true;
-  if (/\/setup\/api\/planner\/save/i.test(url)) return true;
+/** Origin редактора (493 №1: чужой origin — запрет по умолчанию). */
+const EDITOR_ORIGIN = new URL(BASE_URL).origin;
+
+/**
+ * Точный allowlist путей одноразовой страницы — по бандлу редактора (429-app.js)
+ * и реальной загрузке /planner/: сама страница, статика бандла (/files/ — js/css/
+ * workers), картинки каталога (/images/planner/library/) и картинки пользователя
+ * (/storage/images/, load_picture), GET модели. Шрифты рендера/PDF — base64 в
+ * бандле, сети не требуют. Экспортирован для офлайн-тестов гарда.
+ */
+export const PREVIEW_ALLOWED_PATHS: readonly { path: string; exact?: boolean }[] = [
+  { path: "/planner/", exact: true }, // страница редактора
+  { path: "/setup/api/planner/", exact: true }, // GET модели (метод проверяется в обработчике модели)
+  { path: "/files/" }, // статика бандла: js/css/workers
+  { path: "/images/planner/library/" }, // картинки каталога
+  { path: "/storage/images/" }, // картинки пользователя (load_picture)
+];
+
+/**
+ * Разрешён ли запрос одноразовой страницы: только GET/HEAD к origin редактора
+ * по точному allowlist путей (493 №1). Экспортирована для офлайн-тестов гарда.
+ */
+export function isPreviewRequestAllowed(method: string, url: string): boolean {
+  const m = method.toUpperCase();
+  if (m !== "GET" && m !== "HEAD") return false;
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  if (u.origin !== EDITOR_ORIGIN) return false;
+  const p = u.pathname;
+  for (const rule of PREVIEW_ALLOWED_PATHS) {
+    if (rule.exact ? p === rule.path : p.startsWith(rule.path)) return true;
+  }
   return false;
 }
 
 export type PreviewWriteGuard = {
-  /** Сколько запросов-записей одноразовой страницы заблокировано (abort). */
+  /** Сколько запрещённых запросов одноразовой страницы заблокировано (abort). */
   blocked: number;
 };
 
 /**
- * Регистрация гада записи на КОНТЕКСТЕ одноразовой страницы (491, как маршрут
- * модели — route на контексте, не на странице). Вызывается ДО openEditorInContext:
- * его маршрут загрузки модели регистрируется позже и потому имеет приоритет для
- * GET /setup/api/planner/?…; все прочие запросы проходят через этот гад
- * (route.fallback → обычная отправка). Экспортирована для офлайн-тестов.
+ * Обработка GET модели внутри единого обработчика-гарда (та же логика проверки
+ * ответа, что у отдельной регистрации маршрута модели общей страницы): ответ
+ * проверяется до отдачи странице, fail-closed при любой ошибке; перенаправления
+ * запрещены (route.fetch с maxRedirects:0, любой 3xx — abort). deps.setUnsafe —
+ * «липкая» ошибка проверки, deps.modelDone — сигнал ожидания открытия,
+ * deps.denied — учёт запрещённого запроса (перенаправление) в счётчике гарда.
+ * @internal экспортирована для офлайн-тестов гарда.
  */
-export async function installPreviewWriteGuard(
+export async function handlePlannerModelRoute(
+  route: Pick<Route, "fetch" | "fulfill" | "abort">,
+  deps: { setUnsafe(e: unknown): void; modelDone(): void; denied?(): void },
+): Promise<void> {
+  try {
+    // 493 №1: перенаправление не проверяемо — maxRedirects:0, любой 3xx — fail-closed
+    const response = await route.fetch({ maxRedirects: 0 });
+    if (response.status() >= 300 && response.status() < 400) {
+      deps.denied?.();
+      throw new McpError(
+        "INVALID_ARGUMENT",
+        `загрузка модели — перенаправление (${response.status()}): адресат не проверяется — страница модель не получает (fail-closed, 493 №1)`,
+      );
+    }
+    const rawBody = await response.text();
+    // ревью 383 №32б: reload:101 (истекшая сессия) — SESSION_EXPIRED до
+    // разбора модели, а не INVALID_ARGUMENT «нет строки data»
+    let parsed: unknown;
+    try { parsed = JSON.parse(rawBody); } catch { parsed = null; }
+    if (isReloadResponse(parsed)) {
+      throw new McpError("SESSION_EXPIRED", "сессия истекла (reload:101) при загрузке модели редактором", {
+        hint: "выполните npm run login",
+      });
+    }
+    assertPlannerModelResponse(rawBody);
+    await route.fulfill({ response });
+  } catch (e) {
+    // fail-closed: любая ошибка проверки (опасные строки, нестандартный
+    // ответ, сбой сети, перенаправление) — abort и отказ, страница модель
+    // не получает; текст ошибки без тела ответа сервера
+    deps.setUnsafe(
+      e instanceof McpError
+        ? e
+        : new McpError(
+            "INVALID_ARGUMENT",
+            `не удалось проверить ответ сервера с моделью проекта (${e instanceof Error ? e.message : String(e)}) — передача модели в Chromium отменена (fail-closed, ревью 380 №21)`,
+          ),
+    );
+    await route.abort().catch(() => {});
+  } finally {
+    deps.modelDone();
+  }
+}
+
+/**
+ * ЕДИНЫЙ обработчик-гард одноразовой страницы (493 №1, запрет по умолчанию):
+ * одна регистрация обработчика на ВСЕ запросы контекста, внутри неё — allowlist и
+ * обработчик загрузки модели. Вызывается ДО openEditorInContext (до всякой
+ * навигации). Экспортирована для офлайн-тестов гарда.
+ */
+export async function installPreviewGuard(
   context: Pick<BrowserContext, "route">,
   guard: PreviewWriteGuard,
+  modelDeps: { setUnsafe(e: unknown): void; modelDone(): void },
 ): Promise<void> {
   await context.route("**/*", async (route) => {
     const req = route.request();
-    if (isWriteRequest(req.method(), req.url())) {
+    if (!isPreviewRequestAllowed(req.method(), req.url())) {
       guard.blocked++;
       await route.abort().catch(() => {});
       return;
     }
-    await route.fallback().catch(() => {});
+    if (PLANNER_MODEL_URL_RE.test(req.url())) {
+      // модель — только GET (HEAD/прочее к точке модели — запрет)
+      if (req.method().toUpperCase() !== "GET") {
+        guard.blocked++;
+        await route.abort().catch(() => {});
+        return;
+      }
+      await handlePlannerModelRoute(route, { ...modelDeps, denied: () => { guard.blocked++; } });
+      return;
+    }
+    // разрешённый запрос (страница, статика, картинки) — обычная отправка
+    await route.continue().catch(() => {});
   });
 }
 
@@ -268,8 +367,9 @@ export async function openPreviewEditor(
   const context = await newEditorContext(session, opts);
   try {
     const guard: PreviewWriteGuard = { blocked: 0 };
-    await installPreviewWriteGuard(context, guard);
-    const handle = await openEditorInContext(session, objectId, planId, context, timeoutMs, opts);
+    // единый обработчик-гард регистрируется ВНУТРИ openEditorInContext до всякой
+    // навигации — отдельной регистрации маршрута модели нет, обойти нельзя
+    const handle = await openEditorInContext(session, objectId, planId, context, timeoutMs, opts, guard);
     // счётчик заблокированных записей — часть хендла одноразовой страницы
     // (одноразовая страница закрытия в finally ждёт от вызывающего; close здесь
     // закрывает контекст целиком)
@@ -331,6 +431,12 @@ export async function openEditorInContext(
   context: Pick<BrowserContext, "newPage" | "route"> & { close(): Promise<void>; addCookies?: unknown },
   timeoutMs: number = BROWSER_TIMEOUT_MS,
   opts: OpenEditorOptions = {},
+  /**
+   * 493 №1: гард одноразовой страницы-предпросмотра (запрет по умолчанию) —
+   * единый обработчик на все запросы контекста вместо отдельной регистрации
+   * маршрута модели.
+   */
+  previewGuard?: PreviewWriteGuard,
 ): Promise<EditorHandle> {
   // до всякой навигации: анонимный поток с аккаунтной сессией запрещён (инцидент 2026-11-15)
   assertProjectSession(session, opts);
@@ -345,45 +451,31 @@ export async function openEditorInContext(
     // пришёл вызов (render_plan, wall-мутации, каталог, undo/redo, import,
     // повторный open, save), страницу не получает ничто, кроме проверенной модели.
     // Ревью 383 №33: route на КОНТЕКСТЕ (page.route не видит service worker).
+    // 493 №1: в одноразовой странице-предпросмотре (previewGuard) и allowlist, и
+    // загрузка модели — ОДИН обработчик на все запросы: отдельной регистрацией
+    // маршрута модели его обойти нельзя, порядок регистрации не важен.
     let unsafeModelError: unknown = null;
     let modelResponseDone: () => void = () => {};
     const modelResponseSeen = new Promise<void>((resolve) => {
       modelResponseDone = resolve;
     });
-    await context.route(PLANNER_MODEL_URL_RE, async (route) => {
-      try {
+    const modelDeps = {
+      setUnsafe: (e: unknown) => { unsafeModelError = e; },
+      modelDone: () => modelResponseDone(),
+    };
+    if (previewGuard) {
+      await installPreviewGuard(context, previewGuard, modelDeps);
+    } else {
+      await context.route(PLANNER_MODEL_URL_RE, async (route) => {
+        // общая страница редактора сама сохраняет проект (POST) — ограничение
+        // только на ответ модели; не-GET идёт мимо перехватчика
         if (route.request().method() !== "GET") {
           await route.continue();
           return;
         }
-        const response = await route.fetch();
-        const rawBody = await response.text();
-        // ревью 383 №32б: reload:101 (истекшая сессия) — SESSION_EXPIRED до
-        // разбора модели, а не INVALID_ARGUMENT «нет строки data»
-        let parsed: unknown;
-        try { parsed = JSON.parse(rawBody); } catch { parsed = null; }
-        if (isReloadResponse(parsed)) {
-          throw new McpError("SESSION_EXPIRED", "сессия истекла (reload:101) при загрузке модели редактором", {
-            hint: "выполните npm run login",
-          });
-        }
-        assertPlannerModelResponse(rawBody);
-        await route.fulfill({ response });
-      } catch (e) {
-        // fail-closed: любая ошибка проверки (опасные строки, нестандартный
-        // ответ, сбой сети) — abort и отказ, страница модель не получает;
-        // текст ошибки без тела ответа сервера
-        unsafeModelError = e instanceof McpError
-          ? e
-          : new McpError(
-              "INVALID_ARGUMENT",
-              `не удалось проверить ответ сервера с моделью проекта (${e instanceof Error ? e.message : String(e)}) — передача модели в Chromium отменена (fail-closed, ревью 380 №21)`,
-            );
-        await route.abort().catch(() => {});
-      } finally {
-        modelResponseDone();
-      }
-    });
+        await handlePlannerModelRoute(route, modelDeps);
+      });
+    }
     await page.goto(`${BASE_URL}/planner/`, { waitUntil: "domcontentloaded", timeout: timeoutMs });
     // Дождаться проверенного ответа модели (route.fulfill) или таймаута — как раньше
     // waitForResponse с catch: без ответа restore/draw гоняются с асинхронной
@@ -741,8 +833,12 @@ export function buildHandle(
       const info = await readCompat(page);
       handle.compat = info;
       return info;
-    },    async close(): Promise<void> {
-      await context.close().catch(() => {});
+    },
+    async close(): Promise<void> {
+      // 493 №2: отказ закрытия контекста НЕ подавляется — вызывающий должен
+      // узнать, что страница не освобождена (page_closed ставится только
+      // после подтверждённого закрытия)
+      await context.close();
     },
   };
   return handle;

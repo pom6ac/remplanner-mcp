@@ -120,10 +120,22 @@ if (!water.ok || !water.payload) {
   waterBlocked = typeof p["blocked_writes"] === "number" ? (p["blocked_writes"] as number) : -1;
   console.log(`water preview: добавлено узлы=${addedNodes}, коллекторы=${addedCollectors}, трубы=${addedPipes}; удалено items=${removedItems}, pipes=${removedPipes}; перенесено=${moved}, объединено=${merged}; заблокировано записей=${waterBlocked}`);
   console.log(`water warnings: ${JSON.stringify(p["warnings"] ?? [])}`);
+  const unexplained = ((p["unexplained"] ?? []) as AnyRec[]).length;
+  const changedPipes = ((p["changed_pipes"] ?? []) as AnyRec[]).length;
+  console.log(`water diff: изменено труб=${changedPipes}, необъяснённых изменений=${unexplained}`);
   // apply НЕТ: полей двухфазного протокола в ответе быть не должно
   check((p["preview_token"] ?? null) === null && (p["mode"] ?? null) === null, "вода: в ответе нет mode/preview_token (двухфазный протокол удалён)");
   check(String(p["message"] ?? "").includes("ПРЕДЛОЖЕНИЕ"), "вода: ответ — предложение (с подсказкой инструментов воспроизведения)");
   check(waterBlocked >= 0, "вода: счётчик заблокированных записей одноразовой страницы доступен");
+  // 492 follow-up: сверять kind/closed/blocked сразу после каждого мастера, не суммой
+  const statsAfterWater = wsOf()?.lastWizardPreview() ?? null;
+  check(
+    statsAfterWater !== null && statsAfterWater.kind === "water" && statsAfterWater.page_closed === true,
+    `вода: одноразовая страница закрыта сразу после предпросмотра (${JSON.stringify(statsAfterWater ?? {})})`,
+  );
+  if (statsAfterWater !== null && waterBlocked >= 0) {
+    check(statsAfterWater.blocked_writes === waterBlocked, `вода: blocked_writes сходится (${statsAfterWater.blocked_writes})`);
+  }
 }
 
 // === 2) щиток: предпросмотр (только если в dev-объекте есть предмет-щиток) ===
@@ -146,6 +158,15 @@ if (shieldItemIds.length === 0) {
     check((p["preview_token"] ?? null) === null && (p["mode"] ?? null) === null, "щиток: в ответе нет mode/preview_token (двухфазный протокол удалён)");
     check(String(p["message"] ?? "").includes("ЧЕРНОВИК"), "щиток: в ответе граница ответственности (черновик, не замена расчёта электропроектировщика)");
     check(shieldBlocked >= 0, "щиток: счётчик заблокированных записей одноразовой страницы доступен");
+    // 492 follow-up: сверять kind/closed/blocked сразу после каждого мастера
+    const statsAfterShield = wsOf()?.lastWizardPreview() ?? null;
+    check(
+      statsAfterShield !== null && statsAfterShield.kind === "shield" && statsAfterShield.page_closed === true,
+      `щиток: одноразовая страница закрыта сразу после предпросмотра (${JSON.stringify(statsAfterShield ?? {})})`,
+    );
+    if (statsAfterShield !== null && shieldBlocked >= 0) {
+      check(statsAfterShield.blocked_writes === shieldBlocked, `щиток: blocked_writes сходится (${statsAfterShield.blocked_writes})`);
+    }
   }
 }
 
@@ -155,12 +176,8 @@ console.log("=== 3) ничего не записано, общая страни�
 // живёт в своём контексте и закрывается в finally)
 const sharedEditor = wsOf()?.editorOrNull() ?? null;
 check(sharedEditor === null, `общая страница редактора MCP не открывалась предпросмотром (editorOrNull=${sharedEditor === null ? "null" : "открыт"})`);
-const lastStats = wsOf()?.lastWizardPreview() ?? null;
-check(lastStats !== null && lastStats.page_closed === true, `одноразовая страница закрыта (finally): ${JSON.stringify(lastStats ?? {})}`);
-if (lastStats !== null && waterBlocked >= 0) {
-  const expected = waterBlocked + (shieldChecked ? Math.max(shieldBlocked, 0) : 0);
-  check(lastStats.blocked_writes === expected, `счётчик заблокированных записей предпросмотра: ${lastStats.blocked_writes} (вода ${waterBlocked}, щиток ${shieldChecked ? shieldBlocked : "—"})`);
-}
+// 492 follow-up: сумма счётчиков не сверяется (ложный FAIL при одном блоке) —
+// kind/closed/blocked_writes сверены сразу после каждого мастера выше
 // sig dev-объекта ПОСЛЕ (независимое чтение): никаких записей
 const after = await loadModel(ctx.session(), OBJECT_ID, PLAN_ID);
 const sigAfter = JSON.stringify(canon(after.model));
