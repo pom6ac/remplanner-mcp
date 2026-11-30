@@ -15,7 +15,7 @@
 //   ID проектов — только env; в логе — счётчики, типы, коды и длины id, без сырых тел.
 //   ≤2 прогонов, лог .orca-reports/tmp/491-<k>.log; authkey-счётчик пробы — 0
 //   (grep -c authkey по логу).
-//   REMPLANNER_PROBE_OBJECT_ID=7887657 REMPLANNER_PROBE_PLAN_ID=1 \
+//   REMPLANNER_PROBE_OBJECT_ID=<dev-объект, см. оркестратор> REMPLANNER_PROBE_PLAN_ID=1 \
 //   REMPLANNER_PROBE_RUN_N=1 node scripts/probes/491-wizards-preview-live.ts run
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -77,7 +77,7 @@ if (!/^[12]$/.test(runN)) {
 const OBJECT_ID = process.env["REMPLANNER_PROBE_OBJECT_ID"] ?? "";
 const PLAN_ID = process.env["REMPLANNER_PROBE_PLAN_ID"] ?? "1";
 if (!/^\d+$/.test(OBJECT_ID)) {
-  console.error("нужен REMPLANNER_PROBE_OBJECT_ID=<dev-объект, 7887657>");
+  console.error("нужен REMPLANNER_PROBE_OBJECT_ID=<dev-объект>");
   process.exit(1);
 }
 
