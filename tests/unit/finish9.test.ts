@@ -5,6 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { Model } from "../../src/model/types.ts";
@@ -21,7 +22,7 @@ import { ServerContext } from "../../src/server/context.ts";
 import { McpError } from "../../src/errors.ts";
 import { cmToMm } from "../../src/model/units.ts";
 
-const FIXTURE = new URL("../../tests/fixtures/editor-corridor-3rooms.json", import.meta.url).pathname;
+const FIXTURE = fileURLToPath(new URL("../../tests/fixtures/editor-corridor-3rooms.json", import.meta.url));
 
 function baseModel(): Model {
   return (JSON.parse(readFileSync(FIXTURE, "utf8")) as { model: Model }).model;
@@ -387,7 +388,7 @@ function payloadOf(r: unknown): { code?: string } {
 
 async function start(tariff: "free" | "pro" | null): Promise<Client> {
   const ctx = new ServerContext({
-    offlineFixture: new URL("../../tests/fixtures/anon-rect-4000x3000.json", import.meta.url).pathname,
+    offlineFixture: fileURLToPath(new URL("../../tests/fixtures/anon-rect-4000x3000.json", import.meta.url)),
     ...(tariff === null ? {} : { offlineTariff: tariff, offlineAnon: false }),
   });
   const server = buildServer(ctx);

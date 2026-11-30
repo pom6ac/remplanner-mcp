@@ -7,6 +7,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { Model } from "../../src/model/types.ts";
 import { addZoneDelimiter, removeZoneDelimiter, removeZoneFloor, zoneDelimiterList, zoneDelimiterCompare, roomsWithChangedZoneCDividers, ZONE_DELIMITER_PLANS } from "../../src/model/zone.ts";
 import { roomsSaveCompare } from "../../src/model/rooms-save.ts";
@@ -14,7 +15,7 @@ import { finishList } from "../../src/model/finish.ts";
 import { Workspace, type WorkspaceDeps, type EditorLike } from "../../src/workspace.ts";
 import type { LoadedModel } from "../../src/api.ts";
 
-const FIXTURE = new URL("../../tests/fixtures/editor-corridor-3rooms.json", import.meta.url).pathname;
+const FIXTURE = fileURLToPath(new URL("../../tests/fixtures/editor-corridor-3rooms.json", import.meta.url));
 
 type Pt = { x: number; y: number };
 type ZoneRefFixture = {

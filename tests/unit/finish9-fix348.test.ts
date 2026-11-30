@@ -16,6 +16,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { Model } from "../../src/model/types.ts";
 import { Workspace, type WorkspaceDeps, type EditorLike } from "../../src/workspace.ts";
 import { McpError } from "../../src/errors.ts";
@@ -24,7 +25,7 @@ import { setFloorFinish, setFloorOffset, setFloorAnchor, removeFloorFinish } fro
 import { setRoomName, zoneNumbersByEditorRule } from "../../src/model/room-fields.ts";
 import { moveWall } from "../../src/model/walls.ts";
 
-const CORRIDOR = new URL("../fixtures/editor-corridor-3rooms.json", import.meta.url).pathname;
+const CORRIDOR = fileURLToPath(new URL("../fixtures/editor-corridor-3rooms.json", import.meta.url));
 
 function corridorModel(): Model {
   return (JSON.parse(readFileSync(CORRIDOR, "utf8")) as { model: Model }).model;
