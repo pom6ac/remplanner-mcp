@@ -84,21 +84,21 @@ function bindingCtx(opts: {
   };
   const switchSessionObject = opts.switch === null
     ? undefined
-    : async (session: import("../../src/session.ts").SessionState, oid: string): Promise<string> => {
+    : async (session: import("../../src/session.ts").SessionState, oid: string): Promise<import("../../src/api.ts").SessionObjectSwitch> => {
         switches.push(oid);
         if (opts.switch?.setsCookies) {
-          // мутируем объект сессии, как реальный захват Set-Cookie
-          // (httpRequestRaw captureCookiesInto пишет в тот же массив)
-          const set = (name: string, value: string): void => {
-            const idx = session.cookies.findIndex((c) => c.name === name);
-            const cookie = { name, value, domain: "remplanner.ru", path: "/", expires: Math.floor(Date.now() / 1000) + 3600 };
-            if (idx >= 0) session.cookies[idx] = cookie;
-            else session.cookies.push(cookie);
-          };
-          set("object_id", oid);
-          set("object_plan_id", "42");
+          // 505 №8: переход на КОПИИ сессии — cookies черновика возвращаются
+          // результатом, живая сессия НЕ мутируется (реальный helper так и
+          // работает: captureCookiesInto пишет в черновик)
+          const cookie = (name: string, value: string) => ({ name, value, domain: "remplanner.ru", path: "/", expires: Math.floor(Date.now() / 1000) + 3600 });
+          const cookies = [
+            ...session.cookies.filter((c) => c.name !== "object_id" && c.name !== "object_plan_id"),
+            cookie("object_id", oid),
+            cookie("object_plan_id", "42"),
+          ];
+          return { cookies, planId: "42" };
         }
-        return "42";
+        return { cookies: session.cookies, planId: "" };
       };
   const ctx = new ServerContext({
     loadModel: loadModel as never,

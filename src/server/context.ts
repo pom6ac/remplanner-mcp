@@ -5,7 +5,7 @@ import { STATE_PATH, STATE_ANON_PATH, CACHE_DIR } from "../config.ts";
 import { TOOL_COORD_LIMIT_MM } from "../limits.ts";
 import { McpError, errorToPayload } from "../errors.ts";
 import { loadSession, hasLiveCookies, type SessionState } from "../session.ts";
-import { createAnonProject, loadModel, renameProject, checkStatus, fetchPlannerPage, switchSessionObject, type ClientPageInfo, type LoadedModel } from "../api.ts";
+import { createAnonProject, loadModel, renameProject, checkStatus, fetchPlannerPage, switchSessionObject, type ClientPageInfo, type LoadedModel, type SessionObjectSwitch } from "../api.ts";
 import { openEditor, openPreviewEditor, type EditorHandle } from "../editor/adapter.ts";
 import { loadCachedTools, fetchTools, extractToolsBundleName, applyToolFixes, searchTools, toToolEntry, type ToolsBundle, type ToolEntry } from "../catalog.ts";
 import { Workspace, type WorkspaceDeps, type EditorLike, type OpenProject } from "../workspace.ts";
@@ -81,10 +81,10 @@ export class ServerContext {
   private readonly plannerPageFn: (session: SessionState, objectId: string, planId?: string) => Promise<string>;
   /** Подменяемый источник моделей GET /setup/api/planner/ (тесты 471). */
   private readonly loadModelFn: (session: SessionState, objectId: string, planId: string) => Promise<LoadedModel>;
-  /** Подменяемое штатное переключение текущего объекта сессии (тесты 504). */
-  private readonly switchSessionObjectFn: (session: SessionState, objectId: string) => Promise<string>;
+  /** Подменяемое штатное переключение текущего объекта сессии (тесты 504/505 №8). */
+  private readonly switchSessionObjectFn: (session: SessionState, objectId: string) => Promise<SessionObjectSwitch>;
 
-  constructor(options: { offlineFixture?: string; deps?: Partial<WorkspaceDeps>; status?: (session: SessionState) => Promise<ClientPageInfo>; tools?: ToolsBundle; offlineTariff?: ClientPageInfo["tariff"]; offlineAnon?: boolean; plannerPage?: (session: SessionState, objectId: string, planId?: string) => Promise<string>; loadModel?: (session: SessionState, objectId: string, planId: string) => Promise<LoadedModel>; switchSessionObject?: (session: SessionState, objectId: string) => Promise<string> } = {}) {
+  constructor(options: { offlineFixture?: string; deps?: Partial<WorkspaceDeps>; status?: (session: SessionState) => Promise<ClientPageInfo>; tools?: ToolsBundle; offlineTariff?: ClientPageInfo["tariff"]; offlineAnon?: boolean; plannerPage?: (session: SessionState, objectId: string, planId?: string) => Promise<string>; loadModel?: (session: SessionState, objectId: string, planId: string) => Promise<LoadedModel>; switchSessionObject?: (session: SessionState, objectId: string) => Promise<SessionObjectSwitch> } = {}) {
     this.depsOverride = options.deps ?? null;
     this.fixturePath = options.offlineFixture ?? null;
     this.mode = options.offlineFixture ? "offline" : "anon";
@@ -112,10 +112,11 @@ export class ServerContext {
   /**
    * Штатное переключение «текущего» объекта сессии (504): переход «открыть»
    * из ЛК — ссылка /planner/oid<id>o<token>/ с захватом Set-Cookie. Единая
-   * точка с тест-инъекцией. Возвращает plan_id из cookie после перехода
-   * ("" — переключить не удалось).
+   * точка с тест-инъекцией. 505 №8: переход на КОПИИ сессии — cookies
+   * вызывающей сессии не меняются; результат (cookies + план) публикует
+   * вызывающий код вместе с проверенной моделью.
    */
-  switchSessionObject(session: SessionState, objectId: string): Promise<string> {
+  switchSessionObject(session: SessionState, objectId: string): Promise<SessionObjectSwitch> {
     return this.switchSessionObjectFn(session, objectId);
   }
 
@@ -228,9 +229,27 @@ export class ServerContext {
     };
   }
 
-  /** Открыть проект (загрузка по HTTP в каноническую модель). opts.loaded —
-   *  уже проверенный снимок (505 №4): применяется без повторного GET. */
+  /**
+   * Открыть проект (загрузка по HTTP в каноническую модель). opts.loaded —
+   * уже проверенный снимок (505 №4): применяется без повторного GET.
+   * 505 №8: смена проекта сериализуется — withOpenLock (используется
+   * project_open вокруг всего сценария «переход → проверка пары → открытие →
+   * публикация сессии») не даёт пересекающимся открытиям подменить cookies
+   * между переходом и выбором плана другой операции.
+   */
+  private openChain: Promise<unknown> = Promise.resolve();
+
+  withOpenLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.openChain.then(fn);
+    this.openChain = run.catch(() => {});
+    return run;
+  }
+
   async open(objectId: string, planId = "1", opts: { anon?: boolean; session?: SessionState; loaded?: LoadedModel } = {}): Promise<{ project: OpenProject; compact: CompactModel; warnings: string[] }> {
+    return this.openInternal(objectId, planId, opts);
+  }
+
+  private async openInternal(objectId: string, planId: string, opts: { anon?: boolean; session?: SessionState; loaded?: LoadedModel }): Promise<{ project: OpenProject; compact: CompactModel; warnings: string[] }> {
     if (this.workspaceInternal === null) {
       const base = this.deps({ session: opts.session, anon: opts.anon });
       const deps: WorkspaceDeps = { ...base, ...this.depsOverride };

@@ -133,12 +133,18 @@ test("504: cookie на чужой объект + явный валидный pla
     requested.push([oid, pid]);
     return { object_id: oid, plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: withPair(fixtureModel(), oid, pid) };
   };
+  const cookieFor = (name: string, value: string) => ({ name, value, domain: "remplanner.ru", path: "/", expires: Math.floor(Date.now() / 1000) + 3600 });
   const ctx = new ServerContext({
     plannerPage: async () => {
       throw new Error("перечень не должен читаться");
     },
     loadModel: loadModel as never,
     deps: { loadModel },
+    // 505 №8: переключение подменено (переход на копии сессии)
+    switchSessionObject: (async (_s: unknown, oid: string) => ({
+      cookies: [cookieFor("object_id", oid), cookieFor("object_plan_id", "42")],
+      planId: "42",
+    })) as never,
   });
   const open = projectTools(ctx)["project_open"]!;
   const res = JSON.parse(text(await open.handler({ object_id: "123", plan_id: "777" }))) as { project: { planId: string }; warnings: string[] };

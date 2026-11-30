@@ -5,6 +5,7 @@ import { SCENARIO_HINT, mmInt, mmPoint } from "./context.ts";
 import type { ServerContext } from "./context.ts";
 import { ok, tool, type ToolDefLike as ToolDef } from "./toolkit.ts";
 import { McpError } from "../errors.ts";
+import type { SessionState, SessionCookie } from "../session.ts";
 import { ensurePrivateDir, fsWriteCalls, inspectPath, writePrivateFile } from "../fs-safe.ts";
 import { PLANS_DIR } from "../config.ts";
 import { parsePlanListing } from "../variants.ts";
@@ -226,22 +227,33 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
       async (args) => {
         const objectId = args["object_id"] as string;
         const explicitPlanId = args["plan_id"] as string | undefined;
+        // 505 №8: смена проекта сериализуется (мьютекс на open) — пересекающиеся
+        // project_open не подменяют cookies между переходом и выбором плана
+        return ctx.withOpenLock(async () => {
         // 504: cookie сессии на другой объект — штатное переключение «текущего»
         // объекта (тот же переход, что кнопка «открыть» в ЛК): GET /client/ →
         // ссылка /planner/oid<id>o<token>/ с захватом Set-Cookie. Без него
         // страница редактора и перечень планировок открывались бы по объекту
         // из cookie (render/save падали бы EDITOR_PROJECT_MISMATCH — гарды
         // срабатывали, но пользовательский сценарий «открыть проект» был
-        // заблокирован). Только чтение: модели не меняются. Ошибка
-        // переключения — предупреждение, далее fail-closed гарды.
+        // заблокирован). Только чтение: модели не меняются.
+        // 505 №8: переход выполняется на КОПИИ сессии и ПРОВЕРЯЕТСЯ (object_id
+        // в cookies == запрошенному, иначе ошибка); cookies публикуются в живую
+        // сессию только вместе с проверенной моделью — при любой неудаче
+        // сессия не меняется. Ошибка переключения — предупреждение, далее
+        // fail-closed гарды.
         const planWarnings: string[] = [];
+        let liveSession: SessionState | null = null;
+        let pendingCookies: SessionCookie[] | null = null;
         try {
           const session = ctx.session();
+          liveSession = session;
           if (session.account === true) {
             const cookieObject = (session.cookies as { name: string; value: string }[]).find((c) => c.name === "object_id")?.value ?? "";
             if (cookieObject !== objectId) {
               try {
-                await ctx.switchSessionObject(session, objectId);
+                const switched = await ctx.switchSessionObject(session, objectId);
+                pendingCookies = switched.cookies;
               } catch (e) {
                 // ревью 505 №1: сообщение ошибки транспорта может содержать маршрут
                 // перехода (pathname с токеном сессии) — наружу идёт только код
@@ -253,11 +265,16 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         } catch {
           // офлайн-режим: сессии нет — переключение не требуется
         }
+        // 505 №8: выбор плана и проверка привязки — в контексте cookies ПОСЛЕ
+        // перехода (черновик), живая сессия ещё прежняя
+        const planSession: SessionState = pendingCookies !== null
+          ? { cookies: pendingCookies, account: liveSession?.account === true }
+          : liveSession ?? { cookies: [] };
         // 503/505 №7: планировка — явный plan_id (ЛЮБОЙ, включая «1»), иначе
         // cookie object_plan_id при совпадении object_id, иначе «1»
         // (см. ServerContext.resolvePlanId). Отсутствие аргумента и явный «1»
         // различаются: явный выбор пользователя cookie не подменяет.
-        const planId = ctx.resolvePlanId(objectId, explicitPlanId);
+        const planId = ctx.resolvePlanId(objectId, explicitPlanId, planSession);
         // 468 (P1) + 504: привязка plan_id к объекту — ДО переключения рабочего
         // пространства и ТОЛЬКО по достоверному источнику — ответу API модели
         // (GET /setup/api/planner/): он отдаёт модель ИМЕННО запрошенной пары
@@ -286,8 +303,7 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         // чтения нет, «первый GET упал — второй принёс чужую модель» исключено.
         // Ошибка чтения модели — отказ открытия (fail-closed), прежний
         // workspace не трогается (раньше открытие продолжалось со вторым GET).
-        const session = ctx.session();
-        const loaded = await ctx.loadPlanModel(session, objectId, planId);
+        const loaded = await ctx.loadPlanModel(planSession, objectId, planId);
         if (loaded.object_id !== objectId || loaded.plan_id !== planId) {
           throw new McpError(
             "NOT_FOUND",
@@ -326,11 +342,11 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
           // плана): нужно независимое подтверждение конкретной пары — план в
           // ПОЛНОМ перечне объекта из проверенного cookie-контекста
           // (cookie object_id == запрошенному объекту); иначе явный отказ.
-          const cookieObject = (session.cookies as { name: string; value: string }[]).find((c) => c.name === "object_id")?.value ?? "";
+          const cookieObject = (planSession.cookies as { name: string; value: string }[]).find((c) => c.name === "object_id")?.value ?? "";
           let confirmed = false;
           if (cookieObject === objectId) {
             try {
-              const listing = parsePlanListing(await ctx.plannerPage(session, objectId, planId));
+              const listing = parsePlanListing(await ctx.plannerPage(planSession, objectId, planId));
               confirmed = listing.complete && listing.plans.some((p) => p.plan_id === planId);
             } catch {
               confirmed = false; // перечень не прочитан — привязка не подтверждена (fail-closed)
@@ -352,8 +368,14 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
           }
         }
         const res = await ctx.open(objectId, planId, { loaded });
+        // 505 №8: публикация сессии ТОЛЬКО вместе с проверенной моделью —
+        // cookies перехода оседают в живой сессии после успешного открытия
+        if (pendingCookies !== null && liveSession !== null) {
+          liveSession.cookies = pendingCookies;
+        }
         res.warnings.push(...planWarnings);
         return ok(res);
+        });
       },
     ),
 

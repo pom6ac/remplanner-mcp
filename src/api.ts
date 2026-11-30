@@ -1,4 +1,4 @@
-import type { SessionState } from "./session.ts";
+import type { SessionState, SessionCookie } from "./session.ts";
 import { BASE_URL, HTTP_TIMEOUT_MS, USER_AGENT } from "./config.ts";
 import { cookieHeader } from "./session.ts";
 import { McpError } from "./errors.ts";
@@ -172,17 +172,37 @@ export function plannerObjectLinkFromClientHtml(html: string, objectId: string):
  * штатно: GET /client/ → ссылка редактора /planner/oid<id>o<token>/ для
  * запрошенного объекта → GET этой ссылки с захватом Set-Cookie (сервер
  * ставит object_id/object_plan_id, обновляет authkey). Только чтение:
- * модели не меняются; тело страницы редактора не читается. Возвращает
- * plan_id из cookie после переключения ("" — ссылка не найдена). Значения
- * cookies и authkey наружу не идут.
+ * модели не меняются; тело страницы редактора не читается.
+ * 505 №8: переход выполняется на КОПИИ сессии — cookies вызывающей сессии
+ * не меняются, пока результат не проверен (object_id в cookies == запрошенному);
+ * результат публикует вызывающий код вместе с проверенной моделью. Отсутствие
+ * ссылки и непроверенный переход — ошибки (раньше возвращалась пустая строка
+ * или прежний план, и вызывающий код это игнорировал).
  */
-export async function switchSessionObject(session: SessionState, objectId: string): Promise<string> {
-  const link = plannerObjectLinkFromClientHtml(await fetchClientPage(session), objectId);
-  if (link === null) return "";
-  // переход: Set-Cookie захватывается в сессию; тело страницы (≈1 МБ) не читается
-  const res = await httpRequestRaw({ path: link, session, captureCookiesInto: session });
+export type SessionObjectSwitch = {
+  /** Полный набор cookies ПОСЛЕ перехода (включая ротацию authkey). */
+  cookies: SessionCookie[];
+  /** plan_id из cookie после перехода ("" — сервер план не выставил). */
+  planId: string;
+};
+
+export async function switchSessionObject(session: SessionState, objectId: string): Promise<SessionObjectSwitch> {
+  // копия сессии: Set-Cookie перехода оседает в черновике, не в живой сессии
+  const draft: SessionState = { cookies: session.cookies.map((c) => ({ ...c })), account: session.account };
+  const link = plannerObjectLinkFromClientHtml(await fetchClientPage(draft), objectId);
+  if (link === null) {
+    throw new McpError("NOT_FOUND", "объект не найден в ЛК (ссылка «открыть» отсутствует) — сессия не переключена");
+  }
+  // переход: Set-Cookie захватывается в черновик; тело страницы (≈1 МБ) не читается
+  const res = await httpRequestRaw({ path: link, session: draft, captureCookiesInto: draft });
   await res.body?.cancel().catch(() => {});
-  return session.cookies.find((c) => c.name === "object_plan_id")?.value ?? "";
+  // проверка результата ДО публикации: сервер обязан подтвердить запрошенный объект
+  const cookieObject = draft.cookies.find((c) => c.name === "object_id")?.value ?? "";
+  if (cookieObject !== objectId) {
+    throw new McpError("SITE_ERROR", "переход «открыть» не подтвердил object_id в cookies — сессия не переключена");
+  }
+  const planId = draft.cookies.find((c) => c.name === "object_plan_id")?.value ?? "";
+  return { cookies: draft.cookies, planId };
 }
 
 // ---------- Модель проекта (A-транспорт) ----------
