@@ -17,7 +17,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { Model } from "../../src/model/types.ts";
 import {
   setCapFinish, removeCapFinish, capFinishZones, CAP_KINDS,
-  finishCompare, finishLossHint, FINISH_LOSS_REGISTRY,
+  finishCompare, finishLossHint, FINISH_LOSS_REGISTRY, finishList,
 } from "../../src/model/finish.ts";
 import { compactModel } from "../../src/model/compact.ts";
 import { sheetChecklist } from "../../src/album/checklist.ts";
@@ -79,7 +79,7 @@ test("495: эталон живого клика — запись cap_wet сов�
   assert.deepEqual(entry["area_childs"], {});
   assert.equal(typeof res.id, "string");
   assert.match(res.id, /^_cap/);
-  assert.equal(res.zoneIndex, 0);
+  assert.equal(res.zone, 1, "номер зоны — с 1 (ревью 496 №3)");
   assert.equal(res.already, false);
 });
 
@@ -124,7 +124,7 @@ test("495: отказы — неизвестный kind, thickness_mm вне д�
   assert.throws(() => setCapFinish(m, rid, "cap_wet", { thicknessMm: 0 }), (e: unknown) => e instanceof McpError && e.code === "INVALID_ARGUMENT");
   assert.throws(() => setCapFinish(m, rid, "cap_wet", { thicknessMm: 2000 }), (e: unknown) => e instanceof McpError && e.code === "INVALID_ARGUMENT");
   assert.throws(() => setCapFinish(m, rid, "cap_finish", { thicknessMm: 65 }), (e: unknown) => e instanceof McpError && (e as McpError).message.includes("cap_finish"));
-  assert.throws(() => setCapFinish(m, rid, "cap_wet", { zoneIndex: 5 }), (e: unknown) => e instanceof McpError && e.code === "INVALID_ARGUMENT");
+  assert.throws(() => setCapFinish(m, rid, "cap_wet", { zone: 5 }), (e: unknown) => e instanceof McpError && e.code === "INVALID_ARGUMENT");
   assert.throws(() => setCapFinish(m, "R99", "cap_wet"), (e: unknown) => e instanceof McpError && e.code === "NOT_FOUND");
   assert.equal(JSON.stringify(m), before, "модель не изменилась");
 });
@@ -147,7 +147,7 @@ test("495: remove — форма Cap.delete ({polygon, exist:false} без id); 
   assert.equal(((roomsOf(m2)[rid2]!["caps"] as Array<Record<string, unknown>>)).length, 1, "заглушка exist:false создана");
 });
 
-test("495: зоны — zoneIndex применяет запись к нужной зоне; чтение capFinishZones; remove по зоне", () => {
+test("495: зоны — zone (с 1) применяет запись к нужной зоне; чтение capFinishZones; remove по зоне", () => {
   const { m, rid } = etalonModel();
   const room = roomsOf(m)[rid]!;
   // зоны режутся zone_floor_cap-делителями: имитируем 2 зоны-записи caps
@@ -155,19 +155,139 @@ test("495: зоны — zoneIndex применяет запись к нужно�
     { exist: false, polygon: [{ x: 300, y: 0 }, { x: 300, y: 250 }, { x: 0, y: 250 }, { x: 0, y: 0 }] },
     { exist: false, polygon: [{ x: 150, y: 0 }, { x: 300, y: 0 }, { x: 300, y: 250 }, { x: 150, y: 250 }] },
   ];
-  setCapFinish(m, rid, "cap_wet", { zoneIndex: 1, thicknessMm: 50 });
+  setCapFinish(m, rid, "cap_wet", { zone: 2, thicknessMm: 50 });
   const zones = capFinishZones(roomsOf(m)[rid]!);
   assert.equal(zones.length, 1);
   assert.equal(zones[0]!.index, 1);
   assert.equal(zones[0]!.type, "cap_wet");
   assert.equal(zones[0]!.heightCm, 5);
-  // remove по zone 0 — живая зона 1 не трогается
-  const removed = removeCapFinish(m, rid, { zoneIndex: 0 });
+  // remove по zone 1 — живая зона 2 не трогается
+  const removed = removeCapFinish(m, rid, { zone: 1 });
   assert.equal(removed.removed, 0);
   assert.equal(capFinishZones(roomsOf(m)[rid]!).length, 1);
-  const removed1 = removeCapFinish(m, rid, { zoneIndex: 1 });
-  assert.equal(removed1.removed, 1);
+  const removed2 = removeCapFinish(m, rid, { zone: 2 });
+  assert.equal(removed2.removed, 1);
   assert.equal(capFinishZones(roomsOf(m)[rid]!).length, 0);
+  // границы диапазона: zone 0 и zone 3 (зон 2) — отказ
+  assert.throws(() => setCapFinish(m, rid, "cap_wet", { zone: 0 }), (e: unknown) => e instanceof McpError && e.code === "INVALID_ARGUMENT");
+  assert.throws(() => removeCapFinish(m, rid, { zone: 3 }), (e: unknown) => e instanceof McpError && e.code === "INVALID_ARGUMENT");
+});
+
+// ---------- ревью 496 №3: единое соглашение номеров зон (с 1) ----------
+
+const FULL_POLY = [{ x: 300, y: 0 }, { x: 300, y: 250 }, { x: 0, y: 250 }, { x: 0, y: 0 }];
+const RIGHT_HALF = [{ x: 300, y: 0 }, { x: 300, y: 250 }, { x: 150, y: 250 }, { x: 150, y: 0 }];
+const LEFT_HALF = [{ x: 150, y: 0 }, { x: 150, y: 250 }, { x: 0, y: 250 }, { x: 0, y: 0 }];
+
+/** Комната с двумя зонами-записями caps (как после zone_floor_cap). */
+function twoZoneModel(): { m: Model; rid: string } {
+  const { m, rid } = etalonModel();
+  (roomsOf(m)[rid] as Record<string, unknown>)["caps"] = [
+    { exist: false, polygon: structuredClone(FULL_POLY) },
+    { exist: false, polygon: structuredClone(RIGHT_HALF) },
+  ];
+  return { m, rid };
+}
+
+test("497 №3: сквозной — номер зоны из finish_get передаётся в floor_cap_remove без преобразования и удаляет именно эту зону; последний номер — граница", () => {
+  const { m, rid } = twoZoneModel();
+  setCapFinish(m, rid, "cap_wet", { zone: 1, thicknessMm: 80 });
+  setCapFinish(m, rid, "cap_dry", { zone: 2, thicknessMm: 50 });
+  // чтение — публичный слой finish_get (finishList): zone с 1
+  const rec = finishList(m, rid)[0] as unknown as { caps: Array<{ zone: number; kind: string; thickness_mm: number; finish: boolean }> };
+  assert.deepEqual(rec.caps, [
+    { zone: 1, kind: "cap_wet", thickness_mm: 80, finish: false },
+    { zone: 2, kind: "cap_dry", thickness_mm: 50, finish: false },
+  ]);
+  // тот же номер — в компактном model_get
+  const cm = compactModel(m, []);
+  const cmRoom = cm.rooms.find((r) => r.id === "R1")!;
+  assert.deepEqual(cmRoom.caps, rec.caps, "compact: те же номера зон, что в finish_get");
+  // номер из чтения — в remove без преобразования; удаляется именно эта зона
+  const dryZone = rec.caps.find((c) => c.kind === "cap_dry")!.zone;
+  const removed = removeCapFinish(m, rid, { zone: dryZone });
+  assert.equal(removed.removed, 1);
+  const left = finishList(m, rid)[0] as unknown as { caps: Array<{ zone: number; kind: string }> };
+  assert.deepEqual(left.caps, [{ zone: 1, kind: "cap_wet", thickness_mm: 80, finish: false }], "соседняя зона не тронута");
+  // граничный последний номер: set/remove последней зоны работают, за пределами — отказ
+  assert.equal(setCapFinish(m, rid, "cap_halfwet", { zone: 2, thicknessMm: 65 }).zone, 2, "последний номер принимается");
+  assert.equal(removeCapFinish(m, rid, { zone: 2 }).removed, 1, "последний номер снимается");
+  assert.throws(() => setCapFinish(m, rid, "cap_wet", { zone: 3 }), (e: unknown) => e instanceof McpError && e.code === "INVALID_ARGUMENT");
+  assert.throws(() => removeCapFinish(m, rid, { zone: 3 }), (e: unknown) => e instanceof McpError && e.code === "INVALID_ARGUMENT");
+  assert.throws(() => setCapFinish(m, rid, "cap_wet", { zone: 0 }), (e: unknown) => e instanceof McpError && e.code === "INVALID_ARGUMENT");
+});
+
+// ---------- ревью 496 №4: сверка стяжки с привязкой зона↔полигон ----------
+
+test("497 №4: перестановка wet/dry между зонами — проблема и в normalize, и в save (мультимножество сигнатур совпадает)", () => {
+  const { m, rid } = twoZoneModel();
+  setCapFinish(m, rid, "cap_wet", { zone: 1, thicknessMm: 80 });
+  setCapFinish(m, rid, "cap_dry", { zone: 2, thicknessMm: 50 });
+  const exp = structuredClone(roomsOf(m));
+  // перестановка материалов между зонами: полигоны на месте, типы обменяны
+  const swapped = structuredClone(roomsOf(m));
+  const caps = swapped[rid]!["caps"] as Array<Record<string, unknown>>;
+  [caps[0]!["type"], caps[1]!["type"]] = [caps[1]!["type"], caps[0]!["type"]];
+  for (const mode of ["normalize", "save"] as const) {
+    const res = finishCompare(exp, swapped, m.walls, m.walls, mode);
+    assert.ok(
+      res.problems.some((p) => p.includes("стяжка")),
+      `${mode}: перестановка wet/dry красится: ${JSON.stringify(res.problems)}`,
+    );
+  }
+});
+
+test("497 №4: save — обе стороны соответствия: снятая зона (пустой слот) и лишняя запись сервера красятся", () => {
+  const { m, rid } = etalonModel();
+  setCapFinish(m, rid, "cap_wet", { thicknessMm: 80 });
+  // серверная копия с прежней стяжкой против модели, где запись снята (последняя)
+  const gotStale = structuredClone(roomsOf(m));
+  removeCapFinish(m, rid);
+  const expEmpty = structuredClone(roomsOf(m));
+  const resStale = finishCompare(expEmpty, gotStale, m.walls, m.walls, "save");
+  assert.ok(
+    resStale.problems.some((p) => p.includes("лишняя запись стяжки")),
+    `серверная копия с прежней стяжкой красится: ${JSON.stringify(resStale.problems)}`,
+  );
+  // обратная сторона: запись снята на сервере (пустой слот) — потеря
+  const expLive = structuredClone(gotStale);
+  const gotEmpty = structuredClone(expEmpty);
+  const resLost = finishCompare(expLive, gotEmpty, m.walls, m.walls, "save");
+  assert.ok(
+    resLost.problems.some((p) => p.includes("потеряна стяжка")),
+    `пустой слот на сервере красится: ${JSON.stringify(resLost.problems)}`,
+  );
+  // идентичные модели — 0 проблем
+  assert.equal(finishCompare(expLive, structuredClone(gotStale), m.walls, m.walls, "save").problems.length, 0);
+});
+
+test("497 №4: normalize — легальное разбиение зоны на части с тем же материалом в своих областях не красится; чужой материал в области зоны — красится", () => {
+  const { m, rid } = etalonModel();
+  setCapFinish(m, rid, "cap_wet", { thicknessMm: 80 });
+  const exp = structuredClone(roomsOf(m));
+  const live = (roomsOf(m)[rid]!["caps"] as Array<Record<string, unknown>>)[0] as Record<string, unknown>;
+  // штатное зонирование: запись разрезана делителем на две части той же сигнатуры
+  const split = structuredClone(roomsOf(m));
+  (split[rid] as Record<string, unknown>)["caps"] = [
+    { ...structuredClone(live), polygon: structuredClone(RIGHT_HALF), id: "_cappart1" },
+    { ...structuredClone(live), polygon: structuredClone(LEFT_HALF), id: "_cappart2" },
+  ];
+  const resSplit = finishCompare(exp, split, m.walls, m.walls, "normalize");
+  assert.equal(
+    resSplit.problems.some((p) => p.includes("стяжка")), false,
+    `зонирование не красится: ${JSON.stringify(resSplit.problems)}`,
+  );
+  // в области зоны оказался чужой материал (часть перекрашена в cap_dry)
+  const foreign = structuredClone(roomsOf(m));
+  (foreign[rid] as Record<string, unknown>)["caps"] = [
+    { ...structuredClone(live), polygon: structuredClone(RIGHT_HALF), id: "_cappart1" },
+    { ...structuredClone(live), polygon: structuredClone(LEFT_HALF), id: "_cappart2", type: "cap_dry" },
+  ];
+  const resForeign = finishCompare(exp, foreign, m.walls, m.walls, "normalize");
+  assert.ok(
+    resForeign.problems.some((p) => p.includes("стяжка")),
+    `чужой материал в области зоны красится: ${JSON.stringify(resForeign.problems)}`,
+  );
 });
 
 // ---------- PRO-гейт и полный путь MCP ----------
@@ -216,15 +336,15 @@ test("495: полный путь на pro — floor_cap_set создаёт за�
   try {
     const rooms = parsed(await client.callTool({ name: "model_get", arguments: {} })) as { rooms: { id: string }[] };
     const room = rooms["rooms"]![0]!.id;
-    const set1 = parsed(await client.callTool({ name: "floor_cap_set", arguments: { room_id: room, kind: "cap_wet" } })) as { zone_index: number; already?: boolean };
-    assert.equal(set1["zone_index"], 0);
+    const set1 = parsed(await client.callTool({ name: "floor_cap_set", arguments: { room_id: room, kind: "cap_wet" } })) as { zone: number; already?: boolean };
+    assert.equal(set1["zone"], 1);
     // та же (единственная) зона: смена kind с толщиной — запись заменяется на месте
     const set2 = parsed(await client.callTool({ name: "floor_cap_set", arguments: { room_id: room, kind: "cap_halfwet", thickness_mm: 65 } }));
     assert.equal(set2["already"], undefined);
     // компактный model_get
     const after = parsed(await client.callTool({ name: "model_get", arguments: {} })) as { rooms: Array<{ id: string; caps?: Array<{ kind: string; thickness_mm: number; finish: boolean }> }> };
     const shown = after["rooms"]!.find((r) => r.id === room)!;
-    assert.deepEqual(shown.caps, [{ kind: "cap_halfwet", thickness_mm: 65, finish: false }]);
+    assert.deepEqual(shown.caps, [{ zone: 1, kind: "cap_halfwet", thickness_mm: 65, finish: false }]);
     // finish_get
     const fg = parsed(await client.callTool({ name: "finish_get", arguments: { room_id: room } })) as unknown;
     const rec = (fg as unknown[]).find((x) => (x as { id?: string })["id"] === room) as { caps?: Array<Record<string, unknown>> };
@@ -234,7 +354,7 @@ test("495: полный путь на pro — floor_cap_set создаёт за�
     const again = parsed(await client.callTool({ name: "floor_cap_set", arguments: { room_id: room, kind: "cap_halfwet" } })) as { already?: boolean };
     assert.equal(again["already"], true);
     const afterAgain = parsed(await client.callTool({ name: "model_get", arguments: {} })) as { rooms: Array<{ id: string; caps?: Array<{ kind: string; thickness_mm: number }> }> };
-    assert.deepEqual(afterAgain["rooms"]!.find((r) => r.id === room)!.caps, [{ kind: "cap_halfwet", thickness_mm: 65, finish: false }]);
+    assert.deepEqual(afterAgain["rooms"]!.find((r) => r.id === room)!.caps, [{ zone: 1, kind: "cap_halfwet", thickness_mm: 65, finish: false }]);
     // снятие всех зон
     const rm = parsed(await client.callTool({ name: "floor_cap_remove", arguments: { room_id: room } })) as { removed: number };
     assert.equal(rm["removed"], 1);
@@ -279,7 +399,7 @@ test("495: finishCompare — смена толщины/вида стяжки к�
   const room = roomsOf(m)[rid]!;
   const caps0 = room["caps"] as Array<Record<string, unknown>>;
   room["caps"] = [...caps0, { exist: false, polygon: caps0[0]!["polygon"] }];
-  setCapFinish(m, rid, "cap_dry", { zoneIndex: 1 });
+  setCapFinish(m, rid, "cap_dry", { zone: 2 });
   const exp2 = structuredClone(roomsOf(m));
   const got2 = structuredClone(roomsOf(m));
   const caps2 = got2[rid]!["caps"] as Array<Record<string, unknown>>;
@@ -298,7 +418,7 @@ test("495: compactModel — caps по комнатам; без записей п
   setCapFinish(m, rid, "cap_halfwet", { thicknessMm: 45 });
   const cm = compactModel(m, []);
   const room = cm.rooms.find((r) => r.id === "R1")!;
-  assert.deepEqual(room.caps, [{ kind: "cap_halfwet", thickness_mm: 45, finish: false }]);
+  assert.deepEqual(room.caps, [{ zone: 1, kind: "cap_halfwet", thickness_mm: 45, finish: false }]);
   const rows = sheetChecklist(cm).filter((r) => r.key === "floor_cap");
   assert.equal(rows.length, 1);
   assert.equal(rows[0]!.applicable, "yes");

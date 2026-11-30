@@ -351,8 +351,8 @@ room_isolation_apply / room_isolation_remove  # изоляция стен (ли�
                           #  isolation_cotton|penoplex|zips|soundline|membrane|roll, scope room/wall
 floor_cap_set / floor_cap_remove  # стяжка (лист «Стяжка», PRO; этап 495): kind=
                           #  cap_wet|cap_halfwet|cap_dry (толщина thickness_mm, умолчание 80) или
-                          #  cap_finish (нивелирующая, без толщины); zone — индекс зоны после
-                          #  зонирования zone_floor_cap; лист «Стяжка» альбома PDF включается сам,
+                          #  cap_finish (нивелирующая, без толщины); zone — номер зоны, с 1,
+                          #  как в finish_get/model_get; лист «Стяжка» альбома PDF включается сам,
                           #  когда записи есть; толщину над трубами (СП 29 п. 8.2) инструмент не
                           #  проверяет — audit_layout и скил remont-normy; снятие — floor_cap_remove
 zone_ceiling_add / zone_ceiling_remove  # линии-разделители зон потолка (PRO): концы

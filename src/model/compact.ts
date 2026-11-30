@@ -105,8 +105,10 @@ export type CompactRoom = {
     walls?: Array<{ wall: string | null; type: string; layer: number }>;
   };
   /** Стяжка комнаты (лист «Стяжка», этап 495): живые зоны (kind "" — только
-   *  нивелирующая, finish). Выводится только когда записи есть. */
-  caps?: Array<{ kind: string; thickness_mm: number; finish: boolean }>;
+   *  нивелирующая, finish). zone — номер зоны, с 1 (ревью 496 №3: то же
+   *  соглашение, что у floor_cap_set/remove и finish_get). Выводится только
+   *  когда записи есть. */
+  caps?: Array<{ zone: number; kind: string; thickness_mm: number; finish: boolean }>;
   /** Настройки развёрток комнаты (этап 389): hidden — «скрыть развёртки»,
    *  first_edge — ребро «первой» развёртки (null — авто), disabled_edges —
    *  скрытые развёртки (индексы рёбер). */
@@ -715,7 +717,7 @@ export function compactModel(model: Model, rooms?: RoomPolygon[]): CompactModel 
       ...(compactPlasters ? { plasters: compactPlasters } : {}),
       ...(compactIsolations ? { isolations: compactIsolations } : {}),
       ...(compactCaps.length > 0 ? {
-        caps: compactCaps.map((z) => ({ kind: z.type, thickness_mm: Math.round(z.heightCm * 10), finish: z.finish })),
+        caps: compactCaps.map((z) => ({ zone: z.index + 1, kind: z.type, thickness_mm: Math.round(z.heightCm * 10), finish: z.finish })),
       } : {}),
       ...(room2 ? { prs: (({ hidden, firstEdge, disabledEdges }) => ({ hidden, first_edge: firstEdge, disabled_edges: disabledEdges }))(prsStateOf(room2 as Parameters<typeof prsStateOf>[0])) } : {}),
     };
