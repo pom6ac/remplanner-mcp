@@ -345,9 +345,14 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
           /^[1-9]\d*$/.test(bodyPlanId) && bodyPlanId === planId;
         const emptyUnconfirmed =
           loaded.data_empty === true && /^[1-9]\d*$/.test(loaded.save_id);
+        // 508: отсутствующий save_id — НЕОПРЕДЕЛЁННАЯ ревизия, а не «никогда
+        // не сохранявшийся проект» (save_id=0): отсутствие поля не доказывает
+        // нулевую ревизию — требуется подтверждение пары, иначе явная ошибка
+        // неполного ответа сайта
+        const revisionUnknown = loaded.save_id === "";
         // пустая data при save_id=0 — никогда не сохранявшийся проект (468-1:
         // подпись несуществующего plan_id — save_id>0); подтверждение не требуется
-        if (emptyUnconfirmed || (!bodyConfirmed && loaded.data_empty !== true)) {
+        if (emptyUnconfirmed || revisionUnknown || (!bodyConfirmed && loaded.data_empty !== true)) {
           // 505 №5/№6: отсутствующий/нулевой id объекта или пустое тело —
           // привязка НЕ доказана echo (он повторяет запрос даже для чужого
           // плана): нужно независимое подтверждение конкретной пары — план в
@@ -357,6 +362,7 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
           // объекта при истёкшей object_id подтверждением пары не служит
           const cookieObject = effectiveCookieValue(planSession, "object_id");
           let confirmed = false;
+          let listingComplete = false;
           if (cookieObject === objectId) {
             let listing: ReturnType<typeof parsePlanListing>;
             try {
@@ -377,9 +383,28 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
                 details: { reason: "listing_incomplete", object_id: objectId, plan_id: planId },
               });
             }
+            listingComplete = true;
             confirmed = listing.plans.some((p) => p.plan_id === planId);
           }
           if (!confirmed) {
+            if (listingComplete) {
+              // полный перечень объекта прочитан, плана в нём нет — отсутствие
+              // планировки доказано (NOT_FOUND обоснован, 508 №6)
+              throw new McpError(
+                "NOT_FOUND",
+                `планировки ${planId} нет в полном перечне планировок объекта ${objectId} (save_id ${loaded.save_id}) — сайт молча отдаёт пустую модель на несуществующий plan_id; передайте существующий plan_id (variant_list / project_list)`,
+                { details: { reason: "empty_unconfirmed", object_id: objectId, plan_id: planId, save_id: loaded.save_id } },
+              );
+            }
+            if (revisionUnknown) {
+              // 508: отсутствие save_id — неопределённая ревизия (неполный
+              // ответ сайта), а не «никогда не сохранявшийся проект»
+              throw new McpError(
+                "SITE_ERROR",
+                `в ответе сайта нет save_id (ревизия не определена), а независимое подтверждение пары ${objectId}/${planId} из контекста объекта недоступно — открытие отменено`,
+                { details: { reason: "missing_save_id", object_id: objectId, plan_id: planId } },
+              );
+            }
             if (emptyUnconfirmed) {
               throw new McpError(
                 "NOT_FOUND",
