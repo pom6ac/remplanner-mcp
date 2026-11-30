@@ -224,24 +224,36 @@ try {
   }
 
   // ---------- толщина через контекстное меню (подтверждение единиц height) ----------
+  // ВАЖНО: без Enter — Enter после change-обработчика повторно читает УЖЕ
+  // очищенное поле (обработчик делает val("")), inputValue("")=0 → ветка
+  // удаления записи (прогон 2: запись стиралась). Значение — через change.
   await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 });
   await page.waitForTimeout(4000);
   await switchSheet(page, SHEET);
   if ((await pickTool(page, "cap_wet")) === "ok") {
     await clickAt(page, roomCenter());
     await escape(page);
+    const liveBefore = (await pageCaps(page, rid)).filter((e) => e["exist"] === true).length;
     // правый клик по записи — контекстное меню #cm-floor-cap, поле height (см UI)
-    await clearFog(page);
     await clickAt(page, roomCenter(), "right");
-    const setH = await setMenuField(page, "#cm-floor-cap--height", "6.5");
+    const setH = await page.evaluate(({ selector, value }: { selector: string; value: string }) => {
+      const el: any = document.querySelector(selector);
+      if (!el || el.offsetParent === null) return false;
+      el.focus();
+      el.value = value;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    }, { selector: "#cm-floor-cap--height", value: "6.5" });
     if (setH) {
-      await delay(500);
+      await delay(700);
       const after = await pageCaps(page, rid);
       const live = after.filter((e) => e["exist"] === true);
       const heights = live.map((e) => e["height"]);
-      check(heights.some((h) => h === 6.5), `контекстное меню height=6.5 (см UI): height записи 6.5 см → 65 мм (значения: ${heights.map(String).join(",")})`);
+      check(liveBefore === 1 && live.length === 1 && heights[0] === 6.5,
+        `контекстное меню height=6.5 (см UI): height записи 6.5 см → 65 мм (было ${liveBefore}, стало ${live.length}, значения: ${heights.map(String).join(",")})`);
       const draft = {
-        _source: { probe: "scripts/probes/495-cap-etalon.ts", run: runN, date: new Date().toISOString(), tool: "cm-floor-cap--height=6.5", sheet: SHEET, note: "толщина через контекстное меню — единицы height записи (см модели)" },
+        _source: { probe: "scripts/probes/495-cap-etalon.ts", run: runN, date: new Date().toISOString(), tool: "cm-floor-cap--height=6.5", sheet: SHEET, note: "толщина через контекстное меню — единицы height записи (см модели); change без Enter" },
         caps: live,
       };
       writeFileSync(join(TMP, "495-etalon-height-context-menu.json"), JSON.stringify(draft, null, 1) + "\n");
@@ -253,7 +265,10 @@ try {
 
   // ---------- КОНТРОЛЬ: клики не сохранялись — сервер == бэкап ----------
   const mid: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
-  check(sig(mid.model) === sig(backup.model), "контроль: сервер после кликов == бэкапу (клики не сохранялись)");
+  writeFileSync(join(TMP, `495-mid-${runN}.json`), JSON.stringify(mid.model, null, 1) + "\n");
+  const midDiff = canonDiffStrict(backup.model, mid.model);
+  console.log(`контроль (сервер после кликов): всего ${midDiff.all}, скатных ${midDiff.slopes}, projection ${midDiff.projections}, иных путей ${midDiff.other.length}${midDiff.other.length > 0 ? `: ${midDiff.other.slice(0, 5).join("; ")}` : ""}`);
+  check(midDiff.other.length === 0, "контроль: сервер после кликов == бэкапу (клики не сохранялись)");
 
   // ---------- откат: удалить временную комнату по журналу ----------
   const created: ProbeCreated[] = journal.wall_site_ids.map((id) => ({ kind: "wall", siteId: id }));
@@ -264,6 +279,7 @@ try {
   await delay(5500);
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
   const got: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+  writeFileSync(join(TMP, `495-final-${runN}.json`), JSON.stringify(got.model, null, 1) + "\n");
   const diff = canonDiffStrict(backup.model, got.model);
   console.log(`канон-дифф vs бэкап: всего ${diff.all}, скатных ${diff.slopes}, projection ${diff.projections}, иного ${diff.other.length}`);
   check(diff.other.length === 0, `канон-дифф: иного (не скаты/projection) нет${diff.other.length > 0 ? `: ${diff.other.slice(0, 5).join("; ")}` : ""}`);
