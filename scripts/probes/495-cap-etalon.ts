@@ -101,6 +101,20 @@ const roomCenter = (): P => ({ x: (ROOM_ORIGIN.x + ROOM_W / 2) / 10, y: (ROOM_OR
 
 let roGuard: Awaited<ReturnType<typeof readonlyGuard>> | null = null;
 let finalChanged = false;
+// фаза check (без записей): дамп модели dev-объекта и канон-дифф vs бэкап
+if (process.argv[2] === "check") {
+  const ids = probeWriteEnv();
+  const backupPath = backupPathOf(ids.objectId);
+  if (!existsSync(backupPath)) { console.error("нет бэкапа — check невозможен"); process.exit(1); }
+  const backup = JSON.parse(readFileSync(backupPath, "utf8")) as LoadedModel;
+  const got: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+  writeFileSync(join(TMP, `495-check-${Date.now()}.json`), JSON.stringify(got.model, null, 1) + "\n");
+  const diff = canonDiffStrict(backup.model, got.model);
+  console.log(`канон-дифф vs бэкап: всего ${diff.all}, скатных ${diff.slopes}, projection ${diff.projections}, иных путей ${diff.other.length}`);
+  for (const p of diff.other) console.log(`OTHER: ${p}`);
+  await closeBrowser().catch(() => {});
+  process.exit(diff.other.length === 0 && diff.slopes <= 16 ? 0 : 1);
+}
 try {
   const ids = probeWriteEnv();
   await assertTargetPair(ctx.session(), ids.objectId, ids.planId);
