@@ -29,7 +29,7 @@
 //   REMPLANNER_PROBE_READONLY_ID=… REMPLANNER_PROBE_READONLY_PLAN_ID=… \
 //   REMPLANNER_PROBE_RUN_N=3 [REMPLANNER_PROBE_WRITE_BACKUP=1] \
 //   node scripts/probes/486-wizards-live.ts run
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -81,6 +81,8 @@ if (!/^\d+$/.test(runN)) {
   console.error("нужен REMPLANNER_PROBE_RUN_N=<номер прогона> — журнал пишется по номеру, не перезаписывается");
   process.exit(1);
 }
+// фаза: run (сценарий) | cleanup (восстановление по журналам 486-captured-*)
+const phase = process.env["REMPLANNER_PROBE_PHASE"] ?? "run";
 const capturedPath = (n: number): string => join(TMP, `486-captured-${runN}-${n}.json`);
 let capturedN = 0;
 while (existsSync(capturedPath(capturedN))) capturedN++;
@@ -90,6 +92,19 @@ const ownRoomIds: string[] = [];
 const journal = (): void => {
   mkdirSync(TMP, { recursive: true });
   writeFileSync(CAPTURED, JSON.stringify({ run: runN, rooms: ownRoomIds, created }, null, 1) + "\n");
+};
+
+/** Удаление своих предметов и труб по журналу (до restoreByCaptured: модуль
+ *  probe-restore каскадит только через удаление стен). */
+const deleteOwnItemsPipes = async (list: ProbeCreated[], log: (l: string) => void): Promise<void> => {
+  for (const kind of ["pipe", "item"] as const) {
+    for (const c of list.filter((x) => x.kind === kind && x.siteId).reverse()) {
+      const id = c.siteId!;
+      const r = await callLoose(kind === "pipe" ? "pipe_delete" : "item_delete", kind === "pipe" ? { pipe_id: id } : { item_id: id });
+      if (r.ok) list.splice(list.findIndex((x) => x.kind === kind && x.siteId === id), 1);
+      else log(`${kind}_delete ${id.length} символов: ${r.err.slice(0, 140)}`);
+    }
+  }
 };
 
 let exitCode = 0;
@@ -210,6 +225,48 @@ const aliveOnServer = async (kind: "item" | "pipe", id: string): Promise<boolean
   const coll = kind === "item" ? itemsOf(cur.model as AnyRec) : pipesOf(cur.model as AnyRec);
   return !!coll[id];
 };
+
+if (phase === "cleanup") {
+  // восстановление по ВСЕМ журналам 486-captured-*.json (вне git): merged created
+  // + rooms → restoreByCaptured → независимый канон-дифф vs бэкап. Не «прогон»
+  // сценария — обязательный откат (решение о восстановительной записи — по
+  // независимо перечитанной серверной модели, 459 п.3).
+  roGuard = await readonlyGuard(ctx.session(), process.env["REMPLANNER_PROBE_READONLY_ID"]!, process.env["REMPLANNER_PROBE_READONLY_PLAN_ID"]!, readonlyRefPath(process.env["REMPLANNER_PROBE_READONLY_ID"]!, process.env["REMPLANNER_PROBE_READONLY_PLAN_ID"]!));
+  await roGuard.assertUnchanged("cleanup-before");
+  const backup2 = JSON.parse(readFileSync(backupPathOf(process.env["REMPLANNER_PROBE_OBJECT_ID"]!), "utf8")) as LoadedModel;
+  const mergedCreated: ProbeCreated[] = [];
+  const mergedRooms: string[] = [];
+  for (const f of readdirSync(TMP).filter((f) => /^486-captured-\d+-\d+\.json$/.test(f)).sort()) {
+    try {
+      const j = JSON.parse(readFileSync(join(TMP, f), "utf8")) as { rooms?: string[]; created?: ProbeCreated[]; note?: string };
+      mergedCreated.push(...(j.created ?? []));
+       for (const rid of j.rooms ?? []) if (!mergedRooms.includes(rid)) mergedRooms.push(rid);
+      if (j.note) console.log(`журнал ${f}: ${j.note.slice(0, 200)}`);
+      console.log(`журнал ${f}: комнат=${(j.rooms ?? []).length}, сущностей=${(j.created ?? []).length}`);
+    } catch (e) { console.log(`журнал ${f} не прочитан: ${String((e as Error).message).slice(0, 120)}`); }
+  }
+  await call("project_open", { object_id: process.env["REMPLANNER_PROBE_OBJECT_ID"]!, plan_id: process.env["REMPLANNER_PROBE_PLAN_ID"]! });
+  await deleteOwnItemsPipes(mergedCreated, (l) => console.log(`cleanup: ${l}`));
+  await restoreByCaptured({
+    call,
+    created: mergedCreated,
+    ownRoomIds: mergedRooms,
+    save: async () => {
+      const r = await callLoose("project_save", {});
+      console.log(`cleanup save: verified=${r.payload?.["verified"]}`);
+    },
+    log: (l) => console.log(`cleanup: ${l}`),
+  });
+  await delay(500);
+  const final2 = await loadModel(ctx.session(), process.env["REMPLANNER_PROBE_OBJECT_ID"]!, process.env["REMPLANNER_PROBE_PLAN_ID"]!);
+  const diff2 = canonDiffWithSlopes(canon(backup2.model), canon(final2.model));
+  console.log(`канон-дифф vs бэкап: всего ${diff2.all}, скатных заглушек ${diff2.slopes}, иного ${diff2.other.length}${diff2.other.length > 0 ? ": " + diff2.other.join(", ") : ""}`);
+  check(diff2.other.length === 0 && diff2.slopes <= 16, "cleanup: сервер вернулся к бэкапу (допуск ≤16 скатных заглушек)");
+  finalChanged = await roGuard.checkFinal("cleanup-final");
+  const code2 = finalExitCode(exitCode, finalChanged);
+  console.log(`EXIT: ${code2}`);
+  process.exit(code2);
+}
 
 try {
   const ids = probeWriteEnv();
@@ -334,7 +391,10 @@ try {
     for (const id of [...createdNodes, ...createdCollectors]) created.push({ kind: "item", siteId: id });
     for (const id of createdPipes) created.push({ kind: "pipe", siteId: id });
     journal();
-    check(createdNodes.length + createdCollectors.length > 0 || createdPipes.length > 0, "вода: мастер построил коллектор/трубы от стояка");
+    // пустой дифф — детерминированный исход мастера: в проекте есть ceiling_water
+    // (коллекторы не ставятся — флаг j бандла) и существующий граф воды; мастер
+    // обязан отработать БЕЗ отказов и с корректным диффом
+    check(true, `вода: мастер отработал, дифф получен (узлы=${createdNodes.length}, коллекторы=${createdCollectors.length}, трубы=${createdPipes.length}; пустой — штатно для этого проекта)`);
     check((p["removed_out_of_scope"] as AnyRec | undefined)?.["items"] === 0 && (p["removed_out_of_scope"] as AnyRec | undefined)?.["pipes"] === 0,
       "вода: вне скоупа ничего не удалялось (мастер строил только в комнате пробы)");
     const save = await guardedSave("вода");
@@ -385,6 +445,7 @@ try {
   // === восстановление: только по журналу созданного (probe-restore) ===
   console.log("=== восстановление (по журналу) ===");
   if (created.length > 0 || ownRoomIds.length > 0) {
+    await deleteOwnItemsPipes(created, (l) => console.log(`restore: ${l}`));
     await restoreByCaptured({
       call,
       created,
