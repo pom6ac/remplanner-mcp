@@ -9,6 +9,7 @@ import type { NormalizeResult, EditorSaveResult, RenderOptions, CompatInfo, Edit
 import type { Model, Point } from "./model/types.ts";
 import { MODEL_ENTITY_COLLECTIONS, PUBLIC_COLLECTION_KEYS } from "./model/collections.ts";
 import { modelCounts, modelIsContentEmpty, modelHash, toModel, type ModelCounts } from "./model/canonical.ts";
+import { compactModel } from "./model/compact.ts";
 import { assertModelSafeForEditor, findUnsafeEditorStrings, type UnsafeStringHit } from "./model/strings.ts";
 import { runSave, type SaveHost, type SaveOutcome } from "./save/orchestration.ts";
 import { isPageDirty } from "./export.ts";
@@ -391,6 +392,12 @@ export class Workspace {
     // project_open предупреждает (warnings у OpenProjectResult в context.open).
     const unsafeStrings = findUnsafeEditorStrings(parsed);
     const openedEmpty = modelIsContentEmpty(parsed);
+    // 508 F1: все потенциально падающие вычисления ОТВЕТА — до точки применения.
+    // compactModel обращается к координатам стен (p1/p2): модель B с неполной
+    // стеной падала ПОСЛЕ смены modelInternal — прежняя рабочая копия A с
+    // несохранёнными правками уничтожалась, а клиент получал ошибку. Компактная
+    // модель, построенная здесь, доказывает вычислимость ответа до применения.
+    compactModel(parsed);
     // --- единственная точка применения проверенного снимка (505 №4) ---
     this.modelInternal = parsed;
     this.openedEmpty = openedEmpty;
