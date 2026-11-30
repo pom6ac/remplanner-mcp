@@ -4863,6 +4863,49 @@
    }
   },
   {
+   "name": "shield_auto_build_preview",
+   "description": "Предпросмотр «Построить автоматически» электрощитка (мастер редактора на листе «Электрощиток»). ТОЛЬКО ПРЕДПРОСМОТР: ничего не применяет и не сохраняет; применение мастера удалено (этап 491). PRO-инструмент (старшие тарифы): на тарифе без PRO он недоступен (тарифный гейт). Мастер $ShieldBuilder.build исполняется в ОТДЕЛЬНОЙ одноразовой странице редактора на модели-копии: рабочая модель, общая страница редактора и сайт НЕ меняются; запросы-записи из одноразовой страницы блокируются (blocked_writes). Ответ — ПРЕДЛОЖЕНИЕ: состав модулей по группам (типам), сколько модулей мастер добавил бы и стёр бы (will_delete — что мастер стёр бы в текущей записи) и подсказка, какими существующими инструментами MCP это воспроизвести (shield_rail_add, shield_module_add, shield_bus_add, shield_wire_add, shield_collector_add). shield_id — id записи щитка (model.shields) или id предмета-щитка (items); цель — уникальная пара (ключ записи + id предмета): неоднозначность/коллизия — отказ SHIELD_AMBIGUOUS до мастера. Настройки диалога задаются явно: voltage/socket/counter (служебные модули, по умолчанию включены), type_build: uzo|diff (по умолчанию uzo), phase (по умолчанию 1 — единственная фаза, FAQ). ЧЕРНОВИК, НЕ ЗАМЕНА РАСЧЁТА ЭЛЕКТРОПРОЕКТИРОВЩИКА: подбор автоматов/УЗО мастером нужно проверить по реальной нагрузке и нормам (скил remont-normy). ",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "shield_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "id записи щитка (model.shields) или id предмета-щитка (items)"
+     },
+     "voltage": {
+      "description": "модуль контроля напряжения (по умолчанию как в диалоге редактора — включён)",
+      "type": "boolean"
+     },
+     "socket": {
+      "description": "модуль розетки щитка (по умолчанию как в диалоге редактора — включён)",
+      "type": "boolean"
+     },
+     "counter": {
+      "description": "модуль счётчика (по умолчанию как в диалоге редактора — включён)",
+      "type": "boolean"
+     },
+     "type_build": {
+      "description": "построение с УЗО по группам (uzo, по умолчанию) или дифавтоматами (diff)",
+      "type": "string",
+      "enum": [
+       "uzo",
+       "diff"
+      ]
+     },
+     "phase": {
+      "description": "фаза: 1 (по умолчанию, FAQ — только однофазная схема)",
+      "type": "string",
+      "maxLength": 8
+     }
+    },
+    "required": [
+     "shield_id"
+    ],
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
    "name": "shield_bus_add",
    "description": "Добавить шину (нулевую шину-бар, инструмент shield_busbar в редакторе) над или под щитком (PRO). position — T (над) | B (под); align — привязка по горизонтали: L (левый край, distance 0), C (центр, по умолчанию), R (правый край). Гнёзд по умолчанию 6 (ShieldDimensions.bus.default_sockets), sockets — 4..25. connection шины пуст, тип запомнится первым проводом (shield_wire_add на {bus, port}); к шине с connection можно ставить только провод того же типа — как в редакторе. После добавления вызывайте model_validate и project_save.",
    "inputSchema": {
@@ -6962,6 +7005,24 @@
     "required": [
      "warm_wall_id"
     ],
+    "$schema": "http://json-schema.org/draft-07/schema#"
+   }
+  },
+  {
+   "name": "water_auto_build_preview",
+   "description": "Предпросмотр «Построить узлы и трубы воды автоматически» (мастера редактора «Построить узлы»/«Построить трубы»). ТОЛЬКО ПРЕДПРОСМОТР — ничего не применяет и не сохраняет. PRO-инструмент: на тарифе без PRO он недоступен (тарифный гейт). Мастер build_santeh_nodes/build_santeh_pipes исполняется в ОТДЕЛЬНОЙ одноразовой странице редактора на модели-копии: рабочая модель, общая страница редактора и сайт НЕ меняются; запросы-записи из одноразовой страницы блокируются (blocked_writes). Ответ — ПРЕДЛОЖЕНИЕ по всему проекту, без фильтров: что мастер добавил бы (added_nodes/added_collectors/added_pipes), удалил бы (removed_items/removed_pipes), перенёс бы (moved_nodes), объединил бы (merged_nodes) — и подсказка, какими существующими инструментами MCP это воспроизвести (item_add, pipe_add, item_update, item_delete, pipe_delete). Мастер расставляет точки воды (водорозетки) от установленной сантехники и строит трубы water_pipe/water_hot_pipe/drainage_pipe и коллекторы waterspot_collector от стояков (water, water_column_*, drainage_column, ceiling_water). nodes: false — только трубы; pipes: false — только узлы (по умолчанию оба). warnings — ключи предупреждений мастера (auto_build_*_no_pillars и т.п.). Применение результата — вручную/точечными инструментами MCP либо в редакторе.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "nodes": {
+      "description": "строить узлы/водорозетки от сантехники (по умолчанию true)",
+      "type": "boolean"
+     },
+     "pipes": {
+      "description": "строить трубы и коллекторы от стояков (по умолчанию true)",
+      "type": "boolean"
+     }
+    },
     "$schema": "http://json-schema.org/draft-07/schema#"
    }
   },

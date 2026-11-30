@@ -12,6 +12,20 @@ import { modelCounts, modelIsContentEmpty, modelHash, toModel, type ModelCounts 
 import { assertModelSafeForEditor, findUnsafeEditorStrings, type UnsafeStringHit } from "./model/strings.ts";
 import { runSave, type SaveHost, type SaveOutcome } from "./save/orchestration.ts";
 import { isPageDirty } from "./export.ts";
+// Этап 491: мастера автопостроения (вода, щиток) — ТОЛЬКО ПРЕДПРОСМОТР:
+// чистые функции (дифф, структура щитка) и типы результатов. Применения нет:
+// одноразовая страница-предпросмотр закрывается в finally, ответ — предложение.
+import {
+  SHIELD_DIALOG_DEFAULTS,
+  resolveShieldPair,
+  shieldContent,
+  shieldContentSummary,
+  shieldIsEmpty,
+  shieldModuleIds,
+  waterDiff,
+  type ShieldAutoBuildResult,
+  type WaterAutoBuildResult,
+} from "./wizards.ts";
 
 // Канонические помощники переехали в src/model/canonical.ts, тип SaveOutcome —
 // в src/save/orchestration.ts (C2); реэкспорт — чтобы импорты из workspace.ts
@@ -107,6 +121,13 @@ export type EditorLike = {
   renderPng(options?: RenderOptions): Promise<Buffer>;
   /** Раскладка развёрток комнаты (этап 406); у старых моков может отсутствовать. */
   prsLayout?(model: Record<string, unknown>, roomId: string): Promise<PrsLayoutRaw>;
+  /** Мастер воды (этап 486); у старых моков отсутствует. */
+  waterAutoBuild?(opts: { nodes: boolean; pipes: boolean }): Promise<import("./editor/adapter.ts").WaterAutoBuildRaw>;
+  /** Мастер щитка (этап 486); у старых моков отсутствует. */
+  shieldAutoBuild?(opts: import("./editor/adapter.ts").ShieldAutoBuildOpts): Promise<import("./editor/adapter.ts").ShieldAutoBuildRaw>;
+  /** Счётчик заблокированных запросов-записей (одноразовая страница-предпросмотр,
+   *  491); у обычной страницы редактора отсутствует. */
+  blockedWrites?(): number;
   compatInfo(): Promise<CompatInfo>;
   close(): Promise<void>;
 };
@@ -116,6 +137,14 @@ export type WorkspaceDeps = {
   session: SessionState;
   loadModel(session: SessionState, objectId: string, planId: string): Promise<LoadedModel>;
   openEditor(session: SessionState, objectId: string, planId: string, options?: { anonymous?: boolean }): Promise<EditorLike>;
+  /**
+   * Одноразовая страница-предпросмотр мастеров (этап 491): отдельный контекст того же
+   * браузера с той же сессией, запросы из него ограничены гардом (запрет по умолчанию);
+   * закрытие страницы — обязанность вызывающего (finally), общая страница редактора
+   * MCP (openEditor) предпросмотром не используется и не меняется. Опциональна:
+   * старые моки/среды без поддержки отвечают отказом в wizardPreviewPage.
+   */
+  openPreviewEditor?(session: SessionState, objectId: string, planId: string, options?: { anonymous?: boolean }): Promise<EditorLike>;
 };
 
 export type OpenProject = {
@@ -212,10 +241,19 @@ export class Workspace {
    *  а не от базы, где правки ещё не сохранены. Сырые правки модели мимо
    *  инструментов сюда не попадают. */
   private roomFieldEdited = new Set<string>();
+  /** Статистика последнего предпросмотра мастера (491): одноразовая страница,
+   *  гад записи, закрытие в finally. Пробы читают через lastWizardPreview(). */
+  private wizardPreviewStats: { kind: "water" | "shield"; blocked_writes: number; page_closed: boolean } | null = null;
 
   /** Отметить комнату с правкой пользовательских полей (этап 347). */
   markRoomFieldEdited(roomId: string): void {
     this.roomFieldEdited.add(roomId);
+  }
+
+  /** Статистика последнего предпросмотра мастера (491) — для проб и тестов:
+   *  сколько запросов-записей одноразовой страницы заблокировано, закрыта ли она. */
+  lastWizardPreview(): { kind: "water" | "shield"; blocked_writes: number; page_closed: boolean } | null {
+    return this.wizardPreviewStats;
   }
 
   /**
@@ -974,6 +1012,16 @@ export class Workspace {
    */
   async prepareEditor(opts: { suppressCookiePlan?: boolean } = {}): Promise<{ editor: EditorLike; seen: Record<string, number> }> {
     const editor = await this.ensureEditor();
+    return this.syncModelIntoEditor(editor, opts);
+  }
+
+  /**
+   * Синхронизация МОДЕЛИ-КОПИИ в указанную страницу редактора (этап 491): та же
+   * сверка счётчиков и осей стен, что в prepareEditor, но без ensureEditor —
+   * используется и общей страницей (prepareEditor), и одноразовой страницей-
+   * предпросмотром мастеров (waterAutoBuild/shieldAutoBuild).
+   */
+  private async syncModelIntoEditor(editor: EditorLike, opts: { suppressCookiePlan?: boolean } = {}): Promise<{ editor: EditorLike; seen: Record<string, number> }> {
     const expected = modelCounts(this.modelInternal!);
     const prepared = structuredClone(this.modelInternal!);
     prepareForRestore(prepared);
@@ -1089,6 +1137,317 @@ export class Workspace {
         message: "раскладка развёрток создана редактором; теперь доступен prs_set; на сайт — project_save",
       };
     });
+  }
+
+  /**
+   * Сверка копии страницы с рабочей моделью (этап 488; ревью 487 №5): оси стен,
+   * комнаты; каждая коллекция реестра ВНЕ допустимых для мастера — по набору id
+   * (потеря/появление чужой сущности — отказ: пропажа соседнего щитка, предмета,
+   * проёма и т.д. раньше проходила проверку). deep — коллекции, сверяемые по
+   * содержимому записей, а не только по id (щитки для воды).
+   */
+  private assertWizardCopy(
+    base: Model,
+    wizardCopy: Record<string, unknown>,
+    allowed: ReadonlySet<string>,
+    deep: ReadonlySet<string>,
+    what: string,
+  ): void {
+    const baseWalls = wallAxisSegments(base.walls);
+    const nextWalls = wallAxisSegments((wizardCopy["walls"] ?? {}) as never);
+    const mismatch: string[] = [];
+    if (!wallAxisSetsEqual(nextWalls, baseWalls)) {
+      mismatch.push(`стены: осевые отрезки ${baseWalls.length} → ${nextWalls.length}`);
+    }
+    const idSet = (v: unknown): Set<string> => new Set(Object.keys((v ?? {}) as object));
+    for (const coll of MODEL_ENTITY_COLLECTIONS) {
+      if (allowed.has(coll)) continue;
+      const a = idSet((base as unknown as Record<string, unknown>)[coll]);
+      const b = idSet(wizardCopy[coll]);
+      for (const id of a) if (!b.has(id)) mismatch.push(`${coll}: потерян ${id}`);
+      for (const id of b) if (!a.has(id)) mismatch.push(`${coll}: новый ${id}`);
+      if (deep.has(coll)) {
+        const ra = ((base as unknown as Record<string, unknown>)[coll] ?? {}) as Record<string, unknown>;
+        const rb = (wizardCopy[coll] ?? {}) as Record<string, unknown>;
+        for (const id of a) {
+          if (!b.has(id)) continue;
+          if (JSON.stringify(ra[id]) !== JSON.stringify(rb[id])) mismatch.push(`${coll}: изменён ${id}`);
+        }
+      }
+    }
+    const baseRooms = ((base as unknown as Record<string, unknown>)["rooms2"] ?? (base as unknown as Record<string, unknown>)["rooms1"]) as Record<string, unknown> | undefined;
+    const nextRooms = (wizardCopy["rooms2"] ?? wizardCopy["rooms1"]) as Record<string, unknown> | undefined;
+    if (Object.keys(baseRooms ?? {}).length !== Object.keys(nextRooms ?? {}).length) {
+      mismatch.push(`комнаты: ${Object.keys(baseRooms ?? {}).length} → ${Object.keys(nextRooms ?? {}).length}`);
+    }
+    if (mismatch.length > 0) {
+      throw new McpError("INTERNAL", `${what}: модель страницы расходится с рабочей копией (${mismatch.join("; ")}) — результат мастера не принят`, {
+        hint: "повторите операцию; при повторении сверьте модель (model_get) и не сохраняйте проект",
+      });
+    }
+  }
+
+  /**
+   * Одноразовая страница-предпросмотр мастера (этап 491, решение координатора
+   * по ревью 490): мастера автопостроения выполняются в ОТДЕЛЬНОЙ странице
+   * (новый контекст того же браузера с той же сессией, модель-копия), которая
+   * закрывается в finally; общая страница редактора MCP (ensureEditor) не
+   * используется и не меняется. Сетевая граница одноразовой страницы — запрет
+   * по умолчанию (493 №1): всё, что не в точном allowlist (страница, статика
+   * бандла, картинки каталога, GET модели), блокируется гардом контекста
+   * (abort) и считается (blocked_writes в ответе и lastWizardPreview()).
+   * Вызывающий код обязан закрыть страницу в finally; page_closed=true —
+   * только после подтверждённого закрытия (493 №2).
+   */
+  private async wizardPreviewPage(kind: "water" | "shield"): Promise<{ editor: EditorLike; close(): Promise<void> }> {
+    if (!this.project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
+    const p = this.project;
+    if (this.offline) {
+      throw new McpError("INVALID_ARGUMENT", "мастера автопостроения выполняет редактор — в офлайн-режиме они недоступны");
+    }
+    if (typeof this.deps.openPreviewEditor !== "function") {
+      throw new McpError("EDITOR_INCOMPATIBLE", "среда не поддерживает одноразовую страницу-предпросмотр мастеров");
+    }
+    const editor = await this.deps.openPreviewEditor(this.deps.session, p.objectId, p.planId, { anonymous: p.anon });
+    const stats: NonNullable<Workspace["wizardPreviewStats"]> = { kind, blocked_writes: 0, page_closed: false };
+    return {
+      editor,
+      close: async () => {
+        stats.blocked_writes = editor.blockedWrites?.() ?? stats.blocked_writes;
+        // 493 №2: отказ закрытия НЕ подавляется — пробрасывается вызывающему
+        // (в finally), page_closed=true ставится только после подтверждённого
+        // освобождения страницы
+        await editor.close();
+        stats.page_closed = true;
+        this.wizardPreviewStats = stats;
+      },
+    };
+  }
+
+  /** Результат мастера воды — ПРЕДЛОЖЕНИЕ (491): полный дифф по всему проекту
+   *  без фильтров и подсказка, какими инструментами MCP это воспроизвести.
+   *  493 №3: изменённые трубы и прочие необъяснённые изменения — отдельными
+   *  группами; «изменений нет» — только при полном отсутствии отличий. */
+  private waterProposalMessage(diff: ReturnType<typeof waterDiff>): string {
+    const parts: string[] = [];
+    if (diff.added_nodes.length + diff.added_collectors.length > 0) {
+      parts.push(`добавил бы узлы/коллекторы: ${diff.added_nodes.length + diff.added_collectors.length}`);
+    }
+    if (diff.added_pipes.length > 0) parts.push(`добавил бы трубы: ${diff.added_pipes.length}`);
+    if (diff.changed_pipes.length > 0) parts.push(`изменил бы трубы: ${diff.changed_pipes.length}`);
+    if (diff.removed_items.length > 0) parts.push(`удалил бы предметы: ${diff.removed_items.length}`);
+    if (diff.removed_pipes.length > 0) parts.push(`удалил бы трубы: ${diff.removed_pipes.length}`);
+    if (diff.moved_nodes.length > 0) parts.push(`перенёс бы узлы/коллекторы: ${diff.moved_nodes.length}`);
+    if (diff.merged_nodes.length > 0) parts.push(`объединил бы узлы: ${diff.merged_nodes.length}`);
+    if (diff.unexplained.length > 0) parts.push(`необъяснённых изменений: ${diff.unexplained.length}`);
+    const total = diff.added_nodes.length + diff.added_collectors.length + diff.added_pipes.length +
+      diff.changed_pipes.length + diff.removed_items.length + diff.removed_pipes.length +
+      diff.moved_nodes.length + diff.merged_nodes.length + diff.unexplained.length;
+    // 493 №3: при наличии ЛЮБЫХ отличий «изменений нет» утверждать нельзя
+    const what = total > 0 ? (parts.length > 0 ? parts.join("; ") : "есть отличия моделей") : "изменений нет";
+    return (
+      `предпросмотр: ${what} (по всему проекту, без фильтров). Рабочая модель и сайт НЕ изменены — ` +
+      "это ПРЕДЛОЖЕНИЕ, а не применение: мастера выполнялись в отдельной одноразовой странице и ничего не записали. " +
+      "Воспроизвести точечно существующими инструментами MCP: узлы воды — item_add (имена каталога waterspot_*), " +
+      "трубы и коллекторы — pipe_add, удаления/переносы — item_delete/pipe_delete/item_update. " +
+      "Результат мастера — черновик: он не заменяет проектирование водоснабжения."
+    );
+  }
+
+  /**
+   * Мастер «Построить узлы/трубы водоснабжения» — ТОЛЬКО ПРЕДПРОСМОТР (этап 491;
+   * решение координатора по ревью 490): глобалы build_santeh_nodes/build_santeh_pipes
+   * исполняются настоящим кодом редактора в ОТДЕЛЬНОЙ одноразовой странице на
+   * модели-копии; рабочая модель и сайт НЕ меняются, общая страница редактора MCP
+   * не используется. Ответ — ПРЕДЛОЖЕНИЕ: полный дифф по всему проекту (без
+   * фильтров, честно) и подсказка по инструментам воспроизведения. Применение —
+   * вручную/точечными инструментами MCP (item_add, pipe_add, …) либо в редакторе.
+   */
+  async waterAutoBuild(args: {
+    nodes?: boolean;
+    pipes?: boolean;
+  }): Promise<WaterAutoBuildResult> {
+    if (!this.project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
+    const nodes = args.nodes ?? true;
+    const pipes = args.pipes ?? true;
+    if (!nodes && !pipes) {
+      throw new McpError("INVALID_ARGUMENT", "мастер не выбран: nodes=false и pipes=false — укажите хотя бы одного true");
+    }
+    const base = this.modelInternal!;
+    const page = await this.wizardPreviewPage("water");
+    try {
+      const editor = page.editor;
+      if (typeof editor.waterAutoBuild !== "function") {
+        throw new McpError("EDITOR_INCOMPATIBLE", "адаптер редактора не поддерживает мастера водоснабжения");
+      }
+      // модель-копия в одноразовую страницу (счётчики и оси стен — как перед экспортом)
+      await this.syncModelIntoEditor(editor);
+      if (this.modelInternal !== base) {
+        throw new McpError("INTERNAL", "рабочая модель изменилась во время подготовки страницы — повторите");
+      }
+      const raw = await editor.waterAutoBuild({ nodes, pipes });
+      if (this.modelInternal !== base) {
+        throw new McpError("INTERNAL", "рабочая модель изменилась во время работы мастера — повторите");
+      }
+      // копия страницы не сошлась с живыми словарями за отведённое время — не принимается
+      // (ревью 487 №5: выход по таймауту с несовпадением счётчиков раньше возвращал копию)
+      if (raw.poll_timeout) {
+        throw new McpError("EDITOR_COPY_UNSTABLE", "копия одноразовой страницы не сошлась с живыми словарями редактора за отведённое время — результат мастера не принимается, повторите", {
+          hint: "при повторении сверьте модель (model_get) — рабочая модель не менялась (предпросмотр)",
+        });
+      }
+      // сверка копии страницы: вне items/pipes — по id (щитки — по содержимому записей)
+      this.assertWizardCopy(base, raw.copy, new Set(["items", "pipes"]), new Set(["shields"]), "мастер водоснабжения");
+      // 493 №3: дифф — относительно модели, полученной страницей (та же
+      // предобработка prepareForRestore, что в syncModelIntoEditor): служебные
+      // поля предобработки хоста (грани стен, точки проёмов) — не изменения
+      // мастера и не «необъяснённые изменения»
+      const sentToPage = structuredClone(base);
+      prepareForRestore(sentToPage);
+      const next = toModel(structuredClone(raw.copy));
+      const diff = waterDiff(sentToPage, next);
+      // 493 №3: необъяснённые изменения — предложение помечается неполным
+      const unexplainedWarning = diff.unexplained.length > 0
+        ? ["предложение может быть неполным: мастер объясняет не все изменения модели — сверьте модель (model_get) перед воспроизведением"]
+        : [];
+      return {
+        built: { nodes, pipes },
+        ...diff,
+        blocked_writes: editor.blockedWrites?.() ?? 0,
+        warnings: [...raw.warnings, ...unexplainedWarning],
+        message: this.waterProposalMessage(diff),
+      } satisfies WaterAutoBuildResult;
+    } finally {
+      await page.close();
+    }
+  }
+
+  /**
+   * Мастер «Построить автоматически» электрощитка — ТОЛЬКО ПРЕДПРОСМОТР (этап 491;
+   * решение координатора по ревью 490): $ShieldBuilder.build() исполняется в
+   * ОТДЕЛЬНОЙ одноразовой странице на модели-копии; рабочая модель и сайт НЕ
+   * меняются, общая страница редактора MCP не используется. Ответ — ПРЕДЛОЖЕНИЕ:
+   * состав модулей по группам (типам) с пометкой «черновик» и will_delete (что
+   * мастер стёр бы в текущей записи), подсказка по shield_*-инструментам.
+   * Применение — вручную/точечными инструментами MCP (shield_rail_add,
+   * shield_module_add, shield_wire_add, …) либо в редакторе.
+   * Цель — уникальная пара (ключ записи щитка + ID предмета); страница проверяет
+   * единственность и «изменилась только целевая запись» (иначе откат страницы).
+   */
+  async shieldAutoBuild(args: {
+    shield_id: string;
+    voltage?: boolean;
+    socket?: boolean;
+    counter?: boolean;
+    type_build?: "uzo" | "diff";
+    phase?: string;
+  }): Promise<ShieldAutoBuildResult> {
+    if (!this.project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
+    // цель — уникальная пара (ключ записи + id предмета) — по рабочей модели, до редактора
+    const pair = resolveShieldPair(this.modelInternal!, args.shield_id);
+    const base = this.modelInternal!;
+    const page = await this.wizardPreviewPage("shield");
+    try {
+      const editor = page.editor;
+      if (typeof editor.shieldAutoBuild !== "function") {
+        throw new McpError("EDITOR_INCOMPATIBLE", "адаптер редактора не поддерживает мастер щитка");
+      }
+      // модель-копия в одноразовую страницу (запись щитка по умолчанию создаётся
+      // редактором при restore, как SHIELDS.restore)
+      await this.syncModelIntoEditor(editor);
+      if (this.modelInternal !== base) {
+        throw new McpError("INTERNAL", "рабочая модель изменилась во время подготовки страницы — повторите");
+      }
+      const d = SHIELD_DIALOG_DEFAULTS;
+      const raw = await editor.shieldAutoBuild({
+        shield_key: pair.shield_key,
+        shield_item_id: pair.item_id,
+        model: base as unknown as Record<string, unknown>,
+        voltage: args.voltage ?? d.voltage,
+        socket: args.socket ?? d.socket,
+        counter: args.counter ?? d.counter,
+        phase: args.phase ?? d.phase,
+        type_build: args.type_build ?? d.type_build,
+      });
+      if (this.modelInternal !== base) {
+        throw new McpError("INTERNAL", "рабочая модель изменилась во время работы мастера — повторите");
+      }
+      if (raw.poll_timeout) {
+        throw new McpError("EDITOR_COPY_UNSTABLE", "копия одноразовой страницы не стабилизировалась после мастера щитка — результат не принимается, повторите предпросмотр");
+      }
+      // сверка копии страницы: вне shields — по набору id
+      this.assertWizardCopy(base, raw.copy, new Set(["shields"]), new Set(), "мастер щитка");
+      const copyShields = (raw.copy["shields"] ?? {}) as Record<string, Record<string, unknown>>;
+      // 493 №4: итоговые ключ и shield_id сверяются с ВЫБРАННОЙ парой — ключ из
+      // ответа страницы (raw.shield_key) не доверенный
+      const pageKey = typeof raw.shield_key === "string" ? raw.shield_key : "";
+      const key = pageKey !== "" ? pageKey : pair.shield_key;
+      if (pair.shield_key !== "" && key !== pair.shield_key) {
+        throw new McpError("SHIELD_PAIR_MISMATCH", `страница вернула ключ записи «${key || "<без ключа>"}», а выбрана пара (${pair.shield_key}, ${pair.item_id}) — результат мастера не принимается`);
+      }
+      if (!key || !copyShields[key]) {
+        throw new McpError("EDITOR_COPY_UNSTABLE", `в копии одноразовой страницы нет записи щитка ${key || "<без ключа>"} — результат мастера не принимается, повторите предпросмотр`);
+      }
+      const pageShieldId = copyShields[key]!["shield_id"];
+      if (typeof pageShieldId === "string" && pageShieldId !== "" && pageShieldId !== pair.item_id) {
+        throw new McpError("SHIELD_PAIR_MISMATCH", `запись «${key}» в копии страницы ссылается на предмет «${pageShieldId}», а выбрана пара (${pair.shield_key || "<новая запись>"}, ${pair.item_id}) — результат мастера не принимается`);
+      }
+      // двойная проверка хоста (страница уже сверила): изменилась ТОЛЬКО целевая запись
+      const baseShields = (base.shields ?? {}) as Record<string, Record<string, unknown>>;
+      for (const [k, rec] of Object.entries(copyShields)) {
+        if (k === key) continue;
+        if (JSON.stringify(rec) !== JSON.stringify(baseShields[k] ?? null)) {
+          throw new McpError("SHIELD_SIDE_EFFECT", `мастер изменил чужую запись щитка (${k}) — результат не принимается, повторите предпросмотр`);
+        }
+      }
+      for (const k of Object.keys(baseShields)) {
+        if (k !== key && !copyShields[k]) {
+          throw new McpError("SHIELD_SIDE_EFFECT", `мастер потерял чужую запись щитка (${k}) — результат не принимается, повторите предпросмотр`);
+        }
+      }
+      const record = structuredClone(copyShields[key]!) as Record<string, unknown>;
+      // устаревшая копия: запись после build не изменилась (бандл всегда перезаписывает
+      // рейки/ввод новыми id) — копия отстала, результат не принимается (ревью 487 №5)
+      if (pair.shield && JSON.stringify(record) === JSON.stringify(pair.shield)) {
+        throw new McpError("EDITOR_COPY_UNSTABLE", "запись щитка в копии страницы не изменилась после мастера — копия устарела, результат не принимается, повторите предпросмотр");
+      }
+      const blocked = editor.blockedWrites?.() ?? 0;
+      const before = pair.shield ?? null;
+      const willDelete = before !== null && !shieldIsEmpty(before) ? shieldContent(before) : null;
+      const after = shieldContent(record);
+      const idsBefore = shieldModuleIds(before);
+      const idsAfter = shieldModuleIds(record);
+      let createdModules = 0;
+      for (const id of idsAfter) if (!idsBefore.has(id)) createdModules++;
+      let removedModules = 0;
+      for (const id of idsBefore) if (!idsAfter.has(id)) removedModules++;
+      const byType = Object.entries(after.modules_by_type).map(([t, n]) => `${t}×${n}`).join(", ");
+      return {
+        shield_key: key,
+        item_id: pair.item_id,
+        will_delete: willDelete,
+        created_modules_total: createdModules,
+        removed_modules_total: removedModules,
+        modules_by_type_after: after.modules_by_type,
+        inputs: after.inputs,
+        wires: after.wires,
+        buses: after.buses,
+        collectors: after.collectors,
+        blocked_writes: blocked,
+        warnings: [],
+        message:
+          `предпросмотр: мастер собрал бы щиток ${key || pair.item_id} — создал бы модулей ${createdModules}` +
+          (willDelete ? `, стёр бы текущее содержимое: ${shieldContentSummary(willDelete)}` : "") +
+          `. Состав по группам: ${byType || "нет"}; ввод ${after.inputs}, провода ${after.wires}, шины ${after.buses}, коллекторы ${after.collectors}. ` +
+          "Рабочая модель и сайт НЕ изменены — мастера выполнялись в отдельной одноразовой странице и ничего не записали. " +
+          "Воспроизвести точечно существующими инструментами MCP: shield_rail_add (рейки), shield_module_add " +
+          "(автоматы/УЗО по типам), shield_bus_add, shield_wire_add, shield_collector_add; на сайте — редактор вручную. " +
+          "ЧЕРНОВИК, НЕ ЗАМЕНА РАСЧЁТА ЭЛЕКТРОПРОЕКТИРОВЩИКА: подбор автоматов/УЗО мастером нужно проверить по " +
+          "реальной нагрузке и нормам (скил remont-normy, граница ответственности).",
+      } satisfies ShieldAutoBuildResult;
+    } finally {
+      await page.close();
+    }
   }
 
   /** Ленивый запуск редактора (каталог, рендер, сохранение). */

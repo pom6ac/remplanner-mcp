@@ -5,7 +5,7 @@ import { TOOL_COORD_LIMIT_MM } from "../limits.ts";
 import { McpError, errorToPayload } from "../errors.ts";
 import { loadSession, hasLiveCookies, type SessionState } from "../session.ts";
 import { createAnonProject, loadModel, renameProject, checkStatus, fetchPlannerPage, type ClientPageInfo, type LoadedModel } from "../api.ts";
-import { openEditor, type EditorHandle } from "../editor/adapter.ts";
+import { openEditor, openPreviewEditor, type EditorHandle } from "../editor/adapter.ts";
 import { loadCachedTools, fetchTools, extractToolsBundleName, applyToolFixes, searchTools, toToolEntry, type ToolsBundle, type ToolEntry } from "../catalog.ts";
 import { Workspace, type WorkspaceDeps, type EditorLike, type OpenProject } from "../workspace.ts";
 import type { Model, FixtureEnvelope } from "../model/types.ts";
@@ -175,6 +175,11 @@ export class ServerContext {
           hint: "уберите REMPLANNER_OFFLINE_FIXTURE для работы с сайтом",
         });
       },
+      async openPreviewEditor(): Promise<EditorLike> {
+        throw new McpError("AUTH_REQUIRED", "офлайн-режим: редактор недоступен", {
+          hint: "уберите REMPLANNER_OFFLINE_FIXTURE для работы с сайтом",
+        });
+      },
     };
     const deps = { ...stub, ...this.depsOverride };
     const ws = new Workspace(deps, { offline: true });
@@ -202,6 +207,10 @@ export class ServerContext {
       loadModel: (s, objectId, planId) => loadModel(s, objectId, planId),
       openEditor: (s, objectId, planId, editorOpts) =>
         openEditor(s, objectId, planId, undefined, { ...editorOpts, anonymous: editorOpts?.anonymous ?? anon }) as Promise<EditorLike>,
+      // одноразовая страница-предпросмотр мастеров (491): тот же браузер, та же
+      // сессия, отдельный контекст; запись из него запрещена на уровне маршрутов
+      openPreviewEditor: (s, objectId, planId, editorOpts) =>
+        openPreviewEditor(s, objectId, planId, undefined, { ...editorOpts, anonymous: editorOpts?.anonymous ?? anon }) as Promise<EditorLike>,
     };
   }
 
@@ -218,6 +227,11 @@ export class ServerContext {
       const anon = opts.anon ?? deps.session.account !== true;
       deps.openEditor = (s, objectId, planId, editorOpts) =>
         (this.depsOverride?.openEditor ?? base.openEditor)(s, objectId, planId, { ...editorOpts, anonymous: editorOpts?.anonymous ?? anon });
+      // одноразовая страница-предпросмотр (491) — та же обёртка anonymous, что и
+      // у openEditor: анонимный проект не должен открывать предпросмотр с
+      // аккаунтными cookies ни при какой подмене deps
+      deps.openPreviewEditor = (s, objectId, planId, editorOpts) =>
+        (this.depsOverride?.openPreviewEditor ?? base.openPreviewEditor!)(s, objectId, planId, { ...editorOpts, anonymous: editorOpts?.anonymous ?? anon });
       this.workspaceInternal = new Workspace(deps);
     }
     const project = await this.workspaceInternal.open(objectId, planId, { anon: opts.anon });

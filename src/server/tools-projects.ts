@@ -172,10 +172,12 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
   // Тарифный гейт PRO (этап 328, единый реестр src/server/pro.ts): экспорт
   // чертежей PDF/PNG — PRO (coverage §3, проба 430d). Анонимный проект равен
   // бесплатному тарифу (design §4), неизвестный тариф — бесплатный.
-  const exportProGroup = PRO_TOOL_GROUPS.find((g) => g.tools.includes("project_export_pdf"));
   const proGate = async (tool: string): Promise<void> => {
-    if (!exportProGroup) throw new McpError("INTERNAL", `инструмент ${tool} отсутствует в реестре PRO (src/server/pro.ts)`);
-    await assertProToolAllowed(ctx, ctx.workspaceOrNull?.project ?? null, tool, exportProGroup.label);
+    // этап 486: группа ищется по имени инструмента (мастера автопостроения —
+    // свои группы реестра pro.ts), для экспорта поведение прежнее
+    const group = PRO_TOOL_GROUPS.find((g) => g.tools.includes(tool));
+    if (!group) throw new McpError("INTERNAL", `инструмент ${tool} отсутствует в реестре PRO (src/server/pro.ts)`);
+    await assertProToolAllowed(ctx, ctx.workspaceOrNull?.project ?? null, tool, group.label);
   };
 
   return {
@@ -465,6 +467,76 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
             path: res.path, relative_path: res.relative, bytes: res.bytes,
             sheets: res.sheets, png: res.png, suggested_filename: res.suggested_filename,
           });
+        });
+      },
+    ),
+
+    // ---------- мастера «Построить автоматически» — ТОЛЬКО ПРЕДПРОСМОТР (этап 491; PRO — реестр pro.ts) ----------
+    //
+    // Мастер исполняется настоящим кодом редактора в ОТДЕЛЬНОЙ одноразовой странице
+    // (новый контекст того же браузера с той же сессией, модель-копия; закрытие в
+    // finally), запросы-записи из неё блокируются гадом маршрутов. Рабочая модель,
+    // общая страница редактора MCP и сайт НЕ меняются. Ответ — ПРЕДЛОЖЕНИЕ (полный
+    // дифф по всему проекту, без фильтров) и подсказка по существующим инструментам
+    // MCP. Применение — вручную/точечными инструментами (item_add, pipe_add, shield_*).
+
+    water_auto_build_preview: tool(
+      "Предпросмотр «Построить узлы и трубы воды автоматически» (мастера редактора «Построить узлы»/«Построить трубы»). ТОЛЬКО ПРЕДПРОСМОТР — ничего не применяет и не сохраняет. PRO-инструмент: на тарифе без PRO он недоступен (тарифный гейт). " +
+        "Мастер build_santeh_nodes/build_santeh_pipes исполняется в ОТДЕЛЬНОЙ одноразовой странице редактора на модели-копии: рабочая модель, общая страница редактора и сайт НЕ меняются; запросы-записи из одноразовой страницы блокируются (blocked_writes). " +
+        "Ответ — ПРЕДЛОЖЕНИЕ по всему проекту, без фильтров: что мастер добавил бы (added_nodes/added_collectors/added_pipes), удалил бы (removed_items/removed_pipes), перенёс бы (moved_nodes), объединил бы (merged_nodes) — и подсказка, какими существующими инструментами MCP это воспроизвести (item_add, pipe_add, item_update, item_delete, pipe_delete). " +
+        "Мастер расставляет точки воды (водорозетки) от установленной сантехники и строит трубы water_pipe/water_hot_pipe/drainage_pipe " +
+        "и коллекторы waterspot_collector от стояков (water, water_column_*, drainage_column, ceiling_water). nodes: false — только трубы; " +
+        "pipes: false — только узлы (по умолчанию оба). " +
+        "warnings — ключи предупреждений мастера (auto_build_*_no_pillars и т.п.). Применение результата — вручную/точечными инструментами MCP либо в редакторе.",
+      {
+        nodes: z.boolean().optional().describe("строить узлы/водорозетки от сантехники (по умолчанию true)"),
+        pipes: z.boolean().optional().describe("строить трубы и коллекторы от стояков (по умолчанию true)"),
+      },
+      async (a) => {
+        const ws = ctx.workspace();
+        await proGate("water_auto_build_preview");
+        // одноразовая страница-предпросмотр изолирована от общей, но блокировка
+        // уровня обработчика сохранена (443 №2): страница, мастер и забор копии —
+        // под одним замком
+        return withExportLock(ws, async () => {
+          const res = await ws.waterAutoBuild({
+            nodes: a["nodes"] as boolean | undefined,
+            pipes: a["pipes"] as boolean | undefined,
+          });
+          return ok(res);
+        });
+      },
+    ),
+
+    shield_auto_build_preview: tool(
+      "Предпросмотр «Построить автоматически» электрощитка (мастер редактора на листе «Электрощиток»). ТОЛЬКО ПРЕДПРОСМОТР: ничего не применяет и не сохраняет; применение мастера удалено (этап 491). PRO-инструмент (старшие тарифы): на тарифе без PRO он недоступен (тарифный гейт). " +
+        "Мастер $ShieldBuilder.build исполняется в ОТДЕЛЬНОЙ одноразовой странице редактора на модели-копии: рабочая модель, общая страница редактора и сайт НЕ меняются; запросы-записи из одноразовой страницы блокируются (blocked_writes). " +
+        "Ответ — ПРЕДЛОЖЕНИЕ: состав модулей по группам (типам), сколько модулей мастер добавил бы и стёр бы (will_delete — что мастер стёр бы в текущей записи) и подсказка, какими существующими инструментами MCP это воспроизвести (shield_rail_add, shield_module_add, shield_bus_add, shield_wire_add, shield_collector_add). " +
+        "shield_id — id записи щитка (model.shields) или id предмета-щитка (items); цель — уникальная пара (ключ записи + id предмета): " +
+        "неоднозначность/коллизия — отказ SHIELD_AMBIGUOUS до мастера. Настройки диалога задаются явно: " +
+        "voltage/socket/counter (служебные модули, по умолчанию включены), type_build: uzo|diff (по умолчанию uzo), phase (по умолчанию 1 — единственная фаза, FAQ). " +
+        "ЧЕРНОВИК, НЕ ЗАМЕНА РАСЧЁТА ЭЛЕКТРОПРОЕКТИРОВЩИКА: подбор автоматов/УЗО мастером нужно проверить по реальной нагрузке и нормам (скил remont-normy). ",
+      {
+        shield_id: z.string().min(1).describe("id записи щитка (model.shields) или id предмета-щитка (items)"),
+        voltage: z.boolean().optional().describe("модуль контроля напряжения (по умолчанию как в диалоге редактора — включён)"),
+        socket: z.boolean().optional().describe("модуль розетки щитка (по умолчанию как в диалоге редактора — включён)"),
+        counter: z.boolean().optional().describe("модуль счётчика (по умолчанию как в диалоге редактора — включён)"),
+        type_build: z.enum(["uzo", "diff"]).optional().describe("построение с УЗО по группам (uzo, по умолчанию) или дифавтоматами (diff)"),
+        phase: z.string().max(8).optional().describe("фаза: 1 (по умолчанию, FAQ — только однофазная схема)"),
+      },
+      async (a) => {
+        const ws = ctx.workspace();
+        await proGate("shield_auto_build_preview");
+        return withExportLock(ws, async () => {
+          const res = await ws.shieldAutoBuild({
+            shield_id: a["shield_id"] as string,
+            voltage: a["voltage"] as boolean | undefined,
+            socket: a["socket"] as boolean | undefined,
+            counter: a["counter"] as boolean | undefined,
+            type_build: a["type_build"] as "uzo" | "diff" | undefined,
+            phase: a["phase"] as string | undefined,
+          });
+          return ok(res);
         });
       },
     ),

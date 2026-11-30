@@ -5,6 +5,8 @@ export const PAGE: {
   currentIds: string;
   restoreDrawCopy: string;
   prsLayout: string;
+  waterAutoBuild: string;
+  shieldAutoBuild: string;
   savePlan: string;
   bundleNames: string;
 };

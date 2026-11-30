@@ -48,7 +48,7 @@ export type ProToolGroup = {
   label: string;
 };
 
-/** Все shield_* — конструктор электрощитка (этап 255). */
+/** Все shield_* — конструктор электрощитка (этап 255); с этапа 486 и мастер shield_auto_build_preview. */
 const SHIELD_TOOLS = [
   "shield_rail_add", "shield_rail_delete",
   "shield_module_add", "shield_module_update", "shield_module_delete",
@@ -90,7 +90,11 @@ export const PRO_TOOL_GROUPS: readonly ProToolGroup[] = [
   // клиентский); проба 430d/отчёт 430 п.2, coverage §3 («PDF/PNG/SVG, DXF …» за PRO).
   // PNG — та же кнопка печати (нижняя панель #save_as_png, is_pro).
   { tools: ["project_export_pdf", "project_export_png"], editorKeys: ["pdf", "png (кнопки печати $Printer, is_pro; проба 430d)"], label: "экспорт чертежей (PDF/PNG)" },
-  { tools: [...SHIELD_TOOLS], editorKeys: ["shield"], seniorOnly: true, label: "конструктор электрощитка" },
+  // Этап 486: мастера «Построить автоматически» водоснабжения — глобалы
+  // build_santeh_nodes/build_santeh_pipes (кнопки #build_node_santeh_button /
+  // #build_pipe_santeh_button; отчёт 430 п.4, coverage §3 «Построить автоматически»).
+  { tools: ["water_auto_build_preview"], editorKeys: ["build_node_santeh_button", "build_pipe_santeh_button (кнопки «Построить автоматически», вода; отчёт 430 п.4)"], label: "мастер автопостроения водоснабжения" },
+  { tools: [...SHIELD_TOOLS, "shield_auto_build_preview"], editorKeys: ["shield"], seniorOnly: true, label: "конструктор электрощитка" },
 ] as const;
 
 /**
