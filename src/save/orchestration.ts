@@ -119,6 +119,13 @@ export type SaveHost = {
   onVerified(model: Model): void;
   /** Сброс истории undo/redo и снимок «saved» (взаимодействие dirty/undo). */
   onSaved(): void;
+  /**
+   * 512: сверка поколения workspace с моментом создания хоста (начала save).
+   * Оркестрация вызывает её после каждого await; сменившееся поколение
+   * (project_open другого проекта во время save) — явная ошибка
+   * WORKSPACE_GENERATION_CHANGED без записи в workspace нового поколения.
+   */
+  assertCurrentGeneration(): void;
 };
 
 /**
@@ -171,6 +178,9 @@ export async function runSave(host: SaveHost, options: { force?: boolean } = {})
   if (!p) throw new McpError("INVALID_ARGUMENT", "проект не открыт");
   const saveIdBefore = p.saveId;
   const fresh = await host.deps.loadModel(host.deps.session, p.objectId, p.planId);
+  // 512: пока save ждал модель с сервера, мог примениться project_open другого
+  // проекта — устаревший save прерывается до любых записей (backup, editor)
+  host.assertCurrentGeneration();
   // Дефект 3 (отчёт 11): защита от затирания непустого сервера пустой моделью —
   // проект, открытый с пустой моделью, сохраняется только с явным force.
   if (
@@ -257,6 +267,9 @@ export async function runSave(host: SaveHost, options: { force?: boolean } = {})
     coverage: wallAxisCoverageCm(host.model().walls),
   };
   const editor = await host.ensureEditor();
+  // 512: пока ждали редактор, поколение могло смениться — дальше normalize
+  // и запись на сайт устаревшему save не разрешены
+  host.assertCurrentGeneration();
   const prepared = structuredClone(host.model());
   prepareForRestore(prepared);
   const norm = await editor.normalize(prepared as unknown as Record<string, unknown>);
@@ -706,7 +719,12 @@ export async function runSave(host: SaveHost, options: { force?: boolean } = {})
   let verified = false;
   let finalSaveId = p.saveId;
   for (let attempt = 0; attempt < 2 && !verified; attempt++) {
+    // 512: запись на сайт устаревшим save не выполняется — проверка до editor.save
+    host.assertCurrentGeneration();
     const saveRes = await editor.save();
+    // 512: пока шла запись, мог примениться project_open — дальше (верификация
+    // по GET, замена рабочей копии onVerified, project.saveId/dirty) не идём
+    host.assertCurrentGeneration();
     rounds++;
     if (saveRes.conflict && !options.force) {
       throw new McpError("SAVE_CONFLICT", "сервер ответил диалогом «Сохранить все равно»", {
@@ -721,6 +739,9 @@ export async function runSave(host: SaveHost, options: { force?: boolean } = {})
     // слияние при сохранении легитимно, сдвиг/лишняя стена — нет.
     // Колонны — по id и значимой геометрии (ревью 43 №2), комнаты — по числу (№4).
     const after = await host.deps.loadModel(host.deps.session, p.objectId, p.planId);
+    // 512: пока ждали серверную модель для верификации, поколение могло
+    // смениться — сверка и записи (onVerified/project.saveId) не выполняются
+    host.assertCurrentGeneration();
     const wallsAfter = (after.model["walls"] as Record<string, unknown> | undefined) ?? {};
     const segmentsAfter = wallAxisSegments(wallsAfter as Record<string, { p1: { x: number; y: number }; p2: { x: number; y: number } }>);
     const pillarsAfter = (after.model["pillars"] as Record<string, unknown> | undefined) ?? {};

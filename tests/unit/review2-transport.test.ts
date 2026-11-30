@@ -17,6 +17,8 @@ function mockPageSaveResponse(opts: { body: string; status?: number; delayMs?: n
     async evaluate(fn: string | ((arg: unknown) => unknown)): Promise<unknown> {
       if (typeof fn === "string" && fn.includes("project.save")) return { started: true };
       if (typeof fn === "string" && fn.includes("planner_ui_message_fog")) return true;
+      // текущие id страницы для предсохранительной сверки (505: object_id+plan_id)
+      if (typeof fn === "string" && fn.includes("dataset.objectId")) return { object_id: "123", plan_id: "1" };
       return {};
     },
     async waitForResponse(_pred: unknown): Promise<unknown> {

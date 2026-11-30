@@ -9,6 +9,7 @@ import type { NormalizeResult, EditorSaveResult, RenderOptions, CompatInfo, Edit
 import type { Model, Point } from "./model/types.ts";
 import { MODEL_ENTITY_COLLECTIONS, PUBLIC_COLLECTION_KEYS } from "./model/collections.ts";
 import { modelCounts, modelIsContentEmpty, modelHash, toModel, type ModelCounts } from "./model/canonical.ts";
+import { compactModel } from "./model/compact.ts";
 import { assertModelSafeForEditor, findUnsafeEditorStrings, type UnsafeStringHit } from "./model/strings.ts";
 import { runSave, type SaveHost, type SaveOutcome } from "./save/orchestration.ts";
 import { isPageDirty } from "./export.ts";
@@ -244,6 +245,15 @@ export class Workspace {
   /** Статистика последнего предпросмотра мастера (491): одноразовая страница,
    *  гад записи, закрытие в finally. Пробы читают через lastWizardPreview(). */
   private wizardPreviewStats: { kind: "water" | "shield"; blocked_writes: number; page_closed: boolean } | null = null;
+  /** 508 F2: незавершённая смена поколения workspace (закрытие редактора
+   *  прежнего проекта) — операции редактора (ensureEditor) ждут её конца. */
+  private generationChange: Promise<unknown> | null = null;
+  /** 510 R1/R2: номер поколения workspace — растёт в единственной точке
+   *  применения нового проекта (open). Операции, начатые в прежнем поколении
+   *  (clone до await) и удерживающие await (ensureEditor/normalize/openEditor),
+   *  сверяют номер после каждого await: устаревшее поколение — явная ошибка
+   *  БЕЗ записи в workspace нового поколения. */
+  private generation = 0;
 
   /** Отметить комнату с правкой пользовательских полей (этап 347). */
   markRoomFieldEdited(roomId: string): void {
@@ -343,8 +353,11 @@ export class Workspace {
    * Каноническая модель читается по HTTP (GET /setup/api/planner/).
    * opts.anon — анонимный проект: редактор открывается без аккаунтных cookies
    * (инцидент 2026-11-15), его фактические object_id/plan_id принимаются как целевые.
+   * opts.loaded — уже прочитанный снимок (505 №4): открытие проверяет и
+   * применяет ОДИН LoadedModel, повторного чтения нет; при любой ошибке
+   * проверки прежние модель, история и проект не меняются.
    */
-  async open(objectId: string, planId = "1", opts: { anon?: boolean } = {}): Promise<OpenProject> {
+  async open(objectId: string, planId = "1", opts: { anon?: boolean; loaded?: LoadedModel } = {}): Promise<OpenProject> {
     // B3 (аудит 65): id проекта/планировки — только числовые (как отдаёт сайт);
     // нечисловая строка не доходит до HTTP и не попадает в имена бэкап-файлов.
     if (!/^\d+$/.test(objectId)) {
@@ -353,30 +366,74 @@ export class Workspace {
     if (!/^\d+$/.test(planId)) {
       throw new McpError("INVALID_ARGUMENT", `plan_id должен быть числовым id планировки, получено: «${planId.slice(0, 30)}»`);
     }
-    const loaded = await this.deps.loadModel(this.deps.session, objectId, planId);
-    this.modelInternal = toModel(structuredClone(loaded.model));
+    const loaded = opts.loaded ?? await this.deps.loadModel(this.deps.session, objectId, planId);
+    // 505 №4: применяется ТОЛЬКО проверенный снимок — echo ответа сверяется с
+    // запрошенной парой до всякой мутации (гард пары 323 N5)
+    if (loaded.object_id !== objectId || loaded.plan_id !== planId) {
+      throw new McpError("NOT_FOUND", `сервер вернул пару object/plan ${loaded.object_id}/${loaded.plan_id} вместо запрошенной ${objectId}/${planId} — привязка plan_id к объекту не подтверждена`, {
+        details: { reason: "plan_pair_mismatch", object_id: objectId, plan_id: planId, returned_object_id: loaded.object_id, returned_plan_id: loaded.plan_id },
+      });
+    }
+    // --- вычисления на локальных копиях: ошибка до точки применения ничего не меняет ---
+    let parsed: Model;
+    try {
+      parsed = toModel(structuredClone(loaded.model));
+    } catch (e) {
+      throw e instanceof McpError ? e : new McpError("MODEL_PARSE_EMPTY", `модель сервера не разобрана адаптером (${e instanceof Error ? e.name : "ошибка"})`, {
+        hint: "не сохраняйте этот проект: повторите project_open",
+        details: { object_id: objectId, plan_id: planId, save_id: loaded.save_id, data_empty: loaded.data_empty ?? null },
+      });
+    }
     // Ревью v0.1.1 №2: валидная пустая модель — не потеря данных, новый или очищенный
     // проект должен открываться. MODEL_PARSE_EMPTY — только когда data непустой, разбор
     // дал пустую модель, а в сыром JSON есть объекты (схема не распознана адаптером).
     // Проверка по сырому JSON, не по save_id: save_id > 0 не доказывает наличие объектов.
-    if (modelIsContentEmpty(this.modelInternal) && loaded.data_empty === false && rawJsonHasEntities(loaded.model)) {
-      this.modelInternal = null;
+    if (modelIsContentEmpty(parsed) && loaded.data_empty === false && rawJsonHasEntities(loaded.model)) {
       throw new McpError("MODEL_PARSE_EMPTY", `сервер вернул модель с данными, но разобранная модель пустая (save_id ${loaded.save_id}) — схема данных не распознана`, {
         hint: "не сохраняйте этот проект: повторите project_open; если повторяется — модель проекта не разобрана адаптером",
         details: { object_id: objectId, plan_id: loaded.plan_id || planId, save_id: loaded.save_id, data_empty: loaded.data_empty ?? null },
       });
     }
-    this.openedEmpty = modelIsContentEmpty(this.modelInternal);
     // major 376 №3 (ИБ): уже сохранённые строки, которые редактор вставляет в
     // HTML без экранирования (имена пользовательских листов → innerHTML вкладки,
     // id/after_plan → jQuery-селекторы; подписи изображений с < > &). Редактор
     // в Chromium MCP с такими строками НЕ запускается (fail-closed), ответ
     // project_open предупреждает (warnings у OpenProjectResult в context.open).
-    this.unsafeEditorStrings = findUnsafeEditorStrings(this.modelInternal);
-    if (this.editorInternal && (this.editorInternal.objectId !== objectId || this.editorInternal.planId !== planId)) {
-      await this.editorInternal.close().catch(() => {});
-      this.editorInternal = null;
+    const unsafeStrings = findUnsafeEditorStrings(parsed);
+    const openedEmpty = modelIsContentEmpty(parsed);
+    // 508 F1: все потенциально падающие вычисления ОТВЕТА — до точки применения.
+    // compactModel обращается к координатам стен (p1/p2): модель B с неполной
+    // стеной падала ПОСЛЕ смены modelInternal — прежняя рабочая копия A с
+    // несохранёнными правками уничтожалась, а клиент получал ошибку. Компактная
+    // модель, построенная здесь, доказывает вычислимость ответа до применения.
+    compactModel(parsed);
+    // 508 F2: смена поколения workspace атомарна. Редактор прежней пары
+    // закрывается ДО применения новой модели: пока close не завершился,
+    // modelInternal, project, история и editor остаются ПРЕЖНИМИ (прежний код
+    // менял модель до close — параллельный model_get читал B, а операции
+    // редактора видели A). Новые операции редактора (ensureEditor) ждут
+    // завершения смены поколения.
+    const oldEditor = this.editorInternal;
+    if (oldEditor !== null && (oldEditor.objectId !== objectId || oldEditor.planId !== planId)) {
+      const closePhase = (async () => {
+        await oldEditor.close().catch(() => {});
+        this.editorInternal = null;
+      })();
+      this.generationChange = closePhase;
+      try {
+        await closePhase;
+      } finally {
+        if (this.generationChange === closePhase) this.generationChange = null;
+      }
     }
+    // --- единственная точка применения проверенного снимка (505 №4, синхронная) ---
+    // 510 R1/R2: смена поколения фиксируется здесь же — все операции, начатые
+    // в прежнем поколении, отвергаются проверкой после их await
+    this.generation++;
+    this.modelInternal = parsed;
+    this.openedEmpty = openedEmpty;
+    this.unsafeEditorStrings = unsafeStrings;
+    // редактор прежней пары уже закрыт до применения (508 F2, шаг выше)
     this.project = {
       objectId,
       planId: loaded.plan_id || planId,
@@ -418,6 +475,37 @@ export class Workspace {
   }
 
   /**
+   * 510 R1: операция, начатая в прежнем поколении workspace (клон модели снят
+   * до await), не применяется к workspace нового поколения: после КАЖДОГО await
+   * (ensureEditor, normalize) поколение сверяется; устаревшее — явная ошибка
+   * без записи (modelInternal, project и dirty нового поколения не меняются).
+   */
+  private assertCurrentGeneration(gen: number): void {
+    if (this.generation !== gen) {
+      throw new McpError("WORKSPACE_GENERATION_CHANGED", "поколение workspace сменилось во время операции (открыт другой проект) — мутация отменена без записи, повторите операцию для текущего проекта");
+    }
+  }
+
+  /**
+   * 512: save-операция, начатая в прежнем поколении workspace (project_open
+   * другого проекта применился во время save), не пишет состояние workspace
+   * нового поколения: хост сохранения сверяет поколение после каждого await
+   * и в колбэках записи состояния (onVerified/onSaved/setRoomsCache);
+   * устаревшее — явная ошибка без записи. afterSiteWrite — проверка после
+   * записи на сайт: в сообщении уточняется, что рабочая копия нового проекта
+   * не изменена, а результат записи на сайт — в собственном ответе save.
+   */
+  private assertSaveGeneration(gen: number, afterSiteWrite: boolean): void {
+    if (this.generation === gen) return;
+    throw new McpError(
+      "WORKSPACE_GENERATION_CHANGED",
+      afterSiteWrite
+        ? "поколение workspace сменилось во время сохранения (открыт другой проект) — сохранение прежнего проекта на сайте выполнено/завершилось по своему ответу, рабочая копия нового проекта не изменена"
+        : "поколение workspace сменилось во время сохранения (открыт другой проект) — сохранение прежнего проекта прервано, рабочая копия нового проекта не изменена",
+    );
+  }
+
+  /**
    * Мутация стен (design §12.5, T28): клон → правило Node → normalize → проверки §12.4
    * (isOverWall, потерянная связь, рост errors) → замена канонической копии.
    * Любая ошибка оставляет рабочую модель нетронутой. Пакет операций (полилиния,
@@ -426,6 +514,7 @@ export class Workspace {
    */
   async applyWalls<T>(label: string, fn: (model: Model) => T): Promise<WallMutation<T>> {
     if (!this.project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
+    const gen = this.generation;
     const clone = structuredClone(this.modelInternal!);
     // ревью 108 R10: диагностика несоединённых концов ДО мутации — по рабочей модели
     // (каноническая копия после последней нормализации/загрузки с сервера); отклоняются
@@ -445,6 +534,9 @@ export class Workspace {
       warnings.push("EDITOR_REQUIRED_FOR_ROOMS");
     } else {
       const editor = await this.ensureEditor();
+      // 510 R1: пока операция ждала редактор, мог примениться project_open
+      // другого поколения — устаревшая мутация не доходит до normalize
+      this.assertCurrentGeneration(gen);
       const prepared = structuredClone(clone);
       prepareForRestore(prepared);
       const norm = await editor.normalize(prepared as unknown as Record<string, unknown>);
@@ -842,6 +934,10 @@ export class Workspace {
           details: { lost_cables: lostCablesNorm, cables_mismatches: cablesGraphNorm, cables_connection_mismatches: cablesConnNorm, socket_group_mismatches: subsNorm, finish_mismatches: finishNorm.problems, demolition_mismatches: demolitionNorm, dims_mismatches: dimsNorm, climate_mismatches: climateNorm, shield_mismatches: shieldsNorm, zone_mismatches: [...zoneNorm.problems, ...zoneResurrected.problems], warmwall_mismatches: warmNorm.problems, ceiling_rigel_mismatches: ceilingRigelNorm.problems },
         });
       }
+      // 510 R1: вторая проверка — в единственной точке применения результата
+      // (normalize — await, за него поколение могло смениться; проверки между
+      // ним и применением синхронны)
+      this.assertCurrentGeneration(gen);
       // нормализованная копия становится канонической
       const prevModelRooms = (this.modelInternal!["rooms2"] ?? this.modelInternal!["rooms1"]) as Record<string, unknown> | undefined;
       this.modelInternal = toModel(structuredClone(norm.model as unknown as Record<string, unknown>));
@@ -941,19 +1037,28 @@ export class Workspace {
    *  workspace. Существующий seam WorkspaceDeps/EditorLike сохранён; writeBackup
    *  и история undo/redo (dirty/undo-взаимодействие) остаются в Workspace. */
   private saveHost(): SaveHost {
+    // 512: поколение фиксируется при создании хоста — все колбэки хоста и
+    // проверки оркестрации сверяются с ним; сменившееся поколение (project_open
+    // другого проекта во время save) запрещает запись в workspace.
+    const gen = this.generation;
     return {
       deps: this.deps,
       project: this.project,
       openedEmpty: () => this.openedEmpty,
       model: () => this.modelInternal!,
-      setRoomsCache: (rooms) => { this.roomsCache = rooms; },
+      setRoomsCache: (rooms) => {
+        this.assertSaveGeneration(gen, false);
+        this.roomsCache = rooms;
+      },
       roomSaveBase: () => this.roomSaveBase,
       roomChangePolicy: (nowWalls) => this.roomChangePolicy(nowWalls),
       roomFieldEditedRooms: () => this.roomFieldEdited,
       hasEditor: () => this.editorInternal !== null,
       ensureEditor: () => this.ensureEditor(),
       writeBackup: () => this.writeBackup(),
+      assertCurrentGeneration: () => this.assertSaveGeneration(gen, false),
       onVerified: (model) => {
+        this.assertSaveGeneration(gen, true);
         this.modelInternal = model;
         // база сверки комнат — серверная истина после записи (этап 128);
         // правки полей (этап 347) теперь в базе — отметки снимаются
@@ -961,6 +1066,7 @@ export class Workspace {
         this.roomFieldEdited = new Set();
       },
       onSaved: () => {
+        this.assertSaveGeneration(gen, true);
         this.snapshots = [];
         this.historyIndex = -1;
         this.pushSnapshot("saved");
@@ -1452,6 +1558,11 @@ export class Workspace {
 
   /** Ленивый запуск редактора (каталог, рендер, сохранение). */
   async ensureEditor(): Promise<EditorLike> {
+    // 508 F2: операции редактора сериализованы со сменой поколения workspace —
+    // пока закрывается редактор прежнего проекта, новая операция не начинается
+    while (this.generationChange !== null) {
+      await this.generationChange.catch(() => {});
+    }
     // ревью 378 №14/№15 (единая точка, assertModelSafeForEditor): проверка
     // КАЖДЫЙ раз перед запуском/использованием редактора — по ТЕКУЩЕЙ рабочей
     // копии, а не по кешу от момента открытия: закрывает повторный project_open
@@ -1461,9 +1572,19 @@ export class Workspace {
     assertModelSafeForEditor(this.model);
     if (!this.editorInternal) {
       const p = this.project!;
+      // 510 R2: незавершённое создание handle входит в смену поколения.
+      // Пока openEditor ждёт, project_open другого проекта может применить
+      // новое поколение (editorInternal ещё null — close-барьер не сработал):
+      // перед кешированием handle поколение сверяется, устаревший — закрывается.
+      const gen = this.generation;
       // инцидент 2026-11-15: анонимный проект — редактор без аккаунтных cookies;
       // аккаунтный проект — чужой object_id редактора запрещён
-      this.editorInternal = await this.deps.openEditor(this.deps.session, p.objectId, p.planId, { anonymous: p.anon });
+      const handle = await this.deps.openEditor(this.deps.session, p.objectId, p.planId, { anonymous: p.anon });
+      if (this.generation !== gen) {
+        await handle.close().catch(() => {});
+        throw new McpError("WORKSPACE_GENERATION_CHANGED", `поколение workspace сменилось во время запуска редактора (${p.objectId}/${p.planId}) — устаревший handle закрыт, редактор не привязан`);
+      }
+      this.editorInternal = handle;
       const compat = (this.editorInternal as { compat?: { object_id?: string | null; plan_id?: string | null } }).compat;
       if (p.anon) {
         // редактор анонимного проекта создаёт СВОИ object_id/plan_id (body data-атрибуты):
@@ -1474,6 +1595,13 @@ export class Workspace {
         // фактические id — из адаптера (страница); при недоступности сверки её ловит
         // предсохранительная проверка в adapter.save
         const compat = await this.editorInternal.compatInfo().catch(() => null);
+        // 510 R2: сверка id — тоже await; смена поколения за него — handle устарел
+        if (this.generation !== gen) {
+          const stale = this.editorInternal;
+          this.editorInternal = null;
+          await stale.close().catch(() => {});
+          throw new McpError("WORKSPACE_GENERATION_CHANGED", `поколение workspace сменилось во время запуска редактора (${p.objectId}/${p.planId}) — устаревший handle закрыт, редактор не привязан`);
+        }
         const mismatch: string[] = [];
         if (compat?.object_id && compat.object_id !== p.objectId) mismatch.push(`object_id ${compat.object_id} ≠ ${p.objectId}`);
         if (compat?.plan_id && p.planId && compat.plan_id !== p.planId) mismatch.push(`plan_id ${compat.plan_id} ≠ ${p.planId}`);

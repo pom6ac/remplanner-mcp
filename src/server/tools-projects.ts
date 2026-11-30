@@ -5,8 +5,12 @@ import { SCENARIO_HINT, mmInt, mmPoint } from "./context.ts";
 import type { ServerContext } from "./context.ts";
 import { ok, tool, type ToolDefLike as ToolDef } from "./toolkit.ts";
 import { McpError } from "../errors.ts";
+import { effectiveCookieValue } from "../session.ts";
+import type { SessionState, SessionCookie } from "../session.ts";
+import type { SessionObjectSwitch } from "../api.ts";
 import { ensurePrivateDir, fsWriteCalls, inspectPath, writePrivateFile } from "../fs-safe.ts";
 import { PLANS_DIR } from "../config.ts";
+import { parsePlanListing } from "../variants.ts";
 // Этап 433: политика корневого каталога — общий модуль (plans и exports),
 // перенесена из этого файла дословно (ревью 214/216/218/222/226 — тесты plans-root).
 import {
@@ -18,7 +22,6 @@ import {
   type ResolvedRootedPath,
 } from "../paths-root.ts";
 import { PRO_TOOL_GROUPS, assertProToolAllowed } from "./pro.ts";
-import { parsePlanListing, assertPlanInListing } from "../variants.ts";
 import { digestDiffExcerpt, exportEditorPdf, exportEditorPng, pageEditDigestInPage, PRINTER_SHEET_KEYS, publishExport, withExportLock } from "../export.ts";
 import { modelHash } from "../model/canonical.ts";
 import type { Page } from "playwright-core";
@@ -226,31 +229,204 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
       async (args) => {
         const objectId = args["object_id"] as string;
         const explicitPlanId = args["plan_id"] as string | undefined;
-        const planId = explicitPlanId ?? "1";
-        // 468 (P1) + 471 (ревью 469 №3): привязка plan_id к объекту — ДО
-        // переключения рабочего пространства. Сайт на несуществующий plan_id
-        // МОЛЧА отдаёт пустую модель (проба 468-1); отказ после ctx.open уже
-        // заменил бы модель/историю и сбросил dirty. Проверяются ВСЕ явно
-        // переданные plan_id, включая «1» (такой неверный ID в пробе 468-1).
-        const planWarnings: string[] = [];
-        if (explicitPlanId !== undefined) {
-          try {
-            const html = await ctx.plannerPage(ctx.session(), objectId);
-            const listing = parsePlanListing(html);
-            if (listing.complete) assertPlanInListing(listing, objectId, planId);
-            else if (listing.partial) {
-              planWarnings.push("привязка plan_id к объекту не проверена: перечень планировок распознан частично (элементы вне контейнера #planner_subobjects) — перечень «нет данных»");
-            } else {
-              planWarnings.push("привязка plan_id к объекту не проверена: перечень планировок в разметке страницы /planner/ не распознан");
+        // 505 №8: смена проекта сериализуется (мьютекс на open) — пересекающиеся
+        // project_open не подменяют cookies между переходом и выбором плана
+        return ctx.withOpenLock(async () => {
+        // 504: cookie сессии на другой объект — штатное переключение «текущего»
+        // объекта (тот же переход, что кнопка «открыть» в ЛК): GET /client/ →
+        // ссылка /planner/oid<id>o<token>/ с захватом Set-Cookie. Без него
+        // страница редактора и перечень планировок открывались бы по объекту
+        // из cookie (render/save падали бы EDITOR_PROJECT_MISMATCH — гарды
+        // срабатывали, но пользовательский сценарий «открыть проект» был
+        // заблокирован). Только чтение: модели не меняются.
+        // 505 №8: переход выполняется на КОПИИ сессии и ПРОВЕРЯЕТСЯ (object_id
+        // в cookies == запрошенному, иначе ошибка); cookies публикуются в живую
+        // сессию только вместе с проверенной моделью — при любой неудаче
+        // сессия не меняется. 508 №8: сбой обязательного переключения объекта
+        // завершает операцию ДО принятия модели (не предупреждение).
+        // 508 F5: широкого catch больше нет — он глотал и ошибки переключения,
+        // и ошибки чтения файла сессии, и вел к реальному GET с пустыми
+        // cookies; офлайн-режим останавливается до ЛЮБЫХ сетевых операций.
+        if (ctx.mode === "offline") {
+          throw new McpError("AUTH_REQUIRED", "офлайн-режим: сетевые операции недоступны — project_open открывает проект с сайта (офлайн-фикстура открывается автоматически без project_open)", {
+            hint: "уберите REMPLANNER_OFFLINE_FIXTURE для работы с сайтом",
+          });
+        }
+        let liveSession: SessionState | null = null;
+        let pendingCookies: SessionCookie[] | null = null;
+        const session = ctx.session();
+        liveSession = session;
+        if (session.account === true) {
+          // 508 F3: эффективная cookie объекта (срок/домен) — истёкшая object_id
+          // не считается «объект уже выбран»
+          const cookieObject = effectiveCookieValue(session, "object_id");
+          if (cookieObject !== objectId) {
+            let switched: SessionObjectSwitch;
+            try {
+              switched = await ctx.switchSessionObject(session, objectId);
+            } catch (e) {
+              // 508 №8: смена объекта обязательна (cookie сессии на другой объект) —
+              // при сбое перехода операция ЗАВЕРШАЕТСЯ ДО принятия модели (прежний
+              // код открывал проект со старой сессией, и следующий render падал бы
+              // EDITOR_PROJECT_MISMATCH). Наружу — только код (сообщение транспорта
+              // может нести маршрут перехода, ревью 505 №1).
+              const code = e instanceof McpError ? e.code : "SITE_ERROR";
+              throw new McpError("SITE_ERROR", `текущий объект сессии не переключен на запрошенный (штатный переход «открыть» из ЛК): ошибка ${code} — открытие отменено`);
             }
-          } catch (e) {
-            if (e instanceof McpError && e.code === "NOT_FOUND") throw e;
-            planWarnings.push(`привязка plan_id к объекту не проверена (${e instanceof Error ? e.message : "ошибка чтения страницы"})`);
+            pendingCookies = switched.cookies;
           }
         }
-        const res = await ctx.open(objectId, planId);
-        res.warnings.push(...planWarnings);
+        // 505 №8: выбор плана и проверка привязки — в контексте cookies ПОСЛЕ
+        // перехода (черновик), живая сессия ещё прежняя
+        const planSession: SessionState = pendingCookies !== null
+          ? { cookies: pendingCookies, account: liveSession?.account === true }
+          : liveSession ?? { cookies: [] };
+        // 503/505 №7: планировка — явный plan_id (ЛЮБОЙ, включая «1»), иначе
+        // cookie object_plan_id при совпадении object_id, иначе «1»
+        // (см. ServerContext.resolvePlanId). Отсутствие аргумента и явный «1»
+        // различаются: явный выбор пользователя cookie не подменяет.
+        const planId = ctx.resolvePlanId(objectId, explicitPlanId, planSession);
+        // 468 (P1) + 504: привязка plan_id к объекту — ДО переключения рабочего
+        // пространства и ТОЛЬКО по достоверному источнику — ответу API модели
+        // (GET /setup/api/planner/): он отдаёт модель ИМЕННО запрошенной пары
+        // независимо от cookie сессии (проба 504). Перечень страницы /planner/
+        // используется ТОЛЬКО как независимое подтверждение из ПРОВЕРЕННОГО
+        // контекста объекта (cookie object_id == objectId после перехода
+        // «открыть»): он формируется из cookie сессии — при cookie на чужой
+        // объект перечень чужой и подтверждением не служит. Проверяются ВСЕ
+        // ветки выбора — явный plan_id, план из cookie и умолчание «1».
+        // Признаки привязки:
+        //  1) echo object_id/plan_id ответа совпадает с запрошенной парой;
+        //  2) непустая модель несёт собственные id той же пары (model.id,
+        //     model.plan_id — гард пары 323 N5): сервер отдаёт план по plan_id
+        //     БЕЗ учёта object_id (проба 504, шаг 3: чужой план возвращается
+        //     с echo запрошенного объекта) — ловит только тело модели;
+        //     id «0» (проект без сохранений) положительным свидетельством не
+        //     считается;
+        //  3) 505 №5/№6: отсутствующий/нулевой id объекта или пустое тело —
+        //     привязка НЕ доказана echo (он повторяет запрос даже для чужого
+        //     плана): нужно независимое подтверждение конкретной пары — план в
+        //     ПОЛНОМ перечне объекта из проверенного cookie-контекста; иначе
+        //     явный отказ «пара не подтверждена». Пустой существующий вариант
+        //     открывается, отсутствующий — NOT_FOUND.
+        // 505 №4: открытие атомарно — привязка проверяется на ОДНОМ снимке
+        // (единственный GET), и ЭТОТ ЖЕ снимок передаётся в ctx.open: второго
+        // чтения нет, «первый GET упал — второй принёс чужую модель» исключено.
+        // Ошибка чтения модели — отказ открытия (fail-closed), прежний
+        // workspace не трогается (раньше открытие продолжалось со вторым GET).
+        const loaded = await ctx.loadPlanModel(planSession, objectId, planId);
+        if (loaded.object_id !== objectId || loaded.plan_id !== planId) {
+          throw new McpError(
+            "NOT_FOUND",
+            `сервер вернул пару object/plan ${loaded.object_id}/${loaded.plan_id} вместо запрошенной ${objectId}/${planId} — привязка plan_id к объекту не подтверждена`,
+            { details: { reason: "plan_pair_mismatch", object_id: objectId, plan_id: planId, returned_object_id: loaded.object_id, returned_plan_id: loaded.plan_id } },
+          );
+        }
+        // чужие положительные id тела — отказ раньше подтверждения перечнем
+        const bodyId = String(loaded.model["id"] ?? "");
+        const bodyPlanId = String(loaded.model["plan_id"] ?? "");
+        if (loaded.data_empty !== true) {
+          const mismatch: string[] = [];
+          if (/^[1-9]\d*$/.test(bodyId) && bodyId !== objectId) mismatch.push(`model.id ${bodyId} ≠ ${objectId}`);
+          if (/^[1-9]\d*$/.test(bodyPlanId) && bodyPlanId !== planId) mismatch.push(`model.plan_id ${bodyPlanId} ≠ ${planId}`);
+          if (mismatch.length > 0) {
+            throw new McpError(
+              "NOT_FOUND",
+              `модель планировки ${planId} несёт id другой пары (${mismatch.join(", ")}) — план принадлежит другому объекту, открытие чужой модели запрещено`,
+              { details: { reason: "model_body_mismatch", object_id: objectId, plan_id: planId } },
+            );
+          }
+        }
+        // тело модели подтверждает пару только ПОЛОЖИТЕЛЬНЫМИ id той же пары;
+        // пустая data при числовом save_id>0 телом не подтверждается вовсе
+        const bodyConfirmed =
+          loaded.data_empty !== true &&
+          /^[1-9]\d*$/.test(bodyId) && bodyId === objectId &&
+          /^[1-9]\d*$/.test(bodyPlanId) && bodyPlanId === planId;
+        const emptyUnconfirmed =
+          loaded.data_empty === true && /^[1-9]\d*$/.test(loaded.save_id);
+        // 508: отсутствующий save_id — НЕОПРЕДЕЛЁННАЯ ревизия, а не «никогда
+        // не сохранявшийся проект» (save_id=0): отсутствие поля не доказывает
+        // нулевую ревизию — требуется подтверждение пары, иначе явная ошибка
+        // неполного ответа сайта
+        const revisionUnknown = loaded.save_id === "";
+        // пустая data при save_id=0 — никогда не сохранявшийся проект (468-1:
+        // подпись несуществующего plan_id — save_id>0); подтверждение не требуется
+        if (emptyUnconfirmed || revisionUnknown || (!bodyConfirmed && loaded.data_empty !== true)) {
+          // 505 №5/№6: отсутствующий/нулевой id объекта или пустое тело —
+          // привязка НЕ доказана echo (он повторяет запрос даже для чужого
+          // плана): нужно независимое подтверждение конкретной пары — план в
+          // ПОЛНОМ перечне объекта из проверенного cookie-контекста
+          // (cookie object_id == запрошенному объекту); иначе явный отказ.
+          // 508 F3: эффективная cookie объекта (срок/домен) — перечень чужого
+          // объекта при истёкшей object_id подтверждением пары не служит
+          const cookieObject = effectiveCookieValue(planSession, "object_id");
+          let confirmed = false;
+          let listingComplete = false;
+          if (cookieObject === objectId) {
+            let listing: ReturnType<typeof parsePlanListing>;
+            try {
+              listing = parsePlanListing(await ctx.plannerPage(planSession, objectId, planId));
+            } catch (e) {
+              // 508 №6: сетевой сбой чтения перечня (таймаут, 403/429, сеть) —
+              // исходный безопасный код ошибки (TIMEOUT/CAPTCHA_REQUIRED/
+              // RATE_LIMITED/SITE_ERROR), а не NOT_FOUND: отказ от открытия
+              // сохраняется, но причина — сеть, а не отсутствие планировки
+              if (e instanceof McpError) throw e;
+              throw new McpError("SITE_ERROR", `перечень планировок не прочитан (${e instanceof Error ? e.name : "ошибка"}) — открытие отменено, привязка plan_id к объекту не подтверждена`);
+            }
+            // 508 №6: неполный перечень (обрезанная/нераспознанная страница) —
+            // отдельный код: NOT_FOUND обоснован ТОЛЬКО при полном перечне
+            // без запрошенной планировки
+            if (!listing.complete) {
+              throw new McpError("SITE_ERROR", "перечень планировок объекта неполный (страница обрезана или не распознана) — открытие отменено, привязка plan_id к объекту не подтверждена", {
+                details: { reason: "listing_incomplete", object_id: objectId, plan_id: planId },
+              });
+            }
+            listingComplete = true;
+            confirmed = listing.plans.some((p) => p.plan_id === planId);
+          }
+          if (!confirmed) {
+            if (listingComplete) {
+              // полный перечень объекта прочитан, плана в нём нет — отсутствие
+              // планировки доказано (NOT_FOUND обоснован, 508 №6)
+              throw new McpError(
+                "NOT_FOUND",
+                `планировки ${planId} нет в полном перечне планировок объекта ${objectId} (save_id ${loaded.save_id}) — сайт молча отдаёт пустую модель на несуществующий plan_id; передайте существующий plan_id (variant_list / project_list)`,
+                { details: { reason: "empty_unconfirmed", object_id: objectId, plan_id: planId, save_id: loaded.save_id } },
+              );
+            }
+            if (revisionUnknown) {
+              // 508: отсутствие save_id — неопределённая ревизия (неполный
+              // ответ сайта), а не «никогда не сохранявшийся проект»
+              throw new McpError(
+                "SITE_ERROR",
+                `в ответе сайта нет save_id (ревизия не определена), а независимое подтверждение пары ${objectId}/${planId} из контекста объекта недоступно — открытие отменено`,
+                { details: { reason: "missing_save_id", object_id: objectId, plan_id: planId } },
+              );
+            }
+            if (emptyUnconfirmed) {
+              throw new McpError(
+                "NOT_FOUND",
+                `планировка ${planId} объекта ${objectId} вернулась пустой (save_id ${loaded.save_id}), а пара не подтверждена перечнем объекта — сайт молча отдаёт пустую модель на несуществующий plan_id; передайте существующий plan_id (variant_list / project_list)`,
+                { details: { reason: "empty_unconfirmed", object_id: objectId, plan_id: planId, save_id: loaded.save_id } },
+              );
+            }
+            throw new McpError(
+              "NOT_FOUND",
+              `модель планировки ${planId} не несёт id запрошенной пары (id объекта/плана отсутствуют или нулевые), а независимое подтверждение из контекста объекта недоступно — пара не подтверждена, открытие чужой модели запрещено`,
+              { details: { reason: "pair_unconfirmed", object_id: objectId, plan_id: planId } },
+            );
+          }
+        }
+        const res = await ctx.open(objectId, planId, { loaded });
+        // 505 №8: публикация сессии ТОЛЬКО вместе с проверенной моделью —
+        // cookies перехода оседают в живой сессии после успешного открытия
+        if (pendingCookies !== null && liveSession !== null) {
+          liveSession.cookies = pendingCookies;
+        }
         return ok(res);
+        });
       },
     ),
 

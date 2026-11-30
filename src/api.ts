@@ -1,8 +1,8 @@
-import type { SessionState } from "./session.ts";
+import type { SessionState, SessionCookie } from "./session.ts";
 import { BASE_URL, HTTP_TIMEOUT_MS, USER_AGENT } from "./config.ts";
-import { cookieHeader } from "./session.ts";
+import { cookieHeader, effectiveCookieValue } from "./session.ts";
 import { McpError } from "./errors.ts";
-import { globalLimiter, httpRequestJson, httpRequestRaw, saveLimiter, safePath } from "./http.ts";
+import { globalLimiter, httpRequestJson, httpRequestRaw, saveLimiter, safePath, parseSetCookie } from "./http.ts";
 
 export type ClientProject = {
   object_id: string;
@@ -150,6 +150,77 @@ export async function fetchPlannerPage(session: SessionState, objectId: string, 
 /** Статус сессии по странице ЛК: logged_in, тариф, проекты. */
 export async function checkStatus(session: SessionState): Promise<ClientPageInfo> {
   return parseClientPage(await fetchClientPage(session));
+}
+
+/**
+ * Ссылка редактора «открыть» для объекта в разметке ЛК (504):
+ * /planner/oid<id>o<token>/ — null, если объект не найден или объект чужой
+ * (ссылки другого объекта не подставляются никогда).
+ */
+export function plannerObjectLinkFromClientHtml(html: string, objectId: string): string | null {
+  if (!/^\d+$/.test(objectId)) return null;
+  // токен ссылки — только цифры; подмена id внутри токена исключена формой шаблона
+  const m = new RegExp(`href="(/planner/oid${objectId}o\\d+/)"`).exec(html);
+  return m?.[1] ?? null;
+}
+
+/**
+ * Штатное переключение «текущего» объекта сессии (504): тот же переход, что
+ * по кнопке «открыть» в ЛК. Сервер привязывает страницу редактора и перечень
+ * планировок к cookie сессии (object_id/object_plan_id), а не к query —
+ * поэтому перед открытием проекта с другого объекта сессия переключается
+ * штатно: GET /client/ → ссылка редактора /planner/oid<id>o<token>/ для
+ * запрошенного объекта → GET этой ссылки с захватом Set-Cookie (сервер
+ * ставит object_id/object_plan_id, обновляет authkey). Только чтение:
+ * модели не меняются; тело страницы редактора не читается.
+ * 505 №8: переход выполняется на КОПИИ сессии — cookies вызывающей сессии
+ * не меняются, пока результат не проверен (object_id в cookies == запрошенному);
+ * результат публикует вызывающий код вместе с проверенной моделью. Отсутствие
+ * ссылки и непроверенный переход — ошибки (раньше возвращалась пустая строка
+ * или прежний план, и вызывающий код это игнорировал).
+ */
+export type SessionObjectSwitch = {
+  /** Полный набор cookies ПОСЛЕ перехода (включая ротацию authkey). */
+  cookies: SessionCookie[];
+  /** plan_id из cookie после перехода ("" — сервер план не выставил). */
+  planId: string;
+};
+
+export async function switchSessionObject(session: SessionState, objectId: string): Promise<SessionObjectSwitch> {
+  // копия сессии: Set-Cookie перехода оседает в черновике, не в живой сессии
+  const draft: SessionState = { cookies: session.cookies.map((c) => ({ ...c })), account: session.account };
+  const link = plannerObjectLinkFromClientHtml(await fetchClientPage(draft), objectId);
+  if (link === null) {
+    throw new McpError("NOT_FOUND", "объект не найден в ЛК (ссылка «открыть» отсутствует) — сессия не переключена");
+  }
+  // переход: Set-Cookie захватывается в черновик; тело страницы (≈1 МБ) не читается
+  const res = await httpRequestRaw({ path: link, session: draft, captureCookiesInto: draft });
+  await res.body?.cancel().catch(() => {});
+  // 508 F4: переход без свежей object_plan_id (Set-Cookie только объекта) —
+  // прежняя cookie плана из черновика УДАЛЯЕТСЯ: иначе она остаётся от прежнего
+  // объекта, resolvePlanId принимает её за план нового объекта, и открытие
+  // делает GET с планом прежнего объекта (ложный NOT_FOUND)
+  const setNames = new Set(
+    (typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [])
+      .map((raw) => parseSetCookie(raw).name),
+  );
+  if (!setNames.has("object_plan_id")) {
+    const stale = draft.cookies.findIndex((c) => c.name === "object_plan_id");
+    if (stale >= 0) draft.cookies.splice(stale, 1);
+  }
+  // проверка результата ДО публикации: сервер обязан подтвердить запрошенный объект.
+  // 510 R3: подтверждение — по ЭФФЕКТИВНОЙ object_id черновика (фильтр срока/домена,
+  // как в session.cookieHeader). 302 без Set-Cookie объекта оставляет в черновике
+  // прежнюю (например, истёкшую) object_id, чьё ЗНАЧЕНИЕ может совпадать с
+  // запрошенным объектом: сырой find принимал такое «совпадение» за подтверждение
+  // перехода, project_open открывал объект, которого сайт не подтвердил, и следующий
+  // render получал EDITOR_PROJECT_MISMATCH.
+  const cookieObject = effectiveCookieValue(draft, "object_id");
+  if (cookieObject !== objectId) {
+    throw new McpError("SITE_ERROR", "переход «открыть» не подтвердил object_id в cookies (эффективная cookie объекта отсутствует или чужая) — сессия не переключена");
+  }
+  const planId = effectiveCookieValue(draft, "object_plan_id");
+  return { cookies: draft.cookies, planId };
 }
 
 // ---------- Модель проекта (A-транспорт) ----------

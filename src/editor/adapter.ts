@@ -643,12 +643,21 @@ export function buildHandle(
       // квота сохранений сайта (≤ 1 в 5 с, R2-10): браузерный save не минует лимитер
       await limiter.acquire();
       await page.evaluate(PAGE.clearFog);
-      // предсохранительная сверка целевого проекта (инцидент 2026-11-15): если object_id
-      // на странице сменился после открытия — project.save не запускается вовсе
+      // предсохранительная сверка целевого проекта (инцидент 2026-11-15;
+      // ревью 505 «Проверки и границы»): сравниваются И object_id, И plan_id —
+      // смена одного plan_id или ошибка чтения идентификаторов сами по себе
+      // должны останавливать сохранение (fail-closed: нечитаемые id — отказ)
       const current = await page.evaluate(PAGE.currentIds).catch(() => null) as { object_id?: string | null; plan_id?: string | null } | null;
-      if (current && typeof current.object_id === "string" && current.object_id !== "" && current.object_id !== expectedObjectId) {
-        throw new McpError("EDITOR_PROJECT_MISMATCH", `страница редактора сменила проект: object_id ${current.object_id} ≠ целевого ${expectedObjectId} — сохранение отменено`, {
-          details: { expected_object_id: expectedObjectId, current_object_id: current.object_id },
+      const readObject = current && typeof current.object_id === "string" ? current.object_id : "";
+      const readPlan = current && typeof current.plan_id === "string" ? current.plan_id : "";
+      if (readObject === "" || readPlan === "") {
+        throw new McpError("EDITOR_PROJECT_MISMATCH", `перед сохранением не читаются идентификаторы проекта страницы (object_id: ${readObject === "" ? "нет" : "ok"}, plan_id: ${readPlan === "" ? "нет" : "ok"}) — сохранение отменено (fail-closed)`, {
+          details: { expected_object_id: expectedObjectId, expected_plan_id: expectedPlanId, read_object_id: readObject === "", read_plan_id: readPlan === "" },
+        });
+      }
+      if (readObject !== expectedObjectId || readPlan !== expectedPlanId) {
+        throw new McpError("EDITOR_PROJECT_MISMATCH", `страница редактора сменила проект: object_id ${readObject} / plan_id ${readPlan} ≠ целевых ${expectedObjectId}/${expectedPlanId} — сохранение отменено`, {
+          details: { expected_object_id: expectedObjectId, expected_plan_id: expectedPlanId, current_object_id: readObject, current_plan_id: readPlan },
         });
       }
       // R2-8: ОДИН постоянный listener регистрируется ДО триггера сохранения и
@@ -961,6 +970,52 @@ export function itemsRenderDiagInPage(ids: string[]): RenderDiag {
   return { statuses, svg: Boolean(svg), activeSheet, itemsInEditor, sizes };
 }
 
+/** Элемент-цель скриншота render_plan. */
+export type RenderTarget = { selector: string; index: number };
+
+/**
+ * Выбор элемента для скриншота плана (исполняется в page.evaluate —
+ * экспортирован для офлайн-тестов с мок DOM).
+ *
+ * 1) главный слой плана — #main_svg. Приоритет над эвристикой «самый большой svg»:
+ * оверлеи-«обложки» (svgCover/cover, 1 ребёнок) на весь холст после ресайза viewport
+ * дают пустой белый PNG.
+ * 2) видимый #canvas_v2_wrapper; 3) самый большой видимый svg — 505 №9: обложки
+ * исключаются по ПРИЗНАКАМ (id/class «cover»), а не по числу непосредственных
+ * детей: видимый svg с единственной группой геометрии может содержать весь план;
+ * 4) первый видимый canvas.
+ */
+export function pickRenderTargetInPage(): RenderTarget | null {
+  const box = (el: Element | null): { w: number; h: number } => {
+    if (!el) return { w: 0, h: 0 };
+    const r = el.getBoundingClientRect();
+    return { w: r.width, h: r.height };
+  };
+  const wrapper = document.querySelector("#canvas_v2_wrapper");
+  const main = document.querySelector("#main_svg");
+  const mb = box(main);
+  if (mb.w > 100 && mb.h > 100) return { selector: "#main_svg", index: 0 };
+  if (box(wrapper).h > 50) return { selector: "#canvas_v2_wrapper", index: 0 };
+  const svgs = [...(wrapper?.querySelectorAll("svg") ?? [])];
+  let best = -1;
+  let bestArea = 0;
+  svgs.forEach((svg, i) => {
+    const b = box(svg);
+    if (!(b.w > 100 && b.h > 100) || b.w * b.h <= bestArea) return;
+    // 505 №9: известные обложки (svgCover/cover) исключаются по признакам
+    // элемента, а не по числу непосредственных детей
+    const marker = `${(svg as { id?: string }).id ?? ""} ${svg.getAttribute?.("class") ?? ""}`;
+    if (/cover/i.test(marker)) return;
+    best = i;
+    bestArea = b.w * b.h;
+  });
+  if (best >= 0) return { selector: "#canvas_v2_wrapper svg", index: best };
+  const canvases = [...document.querySelectorAll("canvas")];
+  const visIdx = canvases.findIndex((c) => { const b = box(c); return b.w > 100 && b.h > 100; });
+  if (visIdx >= 0) return { selector: "canvas", index: visIdx };
+  return null;
+}
+
 /**
  * Рендер плана в PNG: переключение листа, скриншот элемента #canvas_v2_wrapper.
  * Публичные точки редактора ($Project.setPlanName / $Project.focus) опциональны:
@@ -1017,6 +1072,22 @@ export async function renderPlan(page: Page, options: RenderOptions): Promise<Bu
     const vp = page.viewportSize();
     if (vp && vp.width !== width) {
       await page.setViewportSize({ width, height: Math.round((width * vp.height) / vp.width) });
+      // 508 F6: ждать СТАБИЛЬНЫЙ ненулевой bbox (два одинаковых замера подряд) —
+      // боковая панель может сохранять расхождение с viewport больше 2px и после
+      // успешной раскладки: прежнее сравнение с шириной viewport приводило к
+      // таймауту 3с на каждый resize, а подавление ошибки не подтверждало
+      // стабильность геометрии
+      await page.waitForFunction(() => {
+        const m = document.querySelector("#main_svg");
+        if (!m) return true;
+        const r = m.getBoundingClientRect();
+        if (!(r.width > 0) || !(r.height > 0)) return false;
+        const g = globalThis as unknown as { __renderBboxStableKey?: string };
+        const key = `${Math.round(r.width)}x${Math.round(r.height)}`;
+        if (g.__renderBboxStableKey === key) return true;
+        g.__renderBboxStableKey = key;
+        return false;
+      }, undefined, { timeout: 3000, polling: 100 }).catch(() => {});
       await page.waitForTimeout(400);
     }
   }
@@ -1028,30 +1099,7 @@ export async function renderPlan(page: Page, options: RenderOptions): Promise<Bu
   await page.waitForTimeout(600);
   // план редактора — SVG внутри #canvas_v2_wrapper; сам wrapper может иметь нулевую
   // высоту (SVG inline переполняет его) — берём первый ВИДИМЫЙ элемент (живая проба)
-  const target = await page.evaluate(() => {
-    const box = (el: Element | null): { w: number; h: number } => {
-      if (!el) return { w: 0, h: 0 };
-      const r = el.getBoundingClientRect();
-      return { w: r.width, h: r.height };
-    };
-    const wrapper = document.querySelector("#canvas_v2_wrapper");
-    if (box(wrapper).h > 50) return { selector: "#canvas_v2_wrapper", index: 0 };
-    const svgs = [...(wrapper?.querySelectorAll("svg") ?? [])];
-    let best = -1;
-    let bestArea = 0;
-    svgs.forEach((svg, i) => {
-      const b = box(svg);
-      if (b.w > 100 && b.h > 100 && b.w * b.h > bestArea) {
-        best = i;
-        bestArea = b.w * b.h;
-      }
-    });
-    if (best >= 0) return { selector: "#canvas_v2_wrapper svg", index: best };
-    const canvases = [...document.querySelectorAll("canvas")];
-    const visIdx = canvases.findIndex((c) => { const b = box(c); return b.w > 100 && b.h > 100; });
-    if (visIdx >= 0) return { selector: "canvas", index: visIdx };
-    return null;
-  }).catch(() => null);
+  const target = await page.evaluate(pickRenderTargetInPage).catch(() => null);
   if (!target) {
     throw new McpError("EDITOR_INCOMPATIBLE", "не найден видимый элемент плана (#canvas_v2_wrapper/svg/canvas)");
   }

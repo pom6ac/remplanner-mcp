@@ -1,10 +1,11 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import { STATE_PATH, STATE_ANON_PATH, CACHE_DIR } from "../config.ts";
 import { TOOL_COORD_LIMIT_MM } from "../limits.ts";
 import { McpError, errorToPayload } from "../errors.ts";
-import { loadSession, hasLiveCookies, type SessionState } from "../session.ts";
-import { createAnonProject, loadModel, renameProject, checkStatus, fetchPlannerPage, type ClientPageInfo, type LoadedModel } from "../api.ts";
+import { loadSession, hasLiveCookies, effectiveCookieValue, type SessionState } from "../session.ts";
+import { createAnonProject, loadModel, renameProject, checkStatus, fetchPlannerPage, switchSessionObject, type ClientPageInfo, type LoadedModel, type SessionObjectSwitch } from "../api.ts";
 import { openEditor, openPreviewEditor, type EditorHandle } from "../editor/adapter.ts";
 import { loadCachedTools, fetchTools, extractToolsBundleName, applyToolFixes, searchTools, toToolEntry, type ToolsBundle, type ToolEntry } from "../catalog.ts";
 import { Workspace, type WorkspaceDeps, type EditorLike, type OpenProject } from "../workspace.ts";
@@ -80,8 +81,10 @@ export class ServerContext {
   private readonly plannerPageFn: (session: SessionState, objectId: string, planId?: string) => Promise<string>;
   /** Подменяемый источник моделей GET /setup/api/planner/ (тесты 471). */
   private readonly loadModelFn: (session: SessionState, objectId: string, planId: string) => Promise<LoadedModel>;
+  /** Подменяемое штатное переключение текущего объекта сессии (тесты 504/505 №8). */
+  private readonly switchSessionObjectFn: (session: SessionState, objectId: string) => Promise<SessionObjectSwitch>;
 
-  constructor(options: { offlineFixture?: string; deps?: Partial<WorkspaceDeps>; status?: (session: SessionState) => Promise<ClientPageInfo>; tools?: ToolsBundle; offlineTariff?: ClientPageInfo["tariff"]; offlineAnon?: boolean; plannerPage?: (session: SessionState, objectId: string, planId?: string) => Promise<string>; loadModel?: (session: SessionState, objectId: string, planId: string) => Promise<LoadedModel> } = {}) {
+  constructor(options: { offlineFixture?: string; deps?: Partial<WorkspaceDeps>; status?: (session: SessionState) => Promise<ClientPageInfo>; tools?: ToolsBundle; offlineTariff?: ClientPageInfo["tariff"]; offlineAnon?: boolean; plannerPage?: (session: SessionState, objectId: string, planId?: string) => Promise<string>; loadModel?: (session: SessionState, objectId: string, planId: string) => Promise<LoadedModel>; switchSessionObject?: (session: SessionState, objectId: string) => Promise<SessionObjectSwitch> } = {}) {
     this.depsOverride = options.deps ?? null;
     this.fixturePath = options.offlineFixture ?? null;
     this.mode = options.offlineFixture ? "offline" : "anon";
@@ -93,6 +96,7 @@ export class ServerContext {
     this.offlineAnon = options.offlineAnon ?? false;
     this.plannerPageFn = options.plannerPage ?? ((session, objectId, planId) => fetchPlannerPage(session, objectId, planId));
     this.loadModelFn = options.loadModel ?? ((session, objectId, planId) => loadModel(session, objectId, planId));
+    this.switchSessionObjectFn = options.switchSessionObject ?? ((session, objectId) => switchSessionObject(session, objectId));
   }
 
   /** Страница /planner/ (GET, только чтение): единая точка с тест-инъекцией (471). */
@@ -103,6 +107,17 @@ export class ServerContext {
   /** Модель планировки (GET, только чтение): единая точка с тест-инъекцией (471). */
   loadPlanModel(session: SessionState, objectId: string, planId: string): Promise<LoadedModel> {
     return this.loadModelFn(session, objectId, planId);
+  }
+
+  /**
+   * Штатное переключение «текущего» объекта сессии (504): переход «открыть»
+   * из ЛК — ссылка /planner/oid<id>o<token>/ с захватом Set-Cookie. Единая
+   * точка с тест-инъекцией. 505 №8: переход на КОПИИ сессии — cookies
+   * вызывающей сессии не меняются; результат (cookies + план) публикует
+   * вызывающий код вместе с проверенной моделью.
+   */
+  switchSessionObject(session: SessionState, objectId: string): Promise<SessionObjectSwitch> {
+    return this.switchSessionObjectFn(session, objectId);
   }
 
   session(): SessionState {
@@ -214,8 +229,27 @@ export class ServerContext {
     };
   }
 
-  /** Открыть проект (загрузка по HTTP в каноническую модель). */
-  async open(objectId: string, planId = "1", opts: { anon?: boolean; session?: SessionState } = {}): Promise<{ project: OpenProject; compact: CompactModel; warnings: string[] }> {
+  /**
+   * Открыть проект (загрузка по HTTP в каноническую модель). opts.loaded —
+   * уже проверенный снимок (505 №4): применяется без повторного GET.
+   * 505 №8: смена проекта сериализуется — withOpenLock (используется
+   * project_open вокруг всего сценария «переход → проверка пары → открытие →
+   * публикация сессии») не даёт пересекающимся открытиям подменить cookies
+   * между переходом и выбором плана другой операции.
+   */
+  private openChain: Promise<unknown> = Promise.resolve();
+
+  withOpenLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.openChain.then(fn);
+    this.openChain = run.catch(() => {});
+    return run;
+  }
+
+  async open(objectId: string, planId = "1", opts: { anon?: boolean; session?: SessionState; loaded?: LoadedModel } = {}): Promise<{ project: OpenProject; compact: CompactModel; warnings: string[] }> {
+    return this.openInternal(objectId, planId, opts);
+  }
+
+  private async openInternal(objectId: string, planId: string, opts: { anon?: boolean; session?: SessionState; loaded?: LoadedModel }): Promise<{ project: OpenProject; compact: CompactModel; warnings: string[] }> {
     if (this.workspaceInternal === null) {
       const base = this.deps({ session: opts.session, anon: opts.anon });
       const deps: WorkspaceDeps = { ...base, ...this.depsOverride };
@@ -234,7 +268,10 @@ export class ServerContext {
         (this.depsOverride?.openPreviewEditor ?? base.openPreviewEditor!)(s, objectId, planId, { ...editorOpts, anonymous: editorOpts?.anonymous ?? anon });
       this.workspaceInternal = new Workspace(deps);
     }
-    const project = await this.workspaceInternal.open(objectId, planId, { anon: opts.anon });
+    // 505 №7: план разрешается ОДИН раз — вызывающая сторона (project_open)
+    // передаёт ИТОГОВУЮ пару дальше без повторного выбора (повторный
+    // resolvePlanId здесь подменял бы явный «1» cookie-планом)
+    const project = await this.workspaceInternal.open(objectId, planId, { anon: opts.anon, loaded: opts.loaded });
     // major 376 №3 (ИБ): предупреждение о строках модели, которые редактор
     // вставляет в HTML без экранирования (пользовательские листы); редактор с
     // таким проектом в Chromium MCP не запускается (ensureEditor fail-closed)
@@ -242,6 +279,34 @@ export class ServerContext {
       `модель содержит строку, которую редактор вставляет в HTML без экранирования (${u.collection}[${u.id.slice(0, 20)}].${u.field}) — редактор/сохранение заблокированы`,
     );
     return { project, compact: compactModel(this.workspaceInternal.model), warnings };
+  }
+
+  /**
+   * Планировка проекта: явный plan_id (ЛЮБОЙ, включая «1» — ревью 505 №7:
+   * отсутствие аргумента и явная строка «1» различаются, явный выбор
+   * пользователя cookie не подменяет), иначе — не передан: cookie
+   * object_plan_id при совпадении object_id, иначе «1». Номер планировки не
+   * равен «1» (живой случай: проект 123456 → plan 654321): GET по plan_id=1
+   * отдаёт не тот лист, а редактор открывается на 654321 и первое же изменение
+   * падает EDITOR_PROJECT_MISMATCH. Публичный: project_open (tools-projects)
+   * проверяет привязку plan_id к объекту по ИТОГОВОМУ номеру — выбор из cookie
+   * не должен обходить эту проверку (P1, PR #70).
+   * session — сессия для cookie-ветки (505 №8: копия сессии после перехода
+   * «открыть»; по умолчанию — текущая сессия контекста).
+   */
+  resolvePlanId(objectId: string, requested?: string, session?: SessionState): string {
+    const explicit = (requested ?? "").trim();
+    // явный аргумент (включая «1») — без подмены cookie (ревью 505 №7)
+    if (explicit !== "") return explicit;
+    const s = session ?? this.session();
+    // 508 F3: эффективные cookies запроса — истёкшая object_id не делает объект
+    // «выбранным» (домен/срок — как в cookieHeader, effectiveCookieValue)
+    const cookie = (name: string): string => effectiveCookieValue(s, name);
+    if (cookie("object_id") === objectId) {
+      const fromCookie = cookie("object_plan_id");
+      if (fromCookie !== "") return fromCookie;
+    }
+    return "1";
   }
 
   /**
@@ -344,7 +409,7 @@ export class ServerContext {
   async tools(): Promise<ToolsBundle> {
     if (this.toolsBundle !== null) return this.toolsBundle;
     if (this.mode === "offline") {
-      const path = this.fixturePath!.replace(/[^/]*$/, "catalog-sample.json");
+      const path = join(dirname(this.fixturePath!), "catalog-sample.json");
       if (!existsSync(path)) {
         throw new McpError("NOT_FOUND", `офлайн-фикстура каталога не найдена: ${path}`);
       }

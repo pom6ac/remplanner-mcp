@@ -7,6 +7,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { Model } from "../../src/model/types.ts";
 import { MAX_HEIGHT_MM, MIN_HEIGHT_MM, projectSetHeight } from "../../src/model/height.ts";
 import { demolish, demolishCancel, isDemountableItem } from "../../src/model/demolition.ts";
@@ -17,7 +18,7 @@ import { buildServer } from "../../src/server.ts";
 import { ServerContext } from "../../src/server/context.ts";
 import { compactModel } from "../../src/model/compact.ts";
 
-const ROOT = new URL("../..", import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const HEIGHT_FIXTURE = JSON.parse(readFileSync(`${ROOT}tests/fixtures/ui-ref-project-height.json`, "utf8")) as {
   model: Model;
   expected_after_set_height_mm_3000: {
