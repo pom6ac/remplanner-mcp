@@ -7,6 +7,7 @@ import { ok, tool, type ToolDefLike as ToolDef } from "./toolkit.ts";
 import { McpError } from "../errors.ts";
 import { ensurePrivateDir, fsWriteCalls, inspectPath, writePrivateFile } from "../fs-safe.ts";
 import { PLANS_DIR } from "../config.ts";
+import { parsePlanListing } from "../variants.ts";
 // Этап 433: политика корневого каталога — общий модуль (plans и exports),
 // перенесена из этого файла дословно (ревью 214/216/218/222/226 — тесты plans-root).
 import {
@@ -261,11 +262,12 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         // пространства и ТОЛЬКО по достоверному источнику — ответу API модели
         // (GET /setup/api/planner/): он отдаёт модель ИМЕННО запрошенной пары
         // независимо от cookie сессии (проба 504). Перечень страницы /planner/
-        // НЕ используется: он формируется из cookie сессии — при cookie на
-        // чужой объект валидный plan_id ложно отклонялся (503 §4), а plan_id
-        // cookie-объекта ложно принимался; страница не переключает cookie даже
-        // с plan_id в query (проба 504, шаг 5). Проверяются ВСЕ ветки выбора —
-        // явный plan_id, план из cookie и умолчание «1». Признаки привязки:
+        // используется ТОЛЬКО как независимое подтверждение из ПРОВЕРЕННОГО
+        // контекста объекта (cookie object_id == objectId после перехода
+        // «открыть»): он формируется из cookie сессии — при cookie на чужой
+        // объект перечень чужой и подтверждением не служит. Проверяются ВСЕ
+        // ветки выбора — явный plan_id, план из cookie и умолчание «1».
+        // Признаки привязки:
         //  1) echo object_id/plan_id ответа совпадает с запрошенной парой;
         //  2) непустая модель несёт собственные id той же пары (model.id,
         //     model.plan_id — гард пары 323 N5): сервер отдаёт план по plan_id
@@ -273,15 +275,19 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         //     с echo запрошенного объекта) — ловит только тело модели;
         //     id «0» (проект без сохранений) положительным свидетельством не
         //     считается;
-        //  3) пустая data при числовом save_id>0 — подпись несуществующего
-        //     plan_id (468-1: сайт молча отдаёт пустую модель) — NOT_FOUND,
-        //     чтобы пустая модель не заменила рабочую копию.
+        //  3) 505 №5/№6: отсутствующий/нулевой id объекта или пустое тело —
+        //     привязка НЕ доказана echo (он повторяет запрос даже для чужого
+        //     плана): нужно независимое подтверждение конкретной пары — план в
+        //     ПОЛНОМ перечне объекта из проверенного cookie-контекста; иначе
+        //     явный отказ «пара не подтверждена». Пустой существующий вариант
+        //     открывается, отсутствующий — NOT_FOUND.
         // 505 №4: открытие атомарно — привязка проверяется на ОДНОМ снимке
         // (единственный GET), и ЭТОТ ЖЕ снимок передаётся в ctx.open: второго
         // чтения нет, «первый GET упал — второй принёс чужую модель» исключено.
         // Ошибка чтения модели — отказ открытия (fail-closed), прежний
         // workspace не трогается (раньше открытие продолжалось со вторым GET).
-        const loaded = await ctx.loadPlanModel(ctx.session(), objectId, planId);
+        const session = ctx.session();
+        const loaded = await ctx.loadPlanModel(session, objectId, planId);
         if (loaded.object_id !== objectId || loaded.plan_id !== planId) {
           throw new McpError(
             "NOT_FOUND",
@@ -289,17 +295,10 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
             { details: { reason: "plan_pair_mismatch", object_id: objectId, plan_id: planId, returned_object_id: loaded.object_id, returned_plan_id: loaded.plan_id } },
           );
         }
-        if (loaded.data_empty === true) {
-          if (/^[1-9]\d*$/.test(loaded.save_id)) {
-            throw new McpError(
-              "NOT_FOUND",
-              `планировка ${planId} объекта ${objectId} вернулась пустой (save_id ${loaded.save_id}) — сайт молча отдаёт пустую модель на несуществующий plan_id; передайте существующий plan_id (variant_list / project_list)`,
-              { details: { reason: "empty_unconfirmed", object_id: objectId, plan_id: planId, save_id: loaded.save_id } },
-            );
-          }
-        } else {
-          const bodyId = String(loaded.model["id"] ?? "");
-          const bodyPlanId = String(loaded.model["plan_id"] ?? "");
+        // чужие положительные id тела — отказ раньше подтверждения перечнем
+        const bodyId = String(loaded.model["id"] ?? "");
+        const bodyPlanId = String(loaded.model["plan_id"] ?? "");
+        if (loaded.data_empty !== true) {
           const mismatch: string[] = [];
           if (/^[1-9]\d*$/.test(bodyId) && bodyId !== objectId) mismatch.push(`model.id ${bodyId} ≠ ${objectId}`);
           if (/^[1-9]\d*$/.test(bodyPlanId) && bodyPlanId !== planId) mismatch.push(`model.plan_id ${bodyPlanId} ≠ ${planId}`);
@@ -308,6 +307,47 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
               "NOT_FOUND",
               `модель планировки ${planId} несёт id другой пары (${mismatch.join(", ")}) — план принадлежит другому объекту, открытие чужой модели запрещено`,
               { details: { reason: "model_body_mismatch", object_id: objectId, plan_id: planId } },
+            );
+          }
+        }
+        // тело модели подтверждает пару только ПОЛОЖИТЕЛЬНЫМИ id той же пары;
+        // пустая data при числовом save_id>0 телом не подтверждается вовсе
+        const bodyConfirmed =
+          loaded.data_empty !== true &&
+          /^[1-9]\d*$/.test(bodyId) && bodyId === objectId &&
+          /^[1-9]\d*$/.test(bodyPlanId) && bodyPlanId === planId;
+        const emptyUnconfirmed =
+          loaded.data_empty === true && /^[1-9]\d*$/.test(loaded.save_id);
+        // пустая data при save_id=0 — никогда не сохранявшийся проект (468-1:
+        // подпись несуществующего plan_id — save_id>0); подтверждение не требуется
+        if (emptyUnconfirmed || (!bodyConfirmed && loaded.data_empty !== true)) {
+          // 505 №5/№6: отсутствующий/нулевой id объекта или пустое тело —
+          // привязка НЕ доказана echo (он повторяет запрос даже для чужого
+          // плана): нужно независимое подтверждение конкретной пары — план в
+          // ПОЛНОМ перечне объекта из проверенного cookie-контекста
+          // (cookie object_id == запрошенному объекту); иначе явный отказ.
+          const cookieObject = (session.cookies as { name: string; value: string }[]).find((c) => c.name === "object_id")?.value ?? "";
+          let confirmed = false;
+          if (cookieObject === objectId) {
+            try {
+              const listing = parsePlanListing(await ctx.plannerPage(session, objectId, planId));
+              confirmed = listing.complete && listing.plans.some((p) => p.plan_id === planId);
+            } catch {
+              confirmed = false; // перечень не прочитан — привязка не подтверждена (fail-closed)
+            }
+          }
+          if (!confirmed) {
+            if (emptyUnconfirmed) {
+              throw new McpError(
+                "NOT_FOUND",
+                `планировка ${planId} объекта ${objectId} вернулась пустой (save_id ${loaded.save_id}), а пара не подтверждена перечнем объекта — сайт молча отдаёт пустую модель на несуществующий plan_id; передайте существующий plan_id (variant_list / project_list)`,
+                { details: { reason: "empty_unconfirmed", object_id: objectId, plan_id: planId, save_id: loaded.save_id } },
+              );
+            }
+            throw new McpError(
+              "NOT_FOUND",
+              `модель планировки ${planId} не несёт id запрошенной пары (id объекта/плана отсутствуют или нулевые), а независимое подтверждение из контекста объекта недоступно — пара не подтверждена, открытие чужой модели запрещено`,
+              { details: { reason: "pair_unconfirmed", object_id: objectId, plan_id: planId } },
             );
           }
         }

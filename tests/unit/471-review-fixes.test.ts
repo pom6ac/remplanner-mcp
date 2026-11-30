@@ -94,6 +94,12 @@ function fixtureModel(): Model {
   return structuredClone(env.model);
 }
 
+/** Фикстура с положительными id запрошенной пары (505 №5): тело модели
+ * подтверждает привязку только id той же пары; у фикстуры id 0 — обезличен. */
+function withPair(m: Model | Record<string, unknown>, oid: string, pid: string): Record<string, unknown> {
+  return { ...m, id: oid, plan_id: pid } as unknown as Record<string, unknown>;
+}
+
 const LISTING_OK = `<div id="planner_subobjects"><a class="planner_subobjects_listing_item" data-floor_id="1" data-plan_id="1" href="#">Основная</a><a class="planner_subobjects_listing_item" data-plan_id="42" href="#">Вариант</a></div>`;
 
 function ctxFor(opts: { listing?: string; model?: Record<string, unknown>; planEcho?: string; byPlan?: Record<string, Partial<LoadedModel>> } = {}): ServerContext {
@@ -108,7 +114,7 @@ function ctxFor(opts: { listing?: string; model?: Record<string, unknown>; planE
       save_id: o?.save_id ?? "5",
       units: "cm",
       data_empty: o?.data_empty ?? false,
-      model: o?.model ?? (opts.model ?? (fixtureModel() as unknown as Record<string, unknown>)),
+      model: o?.model ?? withPair(opts.model ?? fixtureModel(), "123", pid),
     };
   };
   return new ServerContext({
@@ -162,7 +168,7 @@ test("471 №3 + 505 №4: перечень страницы не использ
     // единственный GET модели падает — открытие отменяется целиком (505 №4:
     // второго GET нет, «продолжение открытия» с другим снимком исключено)
     if (modelGets === 1) throw new Error("сеть недоступна");
-    return { object_id: "123", plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: fixtureModel() as unknown as Record<string, unknown> };
+    return { object_id: "123", plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: withPair(fixtureModel(), "123", pid) };
   };
   const ctx = new ServerContext({
     plannerPage: async () => {
@@ -205,7 +211,7 @@ test("471 №4: подтверждённый перечнем пустой ва�
   const ctx = variantCtx({
     listing,
     byPlan: {
-      "1": { data_empty: false, model: fixtureModel() as unknown as Record<string, unknown>, plan_id: "1" },
+      "1": { data_empty: false, model: withPair(fixtureModel(), "123", "1"), plan_id: "1" },
       "2": { data_empty: true, model: {}, plan_id: "2" },
     },
   });
@@ -230,7 +236,7 @@ test("471 №4: сервер вернул другую пару id — NOT_FOUND
   const listing = `<div id="planner_subobjects"><a class="planner_subobjects_listing_item" data-plan_id="1" href="#">A</a><a class="planner_subobjects_listing_item" data-plan_id="2" href="#">B</a></div>`;
   const ctx = variantCtx({
     listing,
-    byPlan: { "*": { data_empty: false, model: fixtureModel() as unknown as Record<string, unknown>, plan_id: "999" } },
+    byPlan: { "*": { data_empty: false, model: withPair(fixtureModel(), "123", "999"), plan_id: "999" } },
   });
   const tools = variantTools(ctx);
   const res = await tools["variant_compare"]!.handler({ plan_a: "1", plan_b: "2", object_id: "123", tolerance_mm: 100 });

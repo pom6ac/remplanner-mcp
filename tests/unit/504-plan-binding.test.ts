@@ -24,6 +24,12 @@ function fixtureModel(): Model {
   return structuredClone(env.model);
 }
 
+/** Фикстура с положительными id запрошенной пары (505 №5): тело модели
+ * подтверждает привязку только id той же пары; у фикстуры id 0 — обезличен. */
+function withPair(m: Model | Record<string, unknown>, oid: string, pid: string): Record<string, unknown> {
+  return { ...m, id: oid, plan_id: pid } as unknown as Record<string, unknown>;
+}
+
 /** Сессия с cookies (аккаунтная — как живой state.json). */
 function withCookies(cookies: Array<{ name: string; value: string }>): void {
   saveSession(STATE_PATH, {
@@ -73,7 +79,7 @@ function bindingCtx(opts: {
       save_id: o?.save_id ?? "5",
       units: "cm",
       data_empty: o?.data_empty ?? false,
-      model: o?.model ?? (opts.model ?? (fixtureModel() as unknown as Record<string, unknown>)),
+      model: o?.model ?? withPair(opts.model ?? fixtureModel(), oid, pid),
     };
   };
   const switchSessionObject = opts.switch === null
@@ -144,7 +150,7 @@ test("504: ошибка переключения — предупреждени�
   withCookies([{ name: "object_id", value: "999" }, { name: "object_plan_id", value: "42" }]);
   const loadModel = async (_s: unknown, oid: string, pid: string): Promise<LoadedModel> => ({
     object_id: oid, plan_id: pid, save_id: "5", units: "cm", data_empty: false,
-    model: fixtureModel() as unknown as Record<string, unknown>,
+    model: withPair(fixtureModel(), oid, pid),
   });
   const ctx = new ServerContext({
     loadModel: loadModel as never,

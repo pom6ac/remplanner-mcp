@@ -21,10 +21,16 @@ function fixtureModel(): Model {
   return structuredClone(env.model);
 }
 
+/** Фикстура с положительными id запрошенной пары (505 №5): тело модели
+ * подтверждает привязку только id той же пары; у фикстуры id 0 — обезличен. */
+function withPair(m: Model | Record<string, unknown>, oid: string, pid: string): Record<string, unknown> {
+  return { ...m, id: oid, plan_id: pid } as unknown as Record<string, unknown>;
+}
+
 const text = (r: { content: Array<{ type: string; text?: string }> }): string => r.content[0]?.text ?? "";
 
 function loadOk(_s: unknown, oid: string, pid: string): Promise<LoadedModel> {
-  return Promise.resolve({ object_id: oid, plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: fixtureModel() as unknown as Record<string, unknown> });
+  return Promise.resolve({ object_id: oid, plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: withPair(fixtureModel(), oid, pid) });
 }
 
 test("505 №4: сбой единственного GET — прежний workspace (модель, история, dirty) сохранён", async () => {
@@ -86,7 +92,7 @@ test("505 №4: успешное открытие применяет ровно 
 
 test("505 №4: echo другой пары на единственном снимке — NOT_FOUND, прежний workspace не тронут", async () => {
   const loadModel = async (_s: unknown, _oid: string, pid: string): Promise<LoadedModel> =>
-    ({ object_id: "123", plan_id: pid === "1" ? "1" : "42", save_id: "5", units: "cm", data_empty: false, model: fixtureModel() as unknown as Record<string, unknown> });
+    ({ object_id: "123", plan_id: pid === "1" ? "1" : "42", save_id: "5", units: "cm", data_empty: false, model: withPair(fixtureModel(), "123", pid === "1" ? "1" : "42") });
   const ctx = new ServerContext({ loadModel: loadModel as never, deps: { loadModel } });
   const open = projectTools(ctx)["project_open"]!;
   await open.handler({ object_id: "123", plan_id: "1" });

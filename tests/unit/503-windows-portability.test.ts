@@ -23,6 +23,12 @@ function fixtureModel(): Model {
   return structuredClone(env.model);
 }
 
+/** Фикстура с положительными id запрошенной пары (505 №5): тело модели
+ * подтверждает привязку только id той же пары; у фикстуры id 0 — обезличен. */
+function withPair(m: Model | Record<string, unknown>, oid: string, pid: string): Record<string, unknown> {
+  return { ...m, id: oid, plan_id: pid } as unknown as Record<string, unknown>;
+}
+
 function withCookies(cookies: Array<{ name: string; value: string }>): void {
   saveSession(STATE_PATH, {
     cookies: cookies.map((c) => ({ ...c, domain: "remplanner.ru", path: "/", expires: Math.floor(Date.now() / 1000) + 3600 })),
@@ -84,7 +90,7 @@ function cookieCtx(opts: { listing: string; planEcho?: string; model?: Record<st
       save_id: o?.save_id ?? "5",
       units: "cm",
       data_empty: o?.data_empty ?? false,
-      model: o?.model ?? (opts.model ?? (fixtureModel() as unknown as Record<string, unknown>)),
+      model: o?.model ?? withPair(opts.model ?? fixtureModel(), "123", pid),
     };
   };
   return new ServerContext({
@@ -100,7 +106,7 @@ test("503: project_open — планировка из cookie проходит п
   let modelGets = 0;
   const loadModel = async (_s: unknown, _oid: unknown, pid: string): Promise<LoadedModel> => {
     modelGets++;
-    return { object_id: "123", plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: fixtureModel() as unknown as Record<string, unknown> };
+    return { object_id: "123", plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: withPair(fixtureModel(), "123", pid) };
   };
   const ctx = new ServerContext({
     plannerPage: async () => {
@@ -125,7 +131,7 @@ test("504: cookie на чужой объект + явный валидный pla
   let requested: Array<[string, string]> = [];
   const loadModel = async (_s: unknown, oid: string, pid: string): Promise<LoadedModel> => {
     requested.push([oid, pid]);
-    return { object_id: oid, plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: fixtureModel() as unknown as Record<string, unknown> };
+    return { object_id: oid, plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: withPair(fixtureModel(), oid, pid) };
   };
   const ctx = new ServerContext({
     plannerPage: async () => {
@@ -178,7 +184,7 @@ test("505 №7: project_open — явный plan_id «1» при cookie того
   let requested = "";
   const loadModel = async (_s: unknown, _oid: unknown, pid: string): Promise<LoadedModel> => {
     requested = pid;
-    return { object_id: "123", plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: fixtureModel() as unknown as Record<string, unknown> };
+    return { object_id: "123", plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: withPair(fixtureModel(), "123", pid) };
   };
   const ctx = new ServerContext({ loadModel: loadModel as never, deps: { loadModel } });
   const open = projectTools(ctx)["project_open"]!;
@@ -191,7 +197,7 @@ test("503: project_open — cookie другого объекта: план «1»
   withCookies([{ name: "object_id", value: "999" }, { name: "object_plan_id", value: "42" }]);
   let plannerGets = 0;
   const loadModel = async (_s: unknown, _oid: unknown, pid: string): Promise<LoadedModel> => {
-    return { object_id: "123", plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: fixtureModel() as unknown as Record<string, unknown> };
+    return { object_id: "123", plan_id: pid, save_id: "5", units: "cm", data_empty: false, model: withPair(fixtureModel(), "123", pid) };
   };
   const ctx = new ServerContext({
     plannerPage: async () => {
