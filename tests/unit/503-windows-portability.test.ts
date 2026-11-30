@@ -224,6 +224,8 @@ test("503: project_open — cookie другого объекта: план «1»
 type FakeEl = {
   getBoundingClientRect: () => { width: number; height: number };
   childElementCount?: number;
+  id?: string;
+  getAttribute?: (name: string) => string | null;
   querySelectorAll?: (sel: string) => FakeEl[];
 };
 
@@ -254,9 +256,11 @@ function withFakeDom(fn: () => void): void {
   }
 }
 
-const el = (w: number, h: number, childElementCount = 2): FakeEl => ({
+const el = (w: number, h: number, childElementCount = 2, attrs: { id?: string; cls?: string } = {}): FakeEl => ({
   getBoundingClientRect: () => ({ width: w, height: h }),
   childElementCount,
+  id: attrs.id,
+  getAttribute: (name: string) => (name === "class" ? attrs.cls ?? null : null),
 });
 
 test("503: render_plan — приоритет #main_svg даже при большом пустом оверлее", () => {
@@ -276,12 +280,31 @@ test("503: render_plan — маленький #main_svg не выбираетс�
   });
 });
 
-test("503: render_plan — пустой слой-обложка (1 ребёнок) исключён, берётся непустой svg", () => {
+test("503: render_plan — обложка исключена по признакам (class svgCover), план с 3 детьми взят", () => {
   withFakeDom(() => {
-    const cover = el(1600, 1000, 1);
+    const cover = el(1600, 1000, 1, { id: "svgCover" });
     const plan = el(1200, 800, 3);
     fakeDocument({ wrapper: { getBoundingClientRect: () => ({ width: 0, height: 0 }), querySelectorAll: () => [cover, plan] } });
     assert.deepEqual(pickRenderTargetInPage(), { selector: "#canvas_v2_wrapper svg", index: 1 });
+  });
+});
+
+test("505 №9: видимый SVG с ЕДИНСТВЕННОЙ группой геометрии выбирается (число детей не признак обложки)", () => {
+  withFakeDom(() => {
+    // главный слой отсутствует, wrapper нулевой высоты; единственный видимый
+    // svg несёт одну группу геометрии (g) со всем планом и не является обложкой
+    const plan = el(1600, 1000, 1, { cls: "plan-layer" });
+    fakeDocument({ wrapper: { getBoundingClientRect: () => ({ width: 0, height: 0 }), querySelectorAll: () => [plan] } });
+    assert.deepEqual(pickRenderTargetInPage(), { selector: "#canvas_v2_wrapper svg", index: 0 });
+  });
+});
+
+test("505 №9: обложка по class=cover исключена даже будучи единственным кандидатом", () => {
+  withFakeDom(() => {
+    const cover = el(1600, 1000, 3, { cls: "cover" });
+    fakeDocument({ wrapper: { getBoundingClientRect: () => ({ width: 0, height: 0 }), querySelectorAll: () => [cover] } });
+    // обложка не план: fallback — canvas (нет) → null
+    assert.equal(pickRenderTargetInPage(), null);
   });
 });
 

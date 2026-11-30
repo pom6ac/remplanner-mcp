@@ -971,8 +971,10 @@ export type RenderTarget = { selector: string; index: number };
  * 1) главный слой плана — #main_svg. Приоритет над эвристикой «самый большой svg»:
  * оверлеи-«обложки» (svgCover/cover, 1 ребёнок) на весь холст после ресайза viewport
  * дают пустой белый PNG.
- * 2) видимый #canvas_v2_wrapper; 3) самый большой непустой svg (>1 ребёнка — пустые
- * слои-обложки планом не являются); 4) первый видимый canvas.
+ * 2) видимый #canvas_v2_wrapper; 3) самый большой видимый svg — 505 №9: обложки
+ * исключаются по ПРИЗНАКАМ (id/class «cover»), а не по числу непосредственных
+ * детей: видимый svg с единственной группой геометрии может содержать весь план;
+ * 4) первый видимый canvas.
  */
 export function pickRenderTargetInPage(): RenderTarget | null {
   const box = (el: Element | null): { w: number; h: number } => {
@@ -990,11 +992,13 @@ export function pickRenderTargetInPage(): RenderTarget | null {
   let bestArea = 0;
   svgs.forEach((svg, i) => {
     const b = box(svg);
-    // пустые слои-обложки планом не являются
-    if (svg.childElementCount > 1 && b.w > 100 && b.h > 100 && b.w * b.h > bestArea) {
-      best = i;
-      bestArea = b.w * b.h;
-    }
+    if (!(b.w > 100 && b.h > 100) || b.w * b.h <= bestArea) return;
+    // 505 №9: известные обложки (svgCover/cover) исключаются по признакам
+    // элемента, а не по числу непосредственных детей
+    const marker = `${(svg as { id?: string }).id ?? ""} ${svg.getAttribute?.("class") ?? ""}`;
+    if (/cover/i.test(marker)) return;
+    best = i;
+    bestArea = b.w * b.h;
   });
   if (best >= 0) return { selector: "#canvas_v2_wrapper svg", index: best };
   const canvases = [...document.querySelectorAll("canvas")];
