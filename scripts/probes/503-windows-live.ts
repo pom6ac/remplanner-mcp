@@ -1,0 +1,202 @@
+// 503: живая проба переносимости/выбора планировки — ТОЛЬКО ЧТЕНИЕ
+// (project_open, render_plan, GET-модели; никаких записей на сайт, никаких
+// новых проектов). Проверяется:
+//   1) project_open dev-объекта БЕЗ plan_id — планировка берётся из cookie
+//      object_plan_id (совпадение с ожидаемой печатается только да/нет);
+//   2) render_plan → PNG: печатаются ТОЛЬКО размер файла и доля не-белых
+//      пикселей (порог > 1%); файл не открывается и не показывается;
+//   3) sig (канон probe-sig) dev-объекта и READONLY-объекта до/после равны
+//      (расхождение READONLY — СТОП, код 3, эскалация координатору).
+// ID — ТОЛЬКО из env (в файлы, коммиты и git-отчёты не пишутся):
+//   REMPLANNER_PROBE_OBJECT_ID REMPLANNER_PROBE_PLAN_ID
+//   REMPLANNER_PROBE_READONLY_ID REMPLANNER_PROBE_READONLY_PLAN_ID
+//   REMPLANNER_PROBE_RUN_N=<номер прогона> (лог .orca-reports/tmp/503-<n>.log,
+//   stdout и файл пишут одни и те же строки белого списка — 473 №1).
+// Вывод — белый список (счётчики/статусы/размеры), сырой HTML/JSON сайта
+// не печатается. Гарды пары объект/план и коллизий — probe-guard.
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { inflateSync } from "node:zlib";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { closeBrowser } from "../../src/browser.ts";
+import { buildServer } from "../../src/server.ts";
+import { ServerContext } from "../../src/server/context.ts";
+import { loadModel, type LoadedModel } from "../../src/api.ts";
+import { gitRepoRoot } from "../../src/repo-root.ts";
+import { sig } from "./probe-sig.ts";
+import { assertTargetPair, probeWriteEnv, finalExitCode } from "./probe-guard.ts";
+
+const runN = process.env["REMPLANNER_PROBE_RUN_N"] ?? "";
+if (!/^\d+$/.test(runN)) {
+  console.error("нужен REMPLANNER_PROBE_RUN_N=<номер прогона> — лог пишется по номеру, не перезаписывается");
+  process.exit(1);
+}
+const ROOT_DIR = (): string => {
+  const root = gitRepoRoot();
+  if (!root) throw new Error("корень репо не найден (git недоступен) — пробы нельзя адресовать");
+  return root;
+};
+mkdirSync(join(ROOT_DIR(), ".orca-reports/tmp"), { recursive: true });
+const LOG = join(ROOT_DIR(), ".orca-reports/tmp", `503-${runN}.log`);
+writeFileSync(LOG, `# 503 probe ${runN} ${new Date().toISOString()} GET+open+render only\n`);
+const log = (s: string): void => {
+  appendFileSync(LOG, s + "\n");
+  console.log(s);
+};
+setTimeout(() => { console.error("WATCHDOG"); process.exit(90); }, 14 * 60_000).unref();
+
+// ---------- минимальный декодер PNG (8 бит, без interlace, colorType 2/6):
+// нужны только доля не-белых пикселей и размеры — без image-зависимостей.
+type Png = { width: number; height: number; bpp: number; data: Buffer };
+function decodePng(buf: Buffer): Png {
+  const SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (!buf.subarray(0, 8).equals(SIG)) throw new Error("png: сигнатура");
+  let pos = 8;
+  let width = 0, height = 0, bitDepth = 0, colorType = 0, interlace = 0;
+  const idat: Buffer[] = [];
+  while (pos_ok(pos)) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.subarray(pos + 4, pos + 8).toString("latin1");
+    const body = buf.subarray(pos + 8, pos + 8 + len);
+    if (type === "IHDR") {
+      width = body.readUInt32BE(0);
+      height = body.readUInt32BE(4);
+      bitDepth = body[8]!;
+      colorType = body[9]!;
+      interlace = body[12]!;
+    } else if (type === "IDAT") {
+      idat.push(body);
+    } else if (type === "IEND") break;
+    pos += 12 + len;
+  }
+  function pos_ok(p: number): boolean { return p + 8 <= buf.length; }
+  if (bitDepth !== 8 || interlace !== 0) throw new Error(`png: неподдерживаемый формат (depth=${bitDepth}, interlace=${interlace})`);
+  if (colorType !== 6 && colorType !== 2) throw new Error(`png: colorType ${colorType} не поддержан`);
+  const bpp = colorType === 6 ? 4 : 3;
+  const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * bpp;
+  const out = Buffer.alloc(height * stride);
+  const paeth = (a: number, b: number, c: number): number => {
+    const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+  let rp = 0;
+  for (let y = 0; y < height; y++) {
+    const filter = raw[rp++]!;
+    for (let x = 0; x < stride; x++) {
+      const rawByte = raw[rp++]!;
+      const left = x >= bpp ? out[y * stride + x - bpp]! : 0;
+      const up = y > 0 ? out[(y - 1) * stride + x]! : 0;
+      const ul = y > 0 && x >= bpp ? out[(y - 1) * stride + x - bpp]! : 0;
+      let v: number;
+      if (filter === 0) v = rawByte;
+      else if (filter === 1) v = rawByte + left;
+      else if (filter === 2) v = rawByte + up;
+      else if (filter === 3) v = rawByte + ((left + up) >> 1);
+      else v = rawByte + paeth(left, up, ul);
+      out[y * stride + x] = v & 0xff;
+    }
+  }
+  return { width, height, bpp, data: out };
+}
+
+/** Доля не-белых пикселей (0..1): белый — r,g,b ≥ 246 (альфа 0 = белый). */
+function nonWhiteFraction(png: Png): number {
+  const total = png.width * png.height;
+  let non = 0;
+  for (let i = 0; i < total; i++) {
+    const o = i * png.bpp;
+    const a = png.bpp === 4 ? png.data[o + 3]! : 255;
+    const white = a === 0 || (png.data[o]! >= 246 && png.data[o + 1]! >= 246 && png.data[o + 2]! >= 246);
+    if (!white) non++;
+  }
+  return non / total;
+}
+
+type TextContent = { content: Array<{ type: string; text?: string; data?: string }> };
+const text = (r: unknown): string =>
+  ((r as TextContent).content ?? []).filter((c) => c.type === "text").map((c) => c.text ?? "").join("");
+const imageOf = (r: unknown): { data: string; mimeType: string } | null => {
+  const img = ((r as TextContent).content ?? []).find((c) => c.type === "image");
+  return img ? { data: img.data ?? "", mimeType: (img as { mimeType?: string }).mimeType ?? "image/png" } : null;
+};
+
+let exitCode = 0;
+const check = (ok: boolean, msg: string): void => { log(`${ok ? "PASS" : "FAIL"}: ${msg}`); if (!ok) exitCode = 1; };
+
+try {
+  const ids = probeWriteEnv();
+  const ctx = new ServerContext();
+  const server = buildServer(ctx);
+  const client = new Client({ name: "503-windows-live", version: "0.0.0" });
+  const [ta, tb] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(tb), client.connect(ta)]);
+  const call = async (name: string, args: Record<string, unknown> = {}): Promise<{ json: Record<string, unknown>; image: { data: string; mimeType: string } | null; isError: boolean }> => {
+    const res = await client.callTool({ name, arguments: args }, undefined, { timeout: 600_000 });
+    const content = (res as TextContent).content ?? [];
+    const img = content.find((c) => c.type === "image");
+    return {
+      json: JSON.parse(content.filter((c) => c.type === "text").map((c) => c.text ?? "").join("") || "{}") as Record<string, unknown>,
+      image: img ? { data: (img as { data?: string }).data ?? "", mimeType: (img as { mimeType?: string }).mimeType ?? "image/png" } : null,
+      isError: (res as { isError?: boolean }).isError === true,
+    };
+  };
+
+  // Гард пары dev-объекта (GET, только чтение)
+  await assertTargetPair(ctx.session(), ids.objectId, ids.planId);
+  log("pair_guard: ok");
+
+  // sig до (GET)
+  const devBefore: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+  const roBefore: LoadedModel = await loadModel(ctx.session(), ids.readonlyId, ids.readonlyPlanId);
+  const devSigBefore = sig(devBefore.model);
+  const roSigBefore = sig(roBefore.model);
+
+  // 1) project_open БЕЗ plan_id → планировка из cookie object_plan_id
+  const opened = await call("project_open", { object_id: ids.objectId });
+  if (opened.isError) {
+    log("project_open: error");
+    throw new Error("project_open не удался (детали в отладке вне лога)");
+  }
+  const openedPlan = String((opened.json["project"] as Record<string, unknown> | undefined)?.["planId"] ?? "");
+  const warnings = (opened.json["warnings"] ?? []) as unknown[];
+  check(openedPlan === ids.planId, `plan_match: ${openedPlan === ids.planId ? "yes" : "no"} (печатается только совпадение; warnings_count=${warnings.length})`);
+
+  // 2) render_plan → PNG (файл сохраняется для отчёта, НЕ открывается)
+  const rendered = await call("render_plan", {});
+  if (rendered.isError || !rendered.image) {
+    log("render_plan: error (без картинки)");
+    throw new Error("render_plan не отдал PNG");
+  }
+  const pngBuf = Buffer.from(rendered.image.data, "base64");
+  const pngPath = join(ROOT_DIR(), ".orca-reports/tmp", `503-render-${runN}.png`);
+  writeFileSync(pngPath, pngBuf);
+  const png = decodePng(pngBuf);
+  const frac = nonWhiteFraction(png);
+  log(`png_size: ${pngBuf.length}`);
+  log(`png_pixels: ${png.width}x${png.height}`);
+  log(`nonwhite_frac: ${(frac * 100).toFixed(2)}%`);
+  check(frac > 0.01, `nonwhite>1%: ${frac > 0.01 ? "yes" : "no"}`);
+  check(rendered.image.mimeType === "image/png", "mime: image/png");
+
+  // 3) sig после (GET): dev и READONLY
+  const devAfter: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+  const roAfter: LoadedModel = await loadModel(ctx.session(), ids.readonlyId, ids.readonlyPlanId);
+  check(sig(devAfter.model) === devSigBefore, `sig dev до/после: ${sig(devAfter.model) === devSigBefore ? "equal" : "CHANGED"}`);
+  const roChanged = sig(roAfter.model) !== roSigBefore;
+  check(!roChanged, `sig readonly до/после: ${roChanged ? "CHANGED" : "equal"}`);
+  if (roChanged) {
+    log("READONLY: CHANGED — СТОП-ПРАВИЛО (эскалация координатору)");
+    await closeBrowser().catch(() => {});
+    process.exit(3);
+  }
+  await closeBrowser().catch(() => {});
+} catch (e) {
+  log(`ERROR: ${e instanceof Error ? e.name : "ошибка"} (детали без сырого текста сайта: ${e instanceof Error && e.name === "Error" ? "see terminal" : "?"})`);
+  console.error(String(e instanceof Error ? `${e.name}: ${e.message.slice(0, 300)}` : e).slice(0, 400));
+  await closeBrowser().catch(() => {});
+  process.exit(1);
+}
+await closeBrowser().catch(() => {});
+process.exit(finalExitCode(exitCode, false));
