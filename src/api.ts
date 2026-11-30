@@ -1,6 +1,6 @@
 import type { SessionState, SessionCookie } from "./session.ts";
 import { BASE_URL, HTTP_TIMEOUT_MS, USER_AGENT } from "./config.ts";
-import { cookieHeader } from "./session.ts";
+import { cookieHeader, effectiveCookieValue } from "./session.ts";
 import { McpError } from "./errors.ts";
 import { globalLimiter, httpRequestJson, httpRequestRaw, saveLimiter, safePath, parseSetCookie } from "./http.ts";
 
@@ -208,12 +208,18 @@ export async function switchSessionObject(session: SessionState, objectId: strin
     const stale = draft.cookies.findIndex((c) => c.name === "object_plan_id");
     if (stale >= 0) draft.cookies.splice(stale, 1);
   }
-  // проверка результата ДО публикации: сервер обязан подтвердить запрошенный объект
-  const cookieObject = draft.cookies.find((c) => c.name === "object_id")?.value ?? "";
+  // проверка результата ДО публикации: сервер обязан подтвердить запрошенный объект.
+  // 510 R3: подтверждение — по ЭФФЕКТИВНОЙ object_id черновика (фильтр срока/домена,
+  // как в session.cookieHeader). 302 без Set-Cookie объекта оставляет в черновике
+  // прежнюю (например, истёкшую) object_id, чьё ЗНАЧЕНИЕ может совпадать с
+  // запрошенным объектом: сырой find принимал такое «совпадение» за подтверждение
+  // перехода, project_open открывал объект, которого сайт не подтвердил, и следующий
+  // render получал EDITOR_PROJECT_MISMATCH.
+  const cookieObject = effectiveCookieValue(draft, "object_id");
   if (cookieObject !== objectId) {
-    throw new McpError("SITE_ERROR", "переход «открыть» не подтвердил object_id в cookies — сессия не переключена");
+    throw new McpError("SITE_ERROR", "переход «открыть» не подтвердил object_id в cookies (эффективная cookie объекта отсутствует или чужая) — сессия не переключена");
   }
-  const planId = draft.cookies.find((c) => c.name === "object_plan_id")?.value ?? "";
+  const planId = effectiveCookieValue(draft, "object_plan_id");
   return { cookies: draft.cookies, planId };
 }
 
