@@ -188,7 +188,6 @@ try {
   const bm = backup.model as AnyRec;
 
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
-  await assertEditorPlanMatch(wsOf()?.editorOrNull() as never, ids.planId);
 
   // === фаза 0: умолчания DOM-диалога щитка (без записей) ===
   console.log("=== фаза 0: умолчания DOM-диалога щитка (read-only) ===");
@@ -259,6 +258,8 @@ try {
     if (!waterRes.ok || !waterRes.payload) {
       check(false, `water_auto_build отказал: ${waterRes.err.slice(0, 240)}`);
     } else {
+      // редактор открыт (prepareEditor у мастера) — гард «план в редакторе == серверу» (№6г 355)
+      await assertEditorPlanMatch(wsOf()?.editorOrNull() as never, ids.planId);
       const p = waterRes.payload as AnyRec;
       const createdNodes = ((p["created_nodes"] ?? []) as AnyRec[]).map((n) => String(n["id"]));
       const createdCollectors = ((p["created_collectors"] ?? []) as AnyRec[]).map((n) => String(n["id"]));
