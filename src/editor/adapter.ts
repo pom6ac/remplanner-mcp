@@ -1072,12 +1072,22 @@ export async function renderPlan(page: Page, options: RenderOptions): Promise<Bu
     const vp = page.viewportSize();
     if (vp && vp.width !== width) {
       await page.setViewportSize({ width, height: Math.round((width * vp.height) / vp.width) });
-      // ждать переразложения SVG: по устаревшему bbox скриншот берёт пустой оверлей
-      await page.waitForFunction((w) => {
+      // 508 F6: ждать СТАБИЛЬНЫЙ ненулевой bbox (два одинаковых замера подряд) —
+      // боковая панель может сохранять расхождение с viewport больше 2px и после
+      // успешной раскладки: прежнее сравнение с шириной viewport приводило к
+      // таймауту 3с на каждый resize, а подавление ошибки не подтверждало
+      // стабильность геометрии
+      await page.waitForFunction(() => {
         const m = document.querySelector("#main_svg");
         if (!m) return true;
-        return Math.abs(m.getBoundingClientRect().width - w) <= 2;
-      }, width, { timeout: 3000, polling: 100 }).catch(() => {});
+        const r = m.getBoundingClientRect();
+        if (!(r.width > 0) || !(r.height > 0)) return false;
+        const g = globalThis as unknown as { __renderBboxStableKey?: string };
+        const key = `${Math.round(r.width)}x${Math.round(r.height)}`;
+        if (g.__renderBboxStableKey === key) return true;
+        g.__renderBboxStableKey = key;
+        return false;
+      }, undefined, { timeout: 3000, polling: 100 }).catch(() => {});
       await page.waitForTimeout(400);
     }
   }
