@@ -59,6 +59,8 @@ function mockPage(opts: {
         const res = opts.normalizeResult?.() ?? { copy: {}, rooms: [], before: { walls: 0, holes: 0, items: 0 }, after: { walls: 0, holes: 0, items: 0 } };
         return res;
       }
+      // текущие id страницы для предсохранительной сверки (505: object_id+plan_id)
+      if (src.includes("dataset.objectId")) return { object_id: "123", plan_id: "1" };
       return {};
     },
   };

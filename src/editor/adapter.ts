@@ -643,12 +643,21 @@ export function buildHandle(
       // квота сохранений сайта (≤ 1 в 5 с, R2-10): браузерный save не минует лимитер
       await limiter.acquire();
       await page.evaluate(PAGE.clearFog);
-      // предсохранительная сверка целевого проекта (инцидент 2026-11-15): если object_id
-      // на странице сменился после открытия — project.save не запускается вовсе
+      // предсохранительная сверка целевого проекта (инцидент 2026-11-15;
+      // ревью 505 «Проверки и границы»): сравниваются И object_id, И plan_id —
+      // смена одного plan_id или ошибка чтения идентификаторов сами по себе
+      // должны останавливать сохранение (fail-closed: нечитаемые id — отказ)
       const current = await page.evaluate(PAGE.currentIds).catch(() => null) as { object_id?: string | null; plan_id?: string | null } | null;
-      if (current && typeof current.object_id === "string" && current.object_id !== "" && current.object_id !== expectedObjectId) {
-        throw new McpError("EDITOR_PROJECT_MISMATCH", `страница редактора сменила проект: object_id ${current.object_id} ≠ целевого ${expectedObjectId} — сохранение отменено`, {
-          details: { expected_object_id: expectedObjectId, current_object_id: current.object_id },
+      const readObject = current && typeof current.object_id === "string" ? current.object_id : "";
+      const readPlan = current && typeof current.plan_id === "string" ? current.plan_id : "";
+      if (readObject === "" || readPlan === "") {
+        throw new McpError("EDITOR_PROJECT_MISMATCH", `перед сохранением не читаются идентификаторы проекта страницы (object_id: ${readObject === "" ? "нет" : "ok"}, plan_id: ${readPlan === "" ? "нет" : "ok"}) — сохранение отменено (fail-closed)`, {
+          details: { expected_object_id: expectedObjectId, expected_plan_id: expectedPlanId, read_object_id: readObject === "", read_plan_id: readPlan === "" },
+        });
+      }
+      if (readObject !== expectedObjectId || readPlan !== expectedPlanId) {
+        throw new McpError("EDITOR_PROJECT_MISMATCH", `страница редактора сменила проект: object_id ${readObject} / plan_id ${readPlan} ≠ целевых ${expectedObjectId}/${expectedPlanId} — сохранение отменено`, {
+          details: { expected_object_id: expectedObjectId, expected_plan_id: expectedPlanId, current_object_id: readObject, current_plan_id: readPlan },
         });
       }
       // R2-8: ОДИН постоянный listener регистрируется ДО триггера сохранения и
