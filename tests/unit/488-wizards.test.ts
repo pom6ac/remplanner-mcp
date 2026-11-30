@@ -197,14 +197,23 @@ test("488: добавленная пустая рейка — НЕ пусто (�
 
 test("488: штатный ввод — часть начальной структуры; лишний порт/подключение — не пусто", () => {
   const rec = initialShieldRecord();
+  // параметры ввода из эталона редактора (index/phase, 284) — часть начальной структуры
+  const recIdx = structuredClone(rec);
+  ((recIdx["inputs"] as AnyRec)["in1"] as AnyRec)["index"] = 0;
+  ((recIdx["inputs"] as AnyRec)["in1"] as AnyRec)["phase"] = 1;
+  assert.equal(shieldIsEmpty(recIdx as never), true);
   // подключённый порт ввода — пользовательские данные
   const rec2 = structuredClone(rec);
   (((rec2["inputs"] as AnyRec)["in1"] as AnyRec)["ports"] as AnyRec[])[1]!["connected"] = 1;
   assert.equal(shieldIsEmpty(rec2 as never), false);
-  // лишнее поле ввода
+  // лишний ключ ввода (не index/phase) — пользовательские данные
   const rec3 = structuredClone(rec);
-  ((rec3["inputs"] as AnyRec)["in1"] as AnyRec)["index"] = 0;
+  ((rec3["inputs"] as AnyRec)["in1"] as AnyRec)["comment"] = "x";
   assert.equal(shieldIsEmpty(rec3 as never), false);
+  // нештатная фаза ввода
+  const rec3b = structuredClone(rec);
+  ((rec3b["inputs"] as AnyRec)["in1"] as AnyRec)["phase"] = 3;
+  assert.equal(shieldIsEmpty(rec3b as never), false);
   // нештатный набор портов
   const rec4 = structuredClone(rec);
   ((rec4["inputs"] as AnyRec)["in1"] as AnyRec)["ports"] = [

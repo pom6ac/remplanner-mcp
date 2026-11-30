@@ -270,8 +270,13 @@ export function isInitialShieldStructure(shield: Record<string, unknown> | null 
   // 0 вводов или ровно один штатный ввод init_inputs() (земля/ноль/фаза, не подключены)
   if (inputList.length > 1) return false;
   for (const input of inputList) {
+    // параметры ввода штатной структуры: index (порядок, 0) и phase (1 — единственная
+    // фаза FAQ); эталон ui-ref-shield-* (284): редактор сериализует ввод с этими
+    // полями — другие ключи/значения считаются пользовательскими данными
     const inputKeys = Object.keys(input).filter((k) => k !== "id" && k !== "ports");
-    if (inputKeys.length > 0) return false;
+    if (inputKeys.some((k) => k !== "index" && k !== "phase")) return false;
+    if (input["index"] !== undefined && input["index"] !== 0) return false;
+    if (input["phase"] !== undefined && input["phase"] !== 1) return false;
     const ports = input["ports"];
     if (!Array.isArray(ports) || ports.length !== 3) return false;
     const types = new Set<string>();
