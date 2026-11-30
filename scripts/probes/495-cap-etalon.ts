@@ -62,7 +62,7 @@ const call = async (name: string, args: Record<string, unknown> = {}): Promise<R
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 const runN = process.env["REMPLANNER_PROBE_RUN_N"] ?? "";
-if (process.argv[2] !== "check" && !/^\d+$/.test(runN)) {
+if (process.argv[2] !== "check" && process.argv[2] !== "cleanup-walls" && !/^\d+$/.test(runN)) {
   console.error("нужен REMPLANNER_PROBE_RUN_N=<номер прогона>");
   process.exit(1);
 }
