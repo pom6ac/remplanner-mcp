@@ -2,7 +2,7 @@ import type { SessionState, SessionCookie } from "./session.ts";
 import { BASE_URL, HTTP_TIMEOUT_MS, USER_AGENT } from "./config.ts";
 import { cookieHeader } from "./session.ts";
 import { McpError } from "./errors.ts";
-import { globalLimiter, httpRequestJson, httpRequestRaw, saveLimiter, safePath } from "./http.ts";
+import { globalLimiter, httpRequestJson, httpRequestRaw, saveLimiter, safePath, parseSetCookie } from "./http.ts";
 
 export type ClientProject = {
   object_id: string;
@@ -196,6 +196,18 @@ export async function switchSessionObject(session: SessionState, objectId: strin
   // переход: Set-Cookie захватывается в черновик; тело страницы (≈1 МБ) не читается
   const res = await httpRequestRaw({ path: link, session: draft, captureCookiesInto: draft });
   await res.body?.cancel().catch(() => {});
+  // 508 F4: переход без свежей object_plan_id (Set-Cookie только объекта) —
+  // прежняя cookie плана из черновика УДАЛЯЕТСЯ: иначе она остаётся от прежнего
+  // объекта, resolvePlanId принимает её за план нового объекта, и открытие
+  // делает GET с планом прежнего объекта (ложный NOT_FOUND)
+  const setNames = new Set(
+    (typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [])
+      .map((raw) => parseSetCookie(raw).name),
+  );
+  if (!setNames.has("object_plan_id")) {
+    const stale = draft.cookies.findIndex((c) => c.name === "object_plan_id");
+    if (stale >= 0) draft.cookies.splice(stale, 1);
+  }
   // проверка результата ДО публикации: сервер обязан подтвердить запрошенный объект
   const cookieObject = draft.cookies.find((c) => c.name === "object_id")?.value ?? "";
   if (cookieObject !== objectId) {
