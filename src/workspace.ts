@@ -1543,13 +1543,36 @@ export class Workspace {
     assertModelSafeForEditor(this.model);
     if (!this.editorInternal) {
       const p = this.project!;
-      this.editorInternal = await this.deps.openEditor(this.deps.session, p.objectId, p.planId, { anonymous: p.anon });
+      // 510 R2: незавершённое создание handle входит в смену поколения.
+      // Пока openEditor ждёт, project_open другого проекта может применить
+      // новое поколение (editorInternal ещё null — close-барьер не сработал):
+      // перед кешированием handle поколение сверяется, устаревший — закрывается.
+      const gen = this.generation;
+      // инцидент 2026-11-15: анонимный проект — редактор без аккаунтных cookies;
+      // аккаунтный проект — чужой object_id редактора запрещён
+      const handle = await this.deps.openEditor(this.deps.session, p.objectId, p.planId, { anonymous: p.anon });
+      if (this.generation !== gen) {
+        await handle.close().catch(() => {});
+        throw new McpError("WORKSPACE_GENERATION_CHANGED", `поколение workspace сменилось во время запуска редактора (${p.objectId}/${p.planId}) — устаревший handle закрыт, редактор не привязан`);
+      }
+      this.editorInternal = handle;
       const compat = (this.editorInternal as { compat?: { object_id?: string | null; plan_id?: string | null } }).compat;
       if (p.anon) {
+        // редактор анонимного проекта создаёт СВОИ object_id/plan_id (body data-атрибуты):
+        // сохранение и верификационный GET должны идти туда, куда реально пишет редактор
         if (compat?.object_id) p.objectId = compat.object_id;
         if (compat?.plan_id) p.planId = compat.plan_id;
       } else {
+        // фактические id — из адаптера (страница); при недоступности сверки её ловит
+        // предсохранительная проверка в adapter.save
         const compat = await this.editorInternal.compatInfo().catch(() => null);
+        // 510 R2: сверка id — тоже await; смена поколения за него — handle устарел
+        if (this.generation !== gen) {
+          const stale = this.editorInternal;
+          this.editorInternal = null;
+          await stale.close().catch(() => {});
+          throw new McpError("WORKSPACE_GENERATION_CHANGED", `поколение workspace сменилось во время запуска редактора (${p.objectId}/${p.planId}) — устаревший handle закрыт, редактор не привязан`);
+        }
         const mismatch: string[] = [];
         if (compat?.object_id && compat.object_id !== p.objectId) mismatch.push(`object_id ${compat.object_id} ≠ ${p.objectId}`);
         if (compat?.plan_id && p.planId && compat.plan_id !== p.planId) mismatch.push(`plan_id ${compat.plan_id} ≠ ${p.planId}`);
