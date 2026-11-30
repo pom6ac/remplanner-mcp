@@ -1,19 +1,22 @@
-// 503: живая проба переносимости/выбора планировки — ТОЛЬКО ЧТЕНИЕ
+// 503/504: живая проба переносимости/выбора планировки — ТОЛЬКО ЧТЕНИЕ
 // (project_open, render_plan, GET-модели; никаких записей на сайт, никаких
-// новых проектов). Проверяется:
-//   1) project_open dev-объекта БЕЗ plan_id — планировка берётся из cookie
-//      object_plan_id (совпадение с ожидаемой печатается только да/нет);
-//   2) render_plan → PNG: печатаются ТОЛЬКО размер файла и доля не-белых
-//      пикселей (порог > 1%); файл не открывается и не показывается;
-//   3) sig (канон probe-sig) dev-объекта и READONLY-объекта до/после равны
-//      (расхождение READONLY — СТОП, код 3, эскалация координатору).
+// новых проектов). Проверяется (этап 504 — привязка plan_id к объекту):
+//   0) гард пары dev-объекта (GET) и sig (канон probe-sig) dev-объекта и
+//      READONLY-объекта до/после равны (расхождение READONLY — СТОП, код 3);
+//   а) cookie на чужой объект + ЯВНЫЙ plan_id — проект открывается
+//      (ложного NOT_FOUND больше нет), render_plan → PNG: печатаются ТОЛЬКО
+//      размер файла и доля не-белых пикселей (порог > 1%); файл не открывается;
+//   б) переоткрытие БЕЗ plan_id — план из cookie (печать только да/нет),
+//      затем render_plan;
+//   в) project_open с ЗАВЕДОМО чужим plan_id (взят из перечня той же сессии,
+//      не READONLY-план) — отказ (NOT_FOUND).
 // ID — ТОЛЬКО из env (в файлы, коммиты и git-отчёты не пишутся):
 //   REMPLANNER_PROBE_OBJECT_ID REMPLANNER_PROBE_PLAN_ID
 //   REMPLANNER_PROBE_READONLY_ID REMPLANNER_PROBE_READONLY_PLAN_ID
-//   REMPLANNER_PROBE_RUN_N=<номер прогона> (лог .orca-reports/tmp/503-<n>.log,
+//   REMPLANNER_PROBE_RUN_N=<номер прогона> (лог .orca-reports/tmp/504-<n>.log,
 //   stdout и файл пишут одни и те же строки белого списка — 473 №1).
-// Вывод — белый список (счётчики/статусы/размеры), сырой HTML/JSON сайта
-// не печатается. Гарды пары объект/план и коллизий — probe-guard.
+// Вывод — белый список (счётчики/статусы/размеры, совпадения id — да/нет),
+// сырой HTML/JSON сайта не печатается. Гарды пары объект/план — probe-guard.
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { inflateSync } from "node:zlib";
 import { join } from "node:path";
@@ -22,7 +25,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { closeBrowser } from "../../src/browser.ts";
 import { buildServer } from "../../src/server.ts";
 import { ServerContext } from "../../src/server/context.ts";
-import { loadModel, type LoadedModel } from "../../src/api.ts";
+import { loadModel, fetchPlannerPage, type LoadedModel } from "../../src/api.ts";
+import { parsePlanListing } from "../../src/variants.ts";
 import { gitRepoRoot } from "../../src/repo-root.ts";
 import { sig } from "./probe-sig.ts";
 import { assertTargetPair, probeWriteEnv, finalExitCode } from "./probe-guard.ts";
@@ -38,8 +42,8 @@ const ROOT_DIR = (): string => {
   return root;
 };
 mkdirSync(join(ROOT_DIR(), ".orca-reports/tmp"), { recursive: true });
-const LOG = join(ROOT_DIR(), ".orca-reports/tmp", `503-${runN}.log`);
-writeFileSync(LOG, `# 503 probe ${runN} ${new Date().toISOString()} GET+open+render only\n`);
+const LOG = join(ROOT_DIR(), ".orca-reports/tmp", `504-${runN}.log`);
+writeFileSync(LOG, `# 504 probe ${runN} ${new Date().toISOString()} GET+open+render only\n`);
 const log = (s: string): void => {
   appendFileSync(LOG, s + "\n");
   console.log(s);
@@ -129,7 +133,7 @@ try {
   const ids = probeWriteEnv();
   const ctx = new ServerContext();
   const server = buildServer(ctx);
-  const client = new Client({ name: "503-windows-live", version: "0.0.0" });
+  const client = new Client({ name: "504-plan-binding-live", version: "0.0.0" });
   const [ta, tb] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(tb), client.connect(ta)]);
   const call = async (name: string, args: Record<string, unknown> = {}): Promise<{ json: Record<string, unknown>; image: { data: string; mimeType: string } | null; isError: boolean }> => {
@@ -143,12 +147,11 @@ try {
     };
   };
 
-  // Гард пары dev-объекта (GET, только чтение)
-  await assertTargetPair(ctx.session(), ids.objectId, ids.planId);
+  // Гард пары dev-объекта (GET, только чтение; echo пары проверяется гардом)
+  const devBefore: LoadedModel = await assertTargetPair(ctx.session(), ids.objectId, ids.planId);
   log("pair_guard: ok");
 
-  // sig до (GET)
-  const devBefore: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+  // sig до (READONLY — отдельный GET)
   const roBefore: LoadedModel = await loadModel(ctx.session(), ids.readonlyId, ids.readonlyPlanId);
   const devSigBefore = sig(devBefore.model);
   const roSigBefore = sig(roBefore.model);
@@ -167,7 +170,7 @@ try {
       throw new Error(`render_plan[${tag}] не отдал PNG`);
     }
     const pngBuf = Buffer.from(rendered.image.data, "base64");
-    writeFileSync(join(ROOT_DIR(), ".orca-reports/tmp", `503-render-${runN}-${tag}.png`), pngBuf);
+    writeFileSync(join(ROOT_DIR(), ".orca-reports/tmp", `504-render-${runN}-${tag}.png`), pngBuf);
     const png = decodePng(pngBuf);
     const frac = nonWhiteFraction(png);
     log(`png_size[${tag}]: ${pngBuf.length}`);
@@ -176,34 +179,61 @@ try {
     check(frac > 0.01, `nonwhite>1%[${tag}]: ${frac > 0.01 ? "yes" : "no"}`);
     check(rendered.image.mimeType === "image/png", `mime[${tag}]: image/png`);
   };
+  /** project_open с разбором ошибки в белый список; возвращает план из ответа. */
+  const openProject = async (tag: string, args: Record<string, unknown>): Promise<{ ok: boolean; planId: string; code: string; warnings: number }> => {
+    const res = await call("project_open", args);
+    if (res.isError) {
+      const code = typeof res.json["code"] === "string" ? res.json["code"] : "unknown";
+      log(`project_open[${tag}]: error code=${code}`);
+      return { ok: false, planId: "", code, warnings: 0 };
+    }
+    const planId = String((res.json["project"] as Record<string, unknown> | undefined)?.["planId"] ?? "");
+    const warnings = (res.json["warnings"] ?? []) as unknown[];
+    log(`project_open[${tag}]: ok (warnings_count=${warnings.length})`);
+    return { ok: true, planId, code: "", warnings: warnings.length };
+  };
 
-  // (а) прогрев: project_open с ЯВНЫМ plan_id (обновляет cookies на dev-пару)
-  const warm = await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
-  if (warm.isError) {
-    const code = typeof warm.json["code"] === "string" ? warm.json["code"] : "unknown";
-    log(`project_open[explicit]: error code=${code}`);
-    throw new Error("project_open[explicit] не удался (детали в отладке вне лога)");
+  log(`cookie_before: ${cookieStatus()}`);
+
+  // Заведомо чужой plan_id для (в): из перечня страницы (cookie-объект).
+  // САМ перечень привязкой не служит (504) — только выбор чужого id.
+  let foreignPlan = "";
+  {
+    const html = await fetchPlannerPage(ctx.session(), ids.objectId);
+    const listing = parsePlanListing(html);
+    foreignPlan = listing.plans.map((p) => p.plan_id).find((id) => id !== ids.planId && id !== ids.readonlyPlanId) ?? "";
+    log(`foreign_plan_source: listing plans_count=${listing.plans.length} found=${foreignPlan !== "" ? "yes" : "no"}`);
   }
-  const warmPlan = String((warm.json["project"] as Record<string, unknown> | undefined)?.["planId"] ?? "");
-  const warmWarnings = (warm.json["warnings"] ?? []) as unknown[];
-  check(warmPlan === ids.planId, `plan_open[explicit]: ${warmPlan === ids.planId ? "yes" : "no"} (warnings_count=${warmWarnings.length})`);
-  log(`cookie после (а): ${cookieStatus()}`);
-  await renderAndReport("a");
 
-  // (б) переоткрытие БЕЗ plan_id → планировка из cookie object_plan_id
-  const opened = await call("project_open", { object_id: ids.objectId });
-  if (opened.isError) {
-    const code = typeof opened.json["code"] === "string" ? opened.json["code"] : "unknown";
-    log(`project_open[no-plan]: error code=${code}`);
-    throw new Error("project_open[no-plan] не удался (детали в отладке вне лога)");
+  // (а) cookie на чужой объект + ЯВНЫЙ plan_id — должен открыться (504)
+  const warm = await openProject("explicit", { object_id: ids.objectId, plan_id: ids.planId });
+  if (!warm.ok) {
+    check(false, "scenario_a_open: no (ложный NOT_FOUND воспроизвёлся?)");
+  } else {
+    check(warm.planId === ids.planId, `plan_open[explicit]: ${warm.planId === ids.planId ? "yes" : "no"}`);
+    log(`cookie после (а): ${cookieStatus()}`);
+    await renderAndReport("a");
   }
-  const openedPlan = String((opened.json["project"] as Record<string, unknown> | undefined)?.["planId"] ?? "");
-  const warnings = (opened.json["warnings"] ?? []) as unknown[];
-  log(`cookie перед (б): ${cookieStatus()}`);
-  check(openedPlan === ids.planId, `plan_match[no-plan]: ${openedPlan === ids.planId ? "yes" : "no"} (warnings_count=${warnings.length})`);
-  await renderAndReport("b");
 
-  // 3) sig после (GET): dev и READONLY
+  // (б) переоткрытие БЕЗ plan_id — план из cookie (да/нет)
+  const opened = await openProject("no-plan", { object_id: ids.objectId });
+  if (!opened.ok) {
+    check(false, "scenario_b_open: no (см. код ошибки выше)");
+  } else {
+    log(`cookie перед (б): ${cookieStatus()}`);
+    check(opened.planId === ids.planId, `plan_match[no-plan]: ${opened.planId === ids.planId ? "yes" : "no"}`);
+    await renderAndReport("b");
+  }
+
+  // (в) заведомо чужой plan_id — отказ
+  if (foreignPlan !== "") {
+    const foreign = await openProject("foreign", { object_id: ids.objectId, plan_id: foreignPlan });
+    check(!foreign.ok && foreign.code === "NOT_FOUND", `foreign_plan_rejected: ${!foreign.ok && foreign.code === "NOT_FOUND" ? "yes" : "no"} (code=${foreign.code || "ok"})`);
+  } else {
+    log("foreign_plan_rejected: skipped (в перечне нет чужого плана)");
+  }
+
+  // sig после (GET): dev и READONLY
   const devAfter: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
   const roAfter: LoadedModel = await loadModel(ctx.session(), ids.readonlyId, ids.readonlyPlanId);
   check(sig(devAfter.model) === devSigBefore, `sig dev до/после: ${sig(devAfter.model) === devSigBefore ? "equal" : "CHANGED"}`);
