@@ -215,7 +215,8 @@ try {
     await renderAndReport("a");
   }
 
-  // (б) переоткрытие БЕЗ plan_id — план из cookie (да/нет)
+  // (б) переоткрытие БЕЗ plan_id — план из cookie (да/нет); к этому моменту
+  // редактор уже открыт render_plan'ом (а)
   const opened = await openProject("no-plan", { object_id: ids.objectId });
   if (!opened.ok) {
     check(false, "scenario_b_open: no (см. код ошибки выше)");
@@ -223,6 +224,15 @@ try {
     log(`cookie перед (б): ${cookieStatus()}`);
     check(opened.planId === ids.planId, `plan_match[no-plan]: ${opened.planId === ids.planId ? "yes" : "no"}`);
     await renderAndReport("b");
+  }
+
+  // (г) 505 №8: повторное открытие при УЖЕ ОТКРЫТОМ редакторе (после render_plan (б)) —
+  // та же пара с явным plan_id: проект открывается, редактор прежней пары закрывается
+  const reopened = await openProject("reopen-editor", { object_id: ids.objectId, plan_id: ids.planId });
+  if (reopened.ok) {
+    check(reopened.planId === ids.planId, `plan_match[reopen-editor]: ${reopened.planId === ids.planId ? "yes" : "no"}`);
+  } else {
+    check(false, `scenario_reopen_editor_open: no (code=${reopened.code})`);
   }
 
   // (в) заведомо чужой plan_id — отказ
@@ -246,8 +256,11 @@ try {
   }
   await closeBrowser().catch(() => {});
 } catch (e) {
-  log(`ERROR: ${e instanceof Error ? e.name : "ошибка"} (детали без сырого текста сайта: ${e instanceof Error && e.name === "Error" ? "see terminal" : "?"})`);
-  console.error(String(e instanceof Error ? `${e.name}: ${e.message.slice(0, 300)}` : e).slice(0, 400));
+  // 505 №2 (blocker): наружу — только имя и код ошибки; сообщение исключения
+  // сайта может содержать URL с токенами сессии, сырой текст не печатается
+  const errCode = (e as { code?: unknown } | null)?.code;
+  log(`ERROR: ${e instanceof Error ? e.name : "ошибка"}${typeof errCode === "string" ? ` code=${errCode}` : ""}`);
+  console.error(`ERROR: ${e instanceof Error ? e.name : "ошибка"}`);
   await closeBrowser().catch(() => {});
   process.exit(1);
 }
