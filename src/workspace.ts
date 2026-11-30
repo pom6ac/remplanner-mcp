@@ -245,6 +245,9 @@ export class Workspace {
   /** Статистика последнего предпросмотра мастера (491): одноразовая страница,
    *  гад записи, закрытие в finally. Пробы читают через lastWizardPreview(). */
   private wizardPreviewStats: { kind: "water" | "shield"; blocked_writes: number; page_closed: boolean } | null = null;
+  /** 508 F2: незавершённая смена поколения workspace (закрытие редактора
+   *  прежнего проекта) — операции редактора (ensureEditor) ждут её конца. */
+  private generationChange: Promise<unknown> | null = null;
 
   /** Отметить комнату с правкой пользовательских полей (этап 347). */
   markRoomFieldEdited(roomId: string): void {
@@ -398,14 +401,30 @@ export class Workspace {
     // несохранёнными правками уничтожалась, а клиент получал ошибку. Компактная
     // модель, построенная здесь, доказывает вычислимость ответа до применения.
     compactModel(parsed);
-    // --- единственная точка применения проверенного снимка (505 №4) ---
+    // 508 F2: смена поколения workspace атомарна. Редактор прежней пары
+    // закрывается ДО применения новой модели: пока close не завершился,
+    // modelInternal, project, история и editor остаются ПРЕЖНИМИ (прежний код
+    // менял модель до close — параллельный model_get читал B, а операции
+    // редактора видели A). Новые операции редактора (ensureEditor) ждут
+    // завершения смены поколения.
+    const oldEditor = this.editorInternal;
+    if (oldEditor !== null && (oldEditor.objectId !== objectId || oldEditor.planId !== planId)) {
+      const closePhase = (async () => {
+        await oldEditor.close().catch(() => {});
+        this.editorInternal = null;
+      })();
+      this.generationChange = closePhase;
+      try {
+        await closePhase;
+      } finally {
+        if (this.generationChange === closePhase) this.generationChange = null;
+      }
+    }
+    // --- единственная точка применения проверенного снимка (505 №4, синхронная) ---
     this.modelInternal = parsed;
     this.openedEmpty = openedEmpty;
     this.unsafeEditorStrings = unsafeStrings;
-    if (this.editorInternal && (this.editorInternal.objectId !== objectId || this.editorInternal.planId !== planId)) {
-      await this.editorInternal.close().catch(() => {});
-      this.editorInternal = null;
-    }
+    // редактор прежней пары уже закрыт до применения (508 F2, шаг выше)
     this.project = {
       objectId,
       planId: loaded.plan_id || planId,
@@ -1481,6 +1500,11 @@ export class Workspace {
 
   /** Ленивый запуск редактора (каталог, рендер, сохранение). */
   async ensureEditor(): Promise<EditorLike> {
+    // 508 F2: операции редактора сериализованы со сменой поколения workspace —
+    // пока закрывается редактор прежнего проекта, новая операция не начинается
+    while (this.generationChange !== null) {
+      await this.generationChange.catch(() => {});
+    }
     // ревью 378 №14/№15 (единая точка, assertModelSafeForEditor): проверка
     // КАЖДЫЙ раз перед запуском/использованием редактора — по ТЕКУЩЕЙ рабочей
     // копии, а не по кешу от момента открытия: закрывает повторный project_open
