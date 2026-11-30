@@ -476,6 +476,7 @@ try {
   } else if (writesStopped) {
     console.log("shield_auto_build пропущен (записи остановлены)");
   } else {
+    const beforePreview = await loadModel(ctx.session(), ids.objectId, ids.planId);
     const preview = await callLoose("shield_auto_build", { shield_id: shieldItemId });
     if (!preview.ok || !preview.payload) {
       check(false, `shield preview отказал: код=${preview.code}`);
@@ -489,6 +490,18 @@ try {
       check(pp["will_delete"] === null, "щиток: тестовый щиток был пуст (will_delete=null)");
       check(modulesTotal > 0 && Number(pp["created_modules_total"]) > 0, "щиток: мастер наполнил щиток модулями (preview)");
       check(String(pp["message"] ?? "").includes("ЧЕРНОВИК"), "щиток: в ответе граница ответственности (черновик, не проект)");
+      // решение координатора 488-3: preview ничего не меняет — независимая сверка
+      // модели сервера до/после preview
+      const afterPreview = await loadModel(ctx.session(), ids.objectId, ids.planId);
+      const shieldsBeforePv = shieldsOf(beforePreview.model as AnyRec);
+      const shieldsAfterPv = shieldsOf(afterPreview.model as AnyRec);
+      const recordsChanged = Object.keys(shieldsAfterPv).filter((k) => JSON.stringify(shieldsAfterPv[k]) !== JSON.stringify((shieldsBeforePv as AnyRec)[k] ?? null)).length;
+      const modulesOnServer = Object.values(shieldsAfterPv).reduce((n: number, s) => {
+        const rails = ((s as AnyRec)["rails"] ?? {}) as AnyRec;
+        for (const rr of Object.values(rails)) n += Object.keys(((rr as AnyRec)["modules"] ?? {}) as AnyRec).length;
+        return n;
+      }, 0);
+      check(recordsChanged === 0 && modulesOnServer === 0, `щиток: preview не менял сервер (записей изменилось ${recordsChanged}, модулей на сервере ${modulesOnServer})`);
       const apply = await callLoose("shield_auto_build", { shield_id: shieldItemId, mode: "apply", preview_token: token ?? "" });
       if (!apply.ok || !apply.payload) {
         check(false, `shield apply отказал: код=${apply.code}`);
@@ -499,13 +512,22 @@ try {
         else {
           await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
           const cur = await loadModel(ctx.session(), ids.objectId, ids.planId);
+          // решение координатора 488-3: изменилась ТОЛЬКО целевая запись SHIELDS
+          const shieldsNow = shieldsOf(cur.model as AnyRec);
+          const shieldsBackup = shieldsOf(bm);
+          let foreignChanged = 0;
+          for (const [k, rec] of Object.entries(shieldsNow)) {
+            if (String((rec as AnyRec)["shield_id"] ?? "") === shieldItemId) continue;
+            if (JSON.stringify(rec) !== JSON.stringify((shieldsBackup as AnyRec)[k] ?? null)) foreignChanged++;
+          }
           let record: AnyRec | undefined;
-          for (const s of Object.values(shieldsOf(cur.model as AnyRec))) {
+          for (const s of Object.values(shieldsNow)) {
             if (String((s as AnyRec)["shield_id"] ?? "") === shieldItemId) { record = s as AnyRec; break; }
           }
           const rails = ((record?.["rails"] ?? {}) as AnyRec);
           let modules = 0;
           for (const rr of Object.values(rails)) modules += Object.keys(((rr as AnyRec)["modules"] ?? {}) as AnyRec).length;
+          check(foreignChanged === 0, `щиток: чужие записи SHIELDS не изменены (${foreignChanged})`);
           check(record !== undefined && modules > 0, `щиток: запись на сервере после save/reopen (модулей ${modules}, реек ${Object.keys(rails).length})`);
         }
       }
