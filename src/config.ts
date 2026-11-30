@@ -56,3 +56,14 @@ export const RELOGIN_COOLDOWN_MS = 10 * 60_000;
 
 export const USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/**
+ * Этап 489: apply мастера щитка (`shield_auto_build` mode:"apply") деструктивен
+ * и живьём не верифицирован — по умолчанию ОТКЛЮЧЁН: сервер отвечает
+ * NOT_LIVE_VERIFIED ДО любых изменений модели. Включается только явной
+ * переменной окружения сервера REMPLANNER_ENABLE_SHIELD_APPLY=1
+ * (экспериментально). mode:"preview" выключение не трогает.
+ */
+export function shieldApplyEnabled(): boolean {
+  return process.env["REMPLANNER_ENABLE_SHIELD_APPLY"] === "1";
+}

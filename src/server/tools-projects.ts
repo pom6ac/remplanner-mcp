@@ -529,6 +529,8 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         "Шаг 1 — mode:'preview' (по умолчанию): мастер $ShieldBuilder.build исполняется в редакторе на копии, НИЧЕГО не меняя в рабочей модели " +
         "и на сайте; ответ — what will be erased (will_delete), созданные/удалённые модули по типам и preview_token. " +
         "Шаг 2 — mode:'apply' + preview_token: применяет ровно этот результат, если модель не изменилась с preview (иначе STALE_PREVIEW). " +
+        "ЭТАП 489: apply ПО УМОЛЧАНИЮ ОТКЛЮЧЁН (применение мастера щитка отключено до живой проверки — NOT_LIVE_VERIFIED до любых изменений; " +
+        "используйте preview и соберите щиток в редакторе вручную); включается только переменной окружения сервера REMPLANNER_ENABLE_SHIELD_APPLY=1 (экспериментально). " +
         "Если щиток был не в штатной начальной структуре (рейки/модули/ввод/провода будут стёрты) — apply требует confirm_destructive:true. " +
         "shield_id — id записи щитка (model.shields) или id предмета-щитка (items); цель — уникальная пара (ключ записи + id предмета): " +
         "неоднозначность/коллизия — отказ SHIELD_AMBIGUOUS до мастера. Настройки диалога задаются явно: " +
@@ -540,7 +542,7 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         "Ответ — дифф: will_delete (что стёрто), created/removed модулей по типам, состав щитка после.",
       {
         shield_id: z.string().min(1).describe("id записи щитка (model.shields) или id предмета-щитка (items)"),
-        mode: z.enum(["preview", "apply"]).optional().describe("preview (по умолчанию) — дифф и preview_token без изменений модели; apply — применить результат preview"),
+        mode: z.enum(["preview", "apply"]).optional().describe("preview (по умолчанию) — дифф и preview_token без изменений модели; apply — применить результат preview (по умолчанию ОТКЛЮЧЁН до живой проверки — NOT_LIVE_VERIFIED; включается REMPLANNER_ENABLE_SHIELD_APPLY=1)"),
         preview_token: z.string().optional().describe("токен из ответа preview — обязателен для mode:'apply'"),
         confirm_destructive: z.boolean().optional().describe("подтверждение стирания содержимого щитка (apply непустого щитка без него — отказ WILL_DELETE)"),
         voltage: z.boolean().optional().describe("модуль контроля напряжения (по умолчанию как в диалоге редактора — включён)"),

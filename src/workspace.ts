@@ -1,6 +1,6 @@
 import { lstatSync } from "node:fs";
 import { basename, join } from "node:path";
-import { BACKUPS_DIR } from "./config.ts";
+import { BACKUPS_DIR, shieldApplyEnabled } from "./config.ts";
 import { ensurePrivateDir, writePrivateFile } from "./fs-safe.ts";
 import { McpError, maskSecrets } from "./errors.ts";
 import type { SessionState } from "./session.ts";
@@ -1320,6 +1320,8 @@ export class Workspace {
    * (will_delete — что будет стёрто) и preview_token. mode:'apply' + preview_token
    * применяет ровно эту запись, если модель не изменилась (STALE_PREVIEW); если
    * щиток был не в штатной начальной структуре — confirm_destructive:true.
+   * Этап 489: apply по умолчанию ОТКЛЮЧЁН (NOT_LIVE_VERIFIED до любых изменений)
+   * — включается только REMPLANNER_ENABLE_SHIELD_APPLY=1 (экспериментально).
    * Цель — уникальная пара (ключ записи щитка + ID предмета); страница проверяет
    * единственность и «изменилась только целевая запись» (иначе откат страницы);
    * хост перепроверяет обе защиты по копии.
@@ -1335,6 +1337,18 @@ export class Workspace {
     type_build?: "uzo" | "diff";
     phase?: string;
   }): Promise<ShieldAutoBuildResult> {
+    // 489 (решение координатора): apply деструктивен и живьём не верифицирован —
+    // по умолчанию ОТКЛЮЧЁН, отказ ДО любых изменений; включается только
+    // переменной окружения сервера REMPLANNER_ENABLE_SHIELD_APPLY=1.
+    if (args.mode === "apply" && !shieldApplyEnabled()) {
+      throw new McpError(
+        "NOT_LIVE_VERIFIED",
+        "применение мастера щитка (mode:'apply') отключено до живой проверки; используйте preview и соберите щиток в редакторе вручную",
+        {
+          hint: "экспериментальное включение — переменная окружения сервера REMPLANNER_ENABLE_SHIELD_APPLY=1",
+        },
+      );
+    }
     if (args.mode === "apply") return this.shieldApply(args);
     if (!this.project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
     // цель — уникальная пара (ключ записи + id предмета) — по рабочей модели, до редактора

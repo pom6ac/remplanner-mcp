@@ -804,6 +804,10 @@ test("488: вода — потеря чужой коллекции в копии
 
 // ---------- щиток: полный путь ----------
 
+// 489: apply щитка по умолчанию ОТКЛЮЧЁН (NOT_LIVE_VERIFIED) — существующие
+// тесты полного пути apply гоняются с экспериментальной переменной окружения.
+process.env["REMPLANNER_ENABLE_SHIELD_APPLY"] = "1";
+
 function shieldPageCopy(base: AnyRec, mutate: (copy: AnyRec) => void): AnyRec {
   const copy = structuredClone(base);
   mutate(copy);
@@ -847,6 +851,51 @@ test("488: щиток preview→apply — дифф, will_delete:null пусто�
   assert.equal(applied.mode, "apply");
   assert.equal(applied.created_modules_total, 1);
   assert.ok((h.ws.model.shields ?? {})["SHX"]);
+});
+
+test("489: щиток apply по умолчанию → NOT_LIVE_VERIFIED до любых изменений, модель не меняется", async () => {
+  const h = wizardHarness({
+    shield: (m) => ({
+      found: true, built: true, error: null, shield_key: "SHX", settings: {},
+      copy: shieldPageCopy(m, (copy) => {
+        const shields = (copy["shields"] ??= {}) as AnyRec;
+        shields["SHX"] = {
+          id: "SHX", shield_id: "ITSH", on_auto_length_rails: 1, length_rails: 12,
+          rails: { r1: { id: "r1", index: 0, modules: { MOD1: shieldMod("MOD1") } } },
+          inputs: { IN1: { id: "IN1", ports: [], index: 0, phase: 1 } },
+          wires: {}, buses: {}, collectors: {},
+        };
+      }),
+    }),
+  });
+  await h.ws.open("0", "1");
+  h.ws.apply("item_add", (m) => {
+    (m.items ??= {})["ITSH"] = { id: "ITSH", name: "electric_shield", pc: { x: 100, y: 100 }, width: 20, depth: 12, angle: 0, plan: { shield: 1 } } as never;
+  });
+  const preview = await h.ws.shieldAutoBuild({ shield_id: "ITSH" });
+  assert.equal(preview.mode, "preview");
+  const modelBefore = JSON.stringify(h.ws.model);
+  const saved = process.env["REMPLANNER_ENABLE_SHIELD_APPLY"];
+  delete process.env["REMPLANNER_ENABLE_SHIELD_APPLY"];
+  try {
+    await assert.rejects(
+      () => h.ws.shieldAutoBuild({ shield_id: "ITSH", mode: "apply", preview_token: preview.preview_token! }),
+      (e: unknown) =>
+        codeOf(e) === "NOT_LIVE_VERIFIED" &&
+        /preview/.test((e as McpError).message) &&
+        /REMPLANNER_ENABLE_SHIELD_APPLY/.test((e as McpError).hint ?? ""),
+    );
+    // модель не изменена, токен preview не потрачен
+    assert.equal(JSON.stringify(h.ws.model), modelBefore);
+    // с переменной — прежнее поведение: тот же токен применяется
+    process.env["REMPLANNER_ENABLE_SHIELD_APPLY"] = "1";
+    const applied = await h.ws.shieldAutoBuild({ shield_id: "ITSH", mode: "apply", preview_token: preview.preview_token! });
+    assert.equal(applied.mode, "apply");
+    assert.ok((h.ws.model.shields ?? {})["SHX"]);
+  } finally {
+    if (saved === undefined) delete process.env["REMPLANNER_ENABLE_SHIELD_APPLY"];
+    else process.env["REMPLANNER_ENABLE_SHIELD_APPLY"] = saved;
+  }
 });
 
 test("488: щиток — пара (ключ записи + id предмета) уходит на страницу вместе (решение 488 п.3)", async () => {

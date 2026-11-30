@@ -24,6 +24,7 @@ export type ErrorCode =
   | "OUT_OF_SCOPE_CHANGES"
   | "SHIELD_AMBIGUOUS"
   | "SHIELD_SIDE_EFFECT"
+  | "NOT_LIVE_VERIFIED"
   | "RATE_LIMITED"
   | "SITE_ERROR"
   | "TIMEOUT"
