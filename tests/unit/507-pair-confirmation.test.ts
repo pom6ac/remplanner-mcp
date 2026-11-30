@@ -13,6 +13,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ServerContext } from "../../src/server/context.ts";
 import { projectTools } from "../../src/server/tools-projects.ts";
+import { McpError } from "../../src/errors.ts";
 import { STATE_PATH } from "../../src/config.ts";
 import { saveSession } from "../../src/session.ts";
 import type { LoadedModel } from "../../src/api.ts";
@@ -38,7 +39,7 @@ const LISTING_42 = `<div id="planner_subobjects"><a class="planner_subobjects_li
 const LISTING_NO_42 = `<div id="planner_subobjects"><a class="planner_subobjects_listing_item" data-floor_id="1" data-plan_id="1" href="#">A</a></div>`;
 
 /** Контекст: echo пары запрошенный; тело — opts.model (id в теле можно задать). */
-function ctxFor(opts: { listing: string; model?: Record<string, unknown>; dataEmpty?: boolean; saveId?: string; plannerThrows?: boolean }): ServerContext {
+function ctxFor(opts: { listing: string; model?: Record<string, unknown>; dataEmpty?: boolean; saveId?: string; plannerThrows?: boolean | "timeout" }): ServerContext {
   const loadModel = async (_s: unknown, oid: string, pid: string): Promise<LoadedModel> => ({
     object_id: oid,
     plan_id: pid,
@@ -49,6 +50,7 @@ function ctxFor(opts: { listing: string; model?: Record<string, unknown>; dataEm
   });
   return new ServerContext({
     plannerPage: async () => {
+      if (opts.plannerThrows === "timeout") throw new McpError("TIMEOUT", "таймаут запроса /planner/");
       if (opts.plannerThrows) throw new Error("сеть недоступна");
       return opts.listing;
     },
@@ -89,12 +91,31 @@ test("505 №5: тело без id пары + НЕТ подтверждения 
   assert.equal(res.details?.reason, "pair_unconfirmed");
 });
 
-test("505 №5: перечень не прочитан (сеть) — пара не подтверждена (fail-closed)", async () => {
+test("505 №5: перечень не прочитан (сеть, не-McpError) — SITE_ERROR, не NOT_FOUND (508 №6)", async () => {
   withCookies([{ name: "object_id", value: "123" }, { name: "object_plan_id", value: "42" }]);
   const ctx = ctxFor({ listing: LISTING_42, plannerThrows: true, model: { ...fixtureModel(), id: "0", plan_id: "42" } as unknown as Record<string, unknown> });
   const res = JSON.parse(text(await projectTools(ctx)["project_open"]!.handler({ object_id: "123", plan_id: "42" }))) as { code?: string; details?: { reason?: string } };
-  assert.equal(res.code, "NOT_FOUND");
-  assert.equal(res.details?.reason, "pair_unconfirmed");
+  // 508 №6: сетевой сбой чтения перечня — исходный безопасный код, отказ от открытия сохранён
+  assert.equal(res.code, "SITE_ERROR");
+  assert.equal(res.details?.reason, undefined);
+});
+
+test("508 №6: перечень не прочитан (таймаут McpError) — исходный код TIMEOUT, не NOT_FOUND", async () => {
+  withCookies([{ name: "object_id", value: "123" }, { name: "object_plan_id", value: "42" }]);
+  const ctx = ctxFor({ listing: LISTING_42, plannerThrows: "timeout", model: { ...fixtureModel(), id: "0", plan_id: "42" } as unknown as Record<string, unknown> });
+  const res = JSON.parse(text(await projectTools(ctx)["project_open"]!.handler({ object_id: "123", plan_id: "42" }))) as { code?: string };
+  assert.equal(res.code, "TIMEOUT");
+});
+
+test("508 №6: неполный перечень (обрезанный контейнер) — отдельный код listing_incomplete", async () => {
+  withCookies([{ name: "object_id", value: "123" }, { name: "object_plan_id", value: "42" }]);
+  // план 42 есть, но контейнер не закрыт — полнота не доказана
+  const partial = `<div id="planner_subobjects"><a class="planner_subobjects_listing_item" data-plan_id="42" href="#">B</a>`;
+  const ctx = ctxFor({ listing: partial, dataEmpty: true, model: {} });
+  const res = JSON.parse(text(await projectTools(ctx)["project_open"]!.handler({ object_id: "123", plan_id: "42" }))) as { code?: string; details?: { reason?: string } };
+  assert.notEqual(res.code, "NOT_FOUND");
+  assert.equal(res.code, "SITE_ERROR");
+  assert.equal(res.details?.reason, "listing_incomplete");
 });
 
 test("505 №5/№6: чужие положительные id тела по-прежнему model_body_mismatch", async () => {

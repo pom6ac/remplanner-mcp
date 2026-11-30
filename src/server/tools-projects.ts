@@ -345,12 +345,26 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
           const cookieObject = (planSession.cookies as { name: string; value: string }[]).find((c) => c.name === "object_id")?.value ?? "";
           let confirmed = false;
           if (cookieObject === objectId) {
+            let listing: ReturnType<typeof parsePlanListing>;
             try {
-              const listing = parsePlanListing(await ctx.plannerPage(planSession, objectId, planId));
-              confirmed = listing.complete && listing.plans.some((p) => p.plan_id === planId);
-            } catch {
-              confirmed = false; // перечень не прочитан — привязка не подтверждена (fail-closed)
+              listing = parsePlanListing(await ctx.plannerPage(planSession, objectId, planId));
+            } catch (e) {
+              // 508 №6: сетевой сбой чтения перечня (таймаут, 403/429, сеть) —
+              // исходный безопасный код ошибки (TIMEOUT/CAPTCHA_REQUIRED/
+              // RATE_LIMITED/SITE_ERROR), а не NOT_FOUND: отказ от открытия
+              // сохраняется, но причина — сеть, а не отсутствие планировки
+              if (e instanceof McpError) throw e;
+              throw new McpError("SITE_ERROR", `перечень планировок не прочитан (${e instanceof Error ? e.name : "ошибка"}) — открытие отменено, привязка plan_id к объекту не подтверждена`);
             }
+            // 508 №6: неполный перечень (обрезанная/нераспознанная страница) —
+            // отдельный код: NOT_FOUND обоснован ТОЛЬКО при полном перечне
+            // без запрошенной планировки
+            if (!listing.complete) {
+              throw new McpError("SITE_ERROR", "перечень планировок объекта неполный (страница обрезана или не распознана) — открытие отменено, привязка plan_id к объекту не подтверждена", {
+                details: { reason: "listing_incomplete", object_id: objectId, plan_id: planId },
+              });
+            }
+            confirmed = listing.plans.some((p) => p.plan_id === planId);
           }
           if (!confirmed) {
             if (emptyUnconfirmed) {
