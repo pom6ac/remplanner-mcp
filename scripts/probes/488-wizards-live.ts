@@ -211,7 +211,15 @@ const guardedSave = async (tag: string): Promise<{ verified: boolean; saveId: st
   await roGuard.assertUnchanged(tag);
   const res = await callLoose("project_save", {});
   if (!res.ok || !res.payload || res.payload["verified"] !== true) {
-    console.log(`STOP_WRITES: save (${tag}) без верификации: код=${res.code || "unknown"} verified=${String(res.payload?.["verified"] ?? false)}`);
+    // ревью 487 №9: наружу — только код и СЧЁТЧИКИ расхождений (без тел и текстов)
+    const details = res.payload?.["details"] as AnyRec | undefined;
+    const counts: Record<string, number> = {};
+    if (details && typeof details === "object") {
+      for (const [k, v] of Object.entries(details)) {
+        if (Array.isArray(v)) counts[k] = v.length;
+      }
+    }
+    console.log(`STOP_WRITES: save (${tag}) без верификации: код=${res.code || "unknown"} verified=false расхождения=${JSON.stringify(counts)}`);
     writesStopped = true;
     return null;
   }
@@ -370,7 +378,10 @@ try {
   console.log("=== 1) стояк воды и тестовый щиток ===");
   const cx = x0 + Math.round(W / 2), cy = y0 + Math.round(H / 2);
   const riserId = writesStopped ? null : await addItem(RISER_NAME, cx - 600, cy, "item");
-  // electric_shield — anchor: wall (так же в редакторе): against_wall по стене пробы
+  // electric_shield — anchor: wall (так же в редакторе): against_wall по стене пробы;
+  // запись конструктора создаётся существующим shield-инструментом (486 spec):
+  // без неё редактор при restore создаёт запись по умолчанию, которой нет в
+  // рабочей копии — верификация save не сойдётся (причина СТОП прогона 488-1)
   let shieldItemId: string | null = null;
   if (!writesStopped) {
     await roGuard!.assertUnchanged("item_add shield");
@@ -380,6 +391,17 @@ try {
     if (r.ok && id) { created.push({ kind: "item", siteId: id }); journal(); console.log(`тестовый щиток поставлен: id длиной ${id.length}`); shieldItemId = id; }
     else if (r.ok && !id) await stopWritesNoId("item_add electric_shield");
     else console.log(`тестовый щиток не поставлен: код=${r.code}`);
+  }
+  if (!writesStopped && shieldItemId !== null) {
+    await roGuard!.assertUnchanged("shield_rail_add");
+    const rr = await callLoose("shield_rail_add", { item_id: shieldItemId });
+    if (rr.ok) {
+      journal();
+      console.log("щиток: запись конструктора создана (shield_rail_add, 1 пустая рейка — доказанно пустой щиток)");
+    } else {
+      console.log(`STOP_WRITES: shield_rail_add отказал: код=${rr.code} — записи остановлены`);
+      writesStopped = true;
+    }
   }
   if (!writesStopped && (riserId !== null || shieldItemId !== null)) {
     const saveItems = await guardedSave("стояк+щиток");
