@@ -127,15 +127,33 @@ const itemsOf = (m: AnyRec): AnyRec => (m["items"] ?? {}) as AnyRec;
 const pipesOf = (m: AnyRec): AnyRec => (m["pipes"] ?? {}) as AnyRec;
 const shieldsOf = (m: AnyRec): AnyRec => (m["shields"] ?? {}) as AnyRec;
 
-/** Canon-дифф (по канону probe-sig): расхождения, кроме скатных заглушек
- *  *_slopes {exist:false} (производные, пересоздаются редактором — решение 430). */
-function canonDiffWithSlopes(a: unknown, b: unknown): { slopes: number; other: string[]; all: number } {
-  const found: { path: string; kind: "slope" | "other" }[] = [];
+/** Предмет воды (для допуска производного props.projection — решение 486 по бандлу:
+ *  add_waters_to_graph, бандл 429/769, вычисляет и записывает props.projection
+ *  предмету воды, если поля нет: «if(!n.props.projection){…n.props.projection=l}»). */
+const WATER_ITEM_NAMES = new Set(["water", "water_column_hot", "water_column_cold", "drainage_column", "ceiling_water"]);
+const isWaterItemName = (v: unknown): boolean => {
+  const name = String((v as AnyRec | null | undefined)?.["name"] ?? "");
+  return WATER_ITEM_NAMES.has(name) || name.startsWith("waterspot_");
+};
+
+/**
+ * Canon-дифф (по канону probe-sig): расхождения, кроме
+ *  1) скатных заглушек *_slopes {exist:false} (производные, пересоздаются редактором —
+ *     решение координатора 430);
+ *  2) ключа projection у ПРЕДМЕТОВ ВОДЫ (items.<id>.projection) — производное, которое
+ *     редактор вычисляет и записывает при построении графа воды: add_waters_to_graph
+ *     (бандл 429-app.js, global_version 769): «if(!n.props.projection){…n.props.projection=l}»
+ *     — ближайшая проекция props.pc на edges_wo_gypsum комнаты (решение координатора 486).
+ */
+function canonDiffWithSlopes(a: unknown, b: unknown): { slopes: number; projections: number; other: string[]; all: number } {
+  const found: { path: string; kind: "slope" | "projection" | "other" }[] = [];
   const slopeStub = (v: unknown): boolean =>
     v !== null && typeof v === "object" && !Array.isArray(v) && (v as AnyRec)["exist"] === false && Object.keys(v as AnyRec).length === 1;
   const walk = (x: unknown, y: unknown, path: string, depth: number): void => {
     if (JSON.stringify(x) === JSON.stringify(y)) return;
     if (slopeStub(x) || slopeStub(y)) { found.push({ path, kind: "slope" }); return; }
+    const projM = /^\$\.items\.[^.]+\.projection$/.exec(path);
+    if (projM && (isWaterItemName(x) || isWaterItemName(y))) { found.push({ path, kind: "projection" }); return; }
     if (depth >= 6 || Array.isArray(x) !== Array.isArray(y) || x === null || y === null || typeof x !== "object" || typeof y !== "object") {
       found.push({ path, kind: "other" });
       return;
@@ -151,6 +169,7 @@ function canonDiffWithSlopes(a: unknown, b: unknown): { slopes: number; other: s
   walk(a, b, "$", 0);
   return {
     slopes: found.filter((o) => o.kind === "slope").length,
+    projections: found.filter((o) => o.kind === "projection").length,
     other: found.filter((o) => o.kind === "other").map((o) => o.path).slice(0, 20),
     all: found.length,
   };
@@ -260,8 +279,8 @@ if (phase === "cleanup") {
   await delay(500);
   const final2 = await loadModel(ctx.session(), process.env["REMPLANNER_PROBE_OBJECT_ID"]!, process.env["REMPLANNER_PROBE_PLAN_ID"]!);
   const diff2 = canonDiffWithSlopes(canon(backup2.model), canon(final2.model));
-  console.log(`канон-дифф vs бэкап: всего ${diff2.all}, скатных заглушек ${diff2.slopes}, иного ${diff2.other.length}${diff2.other.length > 0 ? ": " + diff2.other.join(", ") : ""}`);
-  check(diff2.other.length === 0 && diff2.slopes <= 16, "cleanup: сервер вернулся к бэкапу (допуск ≤16 скатных заглушек)");
+  console.log(`канон-дифф vs бэкап: всего ${diff2.all}, скатных заглушек ${diff2.slopes}, projection предметов воды ${diff2.projections}, иного ${diff2.other.length}${diff2.other.length > 0 ? ": " + diff2.other.join(", ") : ""}`);
+  check(diff2.other.length === 0 && diff2.slopes <= 16, "cleanup: сервер вернулся к бэкапу (допуск: ≤16 скатных заглушек + projection предметов воды — add_waters_to_graph, бандл 769)");
   finalChanged = await roGuard.checkFinal("cleanup-final");
   const code2 = finalExitCode(exitCode, finalChanged);
   console.log(`EXIT: ${code2}`);
@@ -464,8 +483,8 @@ try {
   await delay(500);
   const finalState = await loadModel(ctx.session(), ids.objectId, ids.planId);
   const diff = canonDiffWithSlopes(canon(bm), canon(finalState.model));
-  console.log(`канон-дифф vs бэкап: всего ${diff.all}, скатных заглушек ${diff.slopes}, иного ${diff.other.length}${diff.other.length > 0 ? ": " + diff.other.join(", ") : ""}`);
-  check(diff.other.length === 0 && diff.slopes <= 16, "итог: сервер вернулся к бэкапу (допуск ≤16 скатных заглушек)");
+  console.log(`канон-дифф vs бэкап: всего ${diff.all}, скатных заглушек ${diff.slopes}, projection предметов воды ${diff.projections}, иного ${diff.other.length}${diff.other.length > 0 ? ": " + diff.other.join(", ") : ""}`);
+  check(diff.other.length === 0 && diff.slopes <= 16, "итог: сервер вернулся к бэкапу (допуск: ≤16 скатных заглушек + projection предметов воды — add_waters_to_graph, бандл 769)");
   finalChanged = await roGuard.checkFinal("final");
   if (finalChanged) console.log("FAIL: контрольный проект (READONLY) ИЗМЕНИЛСЯ — СТОП (эскалация координатору)");
 } catch (e) {
