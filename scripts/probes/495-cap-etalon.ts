@@ -62,12 +62,12 @@ const call = async (name: string, args: Record<string, unknown> = {}): Promise<R
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 const runN = process.env["REMPLANNER_PROBE_RUN_N"] ?? "";
-if (!/^\d+$/.test(runN)) {
+if (process.argv[2] !== "check" && !/^\d+$/.test(runN)) {
   console.error("нужен REMPLANNER_PROBE_RUN_N=<номер прогона>");
   process.exit(1);
 }
 // журнал ID (до записи): временная комната и её стены — только там
-const journalPath = (n: number): string => join(TMP, `495-captured-etalon-${runN}-${n}.json`);
+const journalPath = (n: number): string => join(TMP, `495-captured-etalon-${runN || "x"}-${n}.json`);
 let journalN = 0;
 while (existsSync(journalPath(journalN))) journalN++;
 const JOURNAL = journalPath(journalN);
@@ -107,8 +107,7 @@ if (process.argv[2] === "check") {
   const backupPath = backupPathOf(ids.objectId);
   if (!existsSync(backupPath)) { console.error("нет бэкапа — check невозможен"); process.exit(1); }
   const backup = JSON.parse(readFileSync(backupPath, "utf8")) as LoadedModel;
-  const got: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
-  writeFileSync(join(TMP, `495-check-${Date.now()}.json`), JSON.stringify(got.model, null, 1) + "\n");
+  const got: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);  writeFileSync(join(TMP, `495-check-${Date.now()}.json`), JSON.stringify(got.model, null, 1) + "\n");
   const diff = canonDiffStrict(backup.model, got.model);
   console.log(`канон-дифф vs бэкап: всего ${diff.all}, скатных ${diff.slopes}, projection ${diff.projections}, иных путей ${diff.other.length}`);
   for (const p of diff.other) console.log(`OTHER: ${p}`);
