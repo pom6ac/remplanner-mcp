@@ -220,6 +220,10 @@ try {
   await delay(5500);
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
   await assertEditorPlanMatch(editorOf(), ids.planId);
+  // база «клики не сохранялись»: сервер сразу после сохранения временной комнаты
+  // (само создание комнаты — легитимное отличие от бэкапа; сверка идёт с ЭТОЙ базой)
+  const mid0: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+  writeFileSync(join(TMP, `495-mid0-${runN}.json`), JSON.stringify(mid0.model, null, 1) + "\n");
 
   // rooms2-ключ временной комнаты — по ЕЁ СОБСТВЕННОМУ внутреннему контуру
   // (создан этой пробой; совпадение всех вершин с допуском 0.5 см), не поиск
@@ -327,12 +331,12 @@ try {
   }
   await escape(page);
 
-  // ---------- КОНТРОЛЬ: клики не сохранялись — сервер == бэкап ----------
+  // ---------- КОНТРОЛЬ: клики не сохранялись — сервер == базе «после комнаты» ----------
   const mid: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
   writeFileSync(join(TMP, `495-mid-${runN}.json`), JSON.stringify(mid.model, null, 1) + "\n");
-  const midDiff = canonDiffStrict(canon(backup.model), canon(mid.model));
-  console.log(`контроль (сервер после кликов): всего ${midDiff.all}, скатных ${midDiff.slopes}, projection ${midDiff.projections}, иных путей ${midDiff.other.length}${midDiff.other.length > 0 ? `: ${midDiff.other.slice(0, 5).join("; ")}` : ""}`);
-  check(midDiff.other.length === 0, "контроль: сервер после кликов == бэкапу (клики не сохранялись)");
+  const midDiff = canonDiffStrict(canon(mid0.model), canon(mid.model));
+  console.log(`контроль (сервер после кликов vs база «после комнаты»): всего ${midDiff.all}, иных путей ${midDiff.other.length}${midDiff.other.length > 0 ? `: ${midDiff.other.slice(0, 5).join("; ")}` : ""}`);
+  check(midDiff.other.length === 0, "контроль: сервер после кликов == базе (клики не сохранялись)");
 
   // ---------- откат: удалить временную комнату по журналу ----------
   const created: ProbeCreated[] = journal.wall_site_ids.map((id) => ({ kind: "wall", siteId: id }));
