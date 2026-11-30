@@ -73,7 +73,7 @@ test("505 №8: переход на копии сессии — cookies сесс
         headers: [
           ["set-cookie", "object_id=123; Path=/; Domain=remplanner.ru"],
           ["set-cookie", "object_plan_id=42; Path=/; Domain=remplanner.ru"],
-          ["set-cookie", "authkey=ROTATED; Path=/; Domain=remplanner.ru"],
+          ["set-cookie", "sid_rotated=ROTATED; Path=/; Domain=remplanner.ru"],
         ],
         body: "<html>редактор</html>",
       }),
