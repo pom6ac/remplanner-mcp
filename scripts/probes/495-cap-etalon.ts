@@ -114,8 +114,9 @@ if (process.argv[2] === "check") {
   await closeBrowser().catch(() => {});
   process.exit(diff.other.length === 0 && diff.slopes <= 16 ? 0 : 1);
 }
-// фаза cleanup-walls (диагностика + зачистка): удалить стены из журнала с подробным
-// белым списком ответов (счётчики/ключи), save, reopen, канон-дифф vs бэкап
+// фаза cleanup-walls (зачистка): project_open → стены СВОЕЙ временной комнаты
+// из журнала (room_id → rooms2[].edges[].pid — pid это id стены модели) →
+// wall_delete → save → reopen → канон-дифф vs бэкап. Выбор — только по журналу.
 if (process.argv[2] === "cleanup-walls") {
   const ids = probeWriteEnv();
   const backupPath = backupPathOf(ids.objectId);
@@ -123,27 +124,35 @@ if (process.argv[2] === "cleanup-walls") {
   const backup = JSON.parse(readFileSync(backupPath, "utf8")) as LoadedModel;
   roGuard = await readonlyGuard(ctx.session(), ids.readonlyId, ids.readonlyPlanId, readonlyRefPath(ids.readonlyId, ids.readonlyPlanId));
   await roGuard.assertUnchanged("cleanup-before");
-  // журнал: последний файл 495-captured-etalon-*.json
   const files = readdirSync(TMP).filter((f) => /^495-captured-etalon-.*\.json$/.test(f)).sort();
-  const jf = files[files.length - 1];
-  if (!jf) { console.error("журнал не найден — cleanup по журналу невозможен, СТОП"); await closeBrowser().catch(() => {}); process.exit(1); }
-  const j = JSON.parse(readFileSync(join(TMP, jf), "utf8")) as Journal;
-  console.log(`журнал: ${jf}, стен ${j.wall_site_ids.length}`);
-  const created: ProbeCreated[] = j.wall_site_ids.map((id) => ({ kind: "wall", siteId: id }));
-  const idsOfWalls = new Set(j.wall_site_ids);
-  const mg1 = await call("model_get", {}) as { walls?: Array<{ id: string; site_id?: string }> };
-  const found1 = (mg1["walls"] ?? []).filter((w) => w.site_id !== undefined && idsOfWalls.has(w.site_id));
-  console.log(`model_get: стен пробы найдено ${found1.length} из ${j.wall_site_ids.length}`);
-  for (let i = 0; i < found1.length; i++) {
-    const w = found1[i]!;
-    const r = await call("wall_delete", { wall_id: w.id }) as Record<string, unknown>;
-    console.log(`wall_delete #${i + 1}: коды ответа: ${Object.keys(r).sort().join(",")}`);
+  if (files.length === 0) { console.error("журнал не найден — cleanup по журналу невозможен, СТОП"); await closeBrowser().catch(() => {}); process.exit(1); }
+  const j = JSON.parse(readFileSync(join(TMP, files[files.length - 1]!), "utf8")) as Journal;
+  console.log(`журнал: ${files[files.length - 1]}, room_id ${j.room_id ? "есть" : "нет"}, стен в журнале ${j.wall_site_ids.length}`);
+  await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
+  // стены временной комнаты: room_id из журнала → edges[].pid (id стены модели);
+  // журнала стен недостаточно (прогон 2 писал журнал после рефакторинга без стен) —
+  // дополнение журнала по room_id (происхождение: комната пробы, созданная этой пробой)
+  let wallIds = [...j.wall_site_ids];
+  if (j.room_id) {
+    const raw: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
+    const room = ((raw.model["rooms2"] ?? {}) as Record<string, { edges?: Array<{ pid?: string }> }>)[j.room_id];
+    const pids = [...new Set((room?.edges ?? []).map((e) => e.pid).filter((p): p is string => typeof p === "string" && p !== ""))];
+    journal = { ...j, wall_site_ids: [...new Set([...wallIds, ...pids])] };
+    journalWrite();
+    wallIds = journal.wall_site_ids;
+    console.log(`журнал дополнен по room_id: стен ${wallIds.length}`);
   }
-  const mg2 = await call("model_get", {}) as { walls?: Array<{ site_id?: string }> };
-  const found2 = (mg2["walls"] ?? []).filter((w) => w.site_id !== undefined && idsOfWalls.has(w.site_id));
-  console.log(`model_get после удаления: стен пробы ${found2.length}`);
-  const s = await call("project_save", {}) as { verified?: boolean };
-  console.log(`save: verified=${String(s["verified"])}`);
+  if (wallIds.length === 0) {
+    console.log("стен пробы в модели нет — зачистка не требуется");
+  } else {
+    for (let i = 0; i < wallIds.length; i++) {
+      const r = await call("wall_delete", { wall_id: wallIds[i] }) as Record<string, unknown>;
+      console.log(`wall_delete #${i + 1}: ключи ответа: ${Object.keys(r).sort().join(",")}`);
+    }
+    const s = await call("project_save", {}) as { verified?: boolean };
+    console.log(`save: verified=${String(s["verified"])}`);
+    if (s["verified"] !== true) { console.error("save не verified — СТОП"); await closeBrowser().catch(() => {}); process.exit(1); }
+  }
   await delay(5500);
   await call("project_open", { object_id: ids.objectId, plan_id: ids.planId });
   const got: LoadedModel = await loadModel(ctx.session(), ids.objectId, ids.planId);
@@ -199,6 +208,9 @@ try {
     .filter((s): s is string => typeof s === "string" && s !== "");
   check(wallIds.length >= 3, `room_add_rect: стены созданы (${wallIds.length}, site_id в журнале)`);
   if (wallIds.length < 3) throw new Error("room_add_rect не вернул site_id стен — СТОП (мутация без ID)");
+  // журнал ДО записи (правило 486: журнал пишется до каждого save)
+  journal = { wall_site_ids: wallIds };
+  journalWrite();
   const saveVerified = async (tag: string): Promise<void> => {
     const s = await guardedSave(roGuard!, async () => call("project_save", {}))(tag) as { verified?: boolean };
     check(s["verified"] === true, `save (${tag}): verified=${String(s["verified"])}`);
@@ -245,7 +257,6 @@ try {
   const rid2: string = rid;
   journal = { ...journal, room_id: rid2 };
   journalWrite();
-
   const page = editorOf()!.page;
 
   // ---------- съём эталонов кликом (клики на сервер не сохраняются) ----------
