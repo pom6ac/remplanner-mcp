@@ -9,7 +9,7 @@
 import "./helpers/tmp-home.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ServerContext } from "../../src/server/context.ts";
 import { projectTools } from "../../src/server/tools-projects.ts";
@@ -84,7 +84,11 @@ test("505 №5: непустое тело с нулевым id объекта + 
 });
 
 test("505 №5: тело без id пары + НЕТ подтверждения (cookie чужого объекта) — «пара не подтверждена»", async () => {
-  withCookies([{ name: "object_id", value: "999" }, { name: "object_plan_id", value: "42" }]);
+  // 508 №8: у аккаунтной сессии cookie чужого объекта вызывает обязательное
+  // переключение (сбой — завершение операции), поэтому сценарий «контекст
+  // объекта не подтверждает пару» проверяется на сессии БЕЗ cookie объекта
+  // (перечень чужого объекта недоступен — подтверждением не служит)
+  rmSync(STATE_PATH, { force: true });
   const ctx = ctxFor({ listing: LISTING_42, model: { ...fixtureModel(), id: "", plan_id: "" } as unknown as Record<string, unknown> });
   const res = JSON.parse(text(await projectTools(ctx)["project_open"]!.handler({ object_id: "123", plan_id: "42" }))) as { code?: string; details?: { reason?: string } };
   assert.equal(res.code, "NOT_FOUND", "echo+пустые id считались привязкой (открывалась чужая модель)");

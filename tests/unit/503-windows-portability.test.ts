@@ -200,6 +200,10 @@ test("505 №7: project_open — явный plan_id «1» при cookie того
 });
 
 test("503: project_open — cookie другого объекта: план «1», страница перечня не читается", async () => {
+  // 508 №8: аккаунтная сессия с cookie другого объекта переключается штатно;
+  // сервер подтвердил объект, но план не выставил (нет object_plan_id) —
+  // план прежнего объекта «42» НЕ подставляется, берётся «1», перечень
+  // страницы /planner/ не читается
   withCookies([{ name: "object_id", value: "999" }, { name: "object_plan_id", value: "42" }]);
   let plannerGets = 0;
   const loadModel = async (_s: unknown, _oid: unknown, pid: string): Promise<LoadedModel> => {
@@ -212,6 +216,10 @@ test("503: project_open — cookie другого объекта: план «1»
     },
     loadModel: loadModel as never,
     deps: { loadModel },
+    switchSessionObject: (async () => ({
+      cookies: [{ name: "object_id", value: "123", domain: "remplanner.ru", path: "/", expires: Math.floor(Date.now() / 1000) + 3600 }],
+      planId: "",
+    })) as never,
   });
   const open = projectTools(ctx)["project_open"]!;
   const res = JSON.parse(text(await open.handler({ object_id: "123" }))) as { project: { planId: string } };

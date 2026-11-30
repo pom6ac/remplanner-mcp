@@ -6,6 +6,7 @@ import type { ServerContext } from "./context.ts";
 import { ok, tool, type ToolDefLike as ToolDef } from "./toolkit.ts";
 import { McpError } from "../errors.ts";
 import type { SessionState, SessionCookie } from "../session.ts";
+import type { SessionObjectSwitch } from "../api.ts";
 import { ensurePrivateDir, fsWriteCalls, inspectPath, writePrivateFile } from "../fs-safe.ts";
 import { PLANS_DIR } from "../config.ts";
 import { parsePlanListing } from "../variants.ts";
@@ -240,30 +241,37 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         // 505 №8: переход выполняется на КОПИИ сессии и ПРОВЕРЯЕТСЯ (object_id
         // в cookies == запрошенному, иначе ошибка); cookies публикуются в живую
         // сессию только вместе с проверенной моделью — при любой неудаче
-        // сессия не меняется. Ошибка переключения — предупреждение, далее
-        // fail-closed гарды.
-        const planWarnings: string[] = [];
+        // сессия не меняется. 508 №8: сбой обязательного переключения объекта
+        // завершает операцию ДО принятия модели (не предупреждение).
+        // 508 F5: широкого catch больше нет — он глотал и ошибки переключения,
+        // и ошибки чтения файла сессии, и вел к реальному GET с пустыми
+        // cookies; офлайн-режим останавливается до ЛЮБЫХ сетевых операций.
+        if (ctx.mode === "offline") {
+          throw new McpError("AUTH_REQUIRED", "офлайн-режим: сетевые операции недоступны — project_open открывает проект с сайта (офлайн-фикстура открывается автоматически без project_open)", {
+            hint: "уберите REMPLANNER_OFFLINE_FIXTURE для работы с сайтом",
+          });
+        }
         let liveSession: SessionState | null = null;
         let pendingCookies: SessionCookie[] | null = null;
-        try {
-          const session = ctx.session();
-          liveSession = session;
-          if (session.account === true) {
-            const cookieObject = (session.cookies as { name: string; value: string }[]).find((c) => c.name === "object_id")?.value ?? "";
-            if (cookieObject !== objectId) {
-              try {
-                const switched = await ctx.switchSessionObject(session, objectId);
-                pendingCookies = switched.cookies;
-              } catch (e) {
-                // ревью 505 №1: сообщение ошибки транспорта может содержать маршрут
-                // перехода (pathname с токеном сессии) — наружу идёт только код
-                const code = e instanceof McpError ? e.code : "SITE_ERROR";
-                planWarnings.push(`текущий объект сессии не переключен на запрошенный (штатный переход «открыть» из ЛК): ошибка ${code} — редактор может открыться на объекте из прежних cookie`);
-              }
+        const session = ctx.session();
+        liveSession = session;
+        if (session.account === true) {
+          const cookieObject = (session.cookies as { name: string; value: string }[]).find((c) => c.name === "object_id")?.value ?? "";
+          if (cookieObject !== objectId) {
+            let switched: SessionObjectSwitch;
+            try {
+              switched = await ctx.switchSessionObject(session, objectId);
+            } catch (e) {
+              // 508 №8: смена объекта обязательна (cookie сессии на другой объект) —
+              // при сбое перехода операция ЗАВЕРШАЕТСЯ ДО принятия модели (прежний
+              // код открывал проект со старой сессией, и следующий render падал бы
+              // EDITOR_PROJECT_MISMATCH). Наружу — только код (сообщение транспорта
+              // может нести маршрут перехода, ревью 505 №1).
+              const code = e instanceof McpError ? e.code : "SITE_ERROR";
+              throw new McpError("SITE_ERROR", `текущий объект сессии не переключен на запрошенный (штатный переход «открыть» из ЛК): ошибка ${code} — открытие отменено`);
             }
+            pendingCookies = switched.cookies;
           }
-        } catch {
-          // офлайн-режим: сессии нет — переключение не требуется
         }
         // 505 №8: выбор плана и проверка привязки — в контексте cookies ПОСЛЕ
         // перехода (черновик), живая сессия ещё прежняя
@@ -387,7 +395,6 @@ export function projectTools(ctx: ServerContext): Record<string, ToolDef> {
         if (pendingCookies !== null && liveSession !== null) {
           liveSession.cookies = pendingCookies;
         }
-        res.warnings.push(...planWarnings);
         return ok(res);
         });
       },

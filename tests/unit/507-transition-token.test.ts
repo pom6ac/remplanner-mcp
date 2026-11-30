@@ -121,10 +121,13 @@ test("505 №1: маркер не попадает в ответ MCP project_ope
     }) as never,
   });
   const open = projectTools(ctx)["project_open"]!;
-  // успешное открытие: маркер не в warnings
-  const res = JSON.parse(text(await open.handler({ object_id: "123", plan_id: "777" }))) as { warnings: string[] };
-  assert.ok(!JSON.stringify(res).includes(MARKER), "маркер в warnings ответа MCP");
-  assert.ok(res.warnings.some((w) => w.includes("не переключен") && w.includes("SITE_ERROR")), "предупреждение с фиксированным кодом вместо сообщения транспорта");
+  // 508 №8: сбой обязательного переключения — открытие отменяется (модель
+  // не принимается), маркера в ответе ошибки нет
+  const res = JSON.parse(text(await open.handler({ object_id: "123", plan_id: "777" }))) as { code?: string; warnings?: string[]; message?: string };
+  assert.equal(res.code, "SITE_ERROR", "сбой обязательного переключения должен завершать операцию");
+  assert.equal(res["project" as keyof typeof res], undefined, "модель принята при сбое переключения");
+  assert.ok(!JSON.stringify(res).includes(MARKER), "маркер в ответе MCP");
+  assert.ok(res.message?.includes("не переключен") && res.message.includes("SITE_ERROR"), "фиксированный код вместо сообщения транспорта");
 
   // ошибочное открытие: маркер не в сообщении ошибки MCP
   const failing = async (_s: SessionState, _o: string, _p: string): Promise<LoadedModel> => {

@@ -146,7 +146,7 @@ test("504: сессия без аккаунтных cookies — переключ
   assert.deepEqual(switches, []);
 });
 
-test("504: ошибка переключения — предупреждение, открытие продолжается", async () => {
+test("508 №8: ошибка обязательного переключения — открытие отменяется ДО принятия модели", async () => {
   withCookies([{ name: "object_id", value: "999" }, { name: "object_plan_id", value: "42" }]);
   const loadModel = async (_s: unknown, oid: string, pid: string): Promise<LoadedModel> => ({
     object_id: oid, plan_id: pid, save_id: "5", units: "cm", data_empty: false,
@@ -158,9 +158,13 @@ test("504: ошибка переключения — предупреждени�
     switchSessionObject: (async (): Promise<string> => { throw new Error("сеть недоступна"); }) as never,
   });
   const open = projectTools(ctx)["project_open"]!;
-  const res = JSON.parse(text(await open.handler({ object_id: "123", plan_id: "777" }))) as { project: { planId: string }; warnings: string[] };
-  assert.equal(res.project.planId, "777");
-  assert.ok(res.warnings.some((w) => w.includes("не переключен")), "нет предупреждения о неудавшемся переключении");
+  const res = JSON.parse(text(await open.handler({ object_id: "123", plan_id: "777" }))) as { code?: string; message?: string; project?: { planId: string }; warnings?: string[] };
+  // 508 №8: смена объекта обязательна — при сбое перехода операция завершается,
+  // модель НЕ принимается (прежний код открывал проект со старой сессией —
+  // следующий render падал бы EDITOR_PROJECT_MISMATCH)
+  assert.equal(res.code, "SITE_ERROR");
+  assert.equal(res.project, undefined, "модель принята при сбое обязательного переключения");
+  assert.ok(res.message?.includes("не переключен"));
 });
 
 test("504: привязка по API модели не зависит от cookie (fail-closed сохранён)", async () => {
