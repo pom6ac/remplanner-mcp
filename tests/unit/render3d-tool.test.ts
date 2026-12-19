@@ -231,31 +231,40 @@ test("522 №3: сбой force-save после смены saveId исключа�
   assert.equal(ws.savedRooms()[0]!.roomId, Object.keys(server.model.rooms2 as object)[0]);
 });
 
-test("525 №3: таймаут контрольного GET до заголовков и в теле даёт TIMEOUT с одной подсказкой", async t => {
-  const ctx = await open3dFixture();
-  ctx.loadPlanModel = ServerContext.prototype.loadPlanModel;
-  const render = planTools(ctx, async (_, opts) => ({
-    png: Buffer.from("frame"), widthPx: 320, heightPx: 64, preset: opts.preset, room: null, uniqueColors: 2000,
-  }))["render_3d"]!;
-  const timeout = () => { throw new DOMException("raw-timeout-marker", "TimeoutError"); };
-  let body = false;
-  const fetch = t.mock.method(globalThis, "fetch", async () => {
-    if (!body) return timeout();
-    const response = new Response("", { status: 200 });
-    response.text = timeout;
-    return response;
+for (const check of ["проверки тарифа", "контрольного GET"]) {
+  test(`530: таймаут ${check} до заголовков и в теле даёт TIMEOUT с одной подсказкой`, async t => {
+    const ctx = await open3dFixture();
+    if (check === "проверки тарифа") {
+      ctx.mode = "account";
+      ctx.authStatus = ServerContext.prototype.authStatus;
+    }
+    let captures = 0;
+    ctx.loadPlanModel = ServerContext.prototype.loadPlanModel;
+    const render = planTools(ctx, async (_, opts) => {
+      captures++;
+      return { png: Buffer.from("frame"), widthPx: 320, heightPx: 64, preset: opts.preset, room: null, uniqueColors: 2000 };
+    })["render_3d"]!;
+    const timeout = () => { throw new DOMException("raw-timeout-marker", "TimeoutError"); };
+    let body = false;
+    const fetch = t.mock.method(globalThis, "fetch", async () => {
+      if (!body) return timeout();
+      const response = new Response("", { status: 200 });
+      response.text = timeout;
+      return response;
+    });
+    let hint;
+    for (body of [false, true]) {
+      const result = await render.handler({});
+      assert.equal(errCode(result), "TIMEOUT");
+      assert.deepEqual(result.content.map(c => c.type), ["text"]);
+      const failure = JSON.parse((result.content[0] as { text: string }).text);
+      assert.match(failure.hint, /повторите/);
+      hint ??= failure.hint;
+      assert.equal(failure.hint, hint);
+      assert.equal(failure.path, undefined);
+      assert.doesNotMatch(JSON.stringify(result), /raw-timeout-marker|object_id=/);
+    }
+    assert.equal(fetch.mock.callCount(), 2);
+    assert.equal(captures, check === "проверки тарифа" ? 0 : 2);
   });
-  let hint;
-  for (body of [false, true]) {
-    const result = await render.handler({});
-    assert.equal(errCode(result), "TIMEOUT");
-    assert.deepEqual(result.content.map(c => c.type), ["text"]);
-    const failure = JSON.parse((result.content[0] as { text: string }).text);
-    assert.match(failure.hint, /повторите/);
-    hint ??= failure.hint;
-    assert.equal(failure.hint, hint);
-    assert.equal(failure.path, undefined);
-    assert.doesNotMatch(JSON.stringify(result), /raw-timeout-marker|object_id=/);
-  }
-  assert.equal(fetch.mock.callCount(), 2);
-});
+}

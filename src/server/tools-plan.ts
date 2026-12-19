@@ -4212,13 +4212,7 @@ export function planTools(ctx: ServerContext, render3d = capture3d): Record<stri
           rooms: ws.savedRooms(),
         });
         // visual мог загрузить прежнюю ревизию до параллельной записи на сервер.
-        const fresh = await ctx.loadPlanModel(session, objectId, planId).catch((e: unknown) => {
-          // После HTTP 200 таймаут чтения тела приходит напрямую из Response.text().
-          if (e instanceof Error && e.name === "TimeoutError") {
-            throw new McpError("TIMEOUT", "таймаут проверки ревизии снимка 3D");
-          }
-          throw e;
-        });
+        const fresh = await ctx.loadPlanModel(session, objectId, planId);
         if (project !== ws.project || project.objectId !== objectId || project.planId !== planId || modelHash(ws.model) !== hashBefore) {
           throw new McpError("WORKSPACE_GENERATION_CHANGED", "рабочая модель изменилась во время снимка 3D — повторите", {
             details: { check: "model_hash", before: hashBefore, after: modelHash(ws.model) },
@@ -4256,6 +4250,10 @@ export function planTools(ctx: ServerContext, render3d = capture3d): Record<stri
             : {}),
         }, [{ type: "image", data: res.png.toString("base64"), mimeType: "image/png" }]);
       }).catch((e: unknown) => {
+        // И проверка PRO, и контрольный GET могут прерваться при чтении тела HTTP 200.
+        if (e instanceof Error && e.name === "TimeoutError") {
+          e = new McpError("TIMEOUT", "таймаут проверки тарифа или ревизии снимка 3D");
+        }
         if (e instanceof McpError && e.code !== "INTERNAL" && e.code !== "SITE_ERROR") {
           if (e.hint) throw e;
           throw new McpError(e.code, e.message, {
