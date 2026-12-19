@@ -3,11 +3,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { readFileSync, statSync } from "node:fs";
 import type { BrowserContext, Page } from "playwright-core";
 import { deflateSync } from "node:zlib";
 import {
-  RENDER_3D_MIN_COLORS,
+  type StorageCamera,
   decodePng,
   isBlankScene,
   initCamera,
@@ -112,11 +114,9 @@ test("render_3d: состояние камеры пресета — какие �
   assert.deepEqual(room.camera.modes, { GENERAL: "MainCamera" });
 });
 
-test("render_3d: пустой кадр определяется по числу цветов", () => {
-  assert.equal(isBlankScene(1), true);
-  assert.equal(isBlankScene(RENDER_3D_MIN_COLORS - 1), true);
-  assert.equal(isBlankScene(RENDER_3D_MIN_COLORS), false);
-  assert.equal(isBlankScene(9127), false);
+test("render_3d: однотонный кадр и единичные точки без протяжённых границ пусты", () => {
+  assert.equal(isBlankScene(decodePng(pattern(() => [255, 255, 255]))), true);
+  assert.equal(isBlankScene(decodePng(pattern((x, y) => x % 40 === 2 && y === 1 ? [0, 0, 0] : [255, 255, 255]))), true);
 });
 
 // ---------- PNG-декодер: собираем маленький PNG из zlib (без зависимостей) ----------
@@ -169,7 +169,7 @@ test("render_3d: PNG-декодер — размеры и уникальные �
   assert.equal(img.w, 2);
   assert.equal(img.h, 1);
   assert.equal(uniqueColors(img), 2);
-  assert.equal(isBlankScene(uniqueColors(img)), true);
+  assert.equal(isBlankScene(img), true);
 
   const single = decodePng(makePng(1, 1, [[10, 20, 30]]));
   assert.equal(uniqueColors(single), 1);
@@ -179,15 +179,12 @@ test("render_3d: PNG-декодер отвергает не-PNG", () => {
   assert.throws(() => decodePng(Buffer.from("not a png")), /не является PNG/);
 });
 
-// Проба 515: измерения по PNG 1600×1000, окно 1600×832 с y=100.
-// Фикстура хранит только числа, без изображений квартиры и элементов ЛК.
-test("render_3d: полный кадр room проходит даже при 54 цветах в центре, ошибка WebGL не проходит", () => {
-  for (const colors of [20576, 11946, 11441, 5232]) assert.equal(isBlankScene(colors), false);
-  for (const colors of [1, 2555]) assert.equal(isBlankScene(colors), true);
+// Проба 515: центр room почти одноцветный. Оцениваем кадр по всей площади.
+test("render_3d: детали по краям проходят при одноцветном центре", () => {
   // Синтетическая PNG с одноцветным центром и деталями по краям.
   const rows = Array.from({ length: 128 }, (_, y) =>
     Array.from({ length: 128 }, (_, x) => y < 48 ? [x, y, 0] : [255, 255, 255]).flat());
-  assert.equal(isBlankScene(uniqueColors(decodePng(makePng(128, 128, rows)))), false);
+  assert.equal(isBlankScene(decodePng(makePng(128, 128, rows))), false);
 });
 
 test("render_3d: init-скрипт живёт в отдельном JS-контексте без переменных Node", () => {
@@ -197,7 +194,7 @@ test("render_3d: init-скрипт живёт в отдельном JS-конт�
     const window = {};
     Object.assign(window, { top: window });
     runInNewContext(`(${initCamera.toString()})(args)`, {
-      args: { objectId: "1", planId: "2", camera }, window,
+      args: { objectId: "1", planId: "2", camera }, window, EventTarget,
       location: { origin: "https://remplanner.ru" }, localStorage: { setItem: storage.set.bind(storage) },
     });
     const key = "savedCamera";
@@ -218,33 +215,46 @@ test("render_3d: разрешён только POST чтения модели, �
 
 test("render_3d: чужая планировка в ответе или модели отклоняется до показа в браузере", () => {
   const raw = { object_id: "", plan_id: "2", save_id: "1", data: JSON.stringify({ id: 1, plan_id: 2 }) };
-  assert.doesNotThrow(() => checkVisualModel(raw, "1", "2"));
+  assert.doesNotThrow(() => checkVisualModel(raw, "1", "2", "1"));
   for (const bad of [{ object_id: "3" }, { plan_id: "3" }, { data: JSON.stringify({ id: 3, plan_id: 2 }) }]) {
-    assert.throws(() => checkVisualModel({ ...raw, ...bad }, "1", "2"), { code: "EDITOR_PROJECT_MISMATCH" });
+    assert.throws(() => checkVisualModel({ ...raw, ...bad }, "1", "2", "1"), { code: "EDITOR_PROJECT_MISMATCH" });
   }
 });
 
-function fakeScene(png: Buffer, gl: boolean, expectedSaved: unknown = topCamera(ROOMS)) {
-  let closed = false;
-  let tour = false;
-  const select = { value: "MainCamera", dispatchEvent: () => {} };
+// Отдельный JS-контекст. Сигнал камеры возникает только после вызова render
+// заглушки Three.js r157. Пустой обработчик change не двигает камеру.
+function fakeScene(png: Buffer, gl: boolean, saved: StorageCamera | null = topCamera(ROOMS), ignoreCamera = false) {
+  let closed = false, switched = false;
+  const select = { value: "MainCamera", dispatchEvent: () => { switched = !ignoreCamera; } };
+  const canvas = {
+    getBoundingClientRect: () => ({ x: 0, y: 0, width: 320, height: 64 }),
+    getContext: () => gl ? { isContextLost: () => false } : null,
+  };
+  const document = { querySelector: (selector: string) =>
+    selector === "#camera_type" ? select : selector === "#paint_scene > canvas" ? canvas : null };
+  const window = { __THREE_DEVTOOLS__: new EventTarget() };
+  Object.assign(window, { top: window });
+  const storage = new Map<string, string>();
+  runInNewContext(`(${initCamera.toString()})(args)`, {
+    window, EventTarget, document, location: { origin: "https://remplanner.ru" },
+    localStorage: { setItem: storage.set.bind(storage) },
+    args: { objectId: "1", planId: "2", camera: { saved, modes: { GENERAL: "MainCamera" } } },
+  });
+  const renderer = { isWebGLRenderer: true, domElement: canvas, render(_scene: object, _camera: object) {} };
+  window.__THREE_DEVTOOLS__.dispatchEvent(new CustomEvent("observe", { detail: renderer }));
+  const base = pattern((x, y) => [y, x % 256, (x * 19) % 256]);
   const page = {
     waitForTimeout: async () => {},
-    screenshot: async () => png,
+    screenshot: async () => {
+      const cam = !ignoreCamera && saved ? saved : { position: { x: 10, y: 20, z: 10 }, target: { x: 0, y: 0, z: 0 } };
+      const { position: p, target: t } = cam;
+      const back = [p.x - t.x, p.y - t.y, p.z - t.z];
+      const elements = [...Array(8).fill(0), ...back.map(v => v / Math.hypot(...back)), 0, p.x, p.y, p.z, 1];
+      renderer.render({ isScene: true }, { isOrthographicCamera: switched, matrixWorld: { elements } });
+      return !saved && !switched && !ignoreCamera ? base : png;
+    },
     evaluate: async (fn: Function, args: unknown) => runInNewContext(`(${fn.toString()})(args)`, {
-      args,
-      Event,
-      localStorage: { getItem: (key: string) => JSON.stringify(key.includes("savedCamera") ? expectedSaved : null) },
-      document: { querySelector: (selector: string) => {
-        if (selector === "#camera_type") return select;
-        if (selector === "#enter_tour_mode") return { click: () => { tour = true; } };
-        if (selector === "#tour_mode_switch.active") return tour;
-        if (selector !== "#paint_scene > canvas") return null;
-        return {
-          getBoundingClientRect: () => ({ x: 0, y: 0, width: 320, height: 64 }),
-          getContext: () => gl ? { isContextLost: () => false } : null,
-        };
-      } },
+      args, Event, window, document, localStorage: { getItem: storage.get.bind(storage) },
     }),
   } as unknown as Page;
   const context = { close: async () => { closed = true; } } as unknown as BrowserContext;
@@ -253,8 +263,7 @@ function fakeScene(png: Buffer, gl: boolean, expectedSaved: unknown = topCamera(
 
 test("render_3d: таймаут, белый PNG и потеря WebGL исключают успешный снимок", async () => {
   const white = makePng(1, 1, [[255, 255, 255]]);
-  const rich = makePng(64, 64, Array.from({ length: 64 }, (_, y) =>
-    Array.from({ length: 64 }, (_, x) => [x, y, 0]).flat()));
+  const rich = detailed;
   const failed = { code: "RENDER_3D_EMPTY", hint: /WebGL2/ };
   await assert.rejects(waitStableScene(fakeScene(rich, true), Date.now() - 1), failed);
   await assert.rejects(waitStableScene(fakeScene(white, true), Date.now() + 10), failed);
@@ -262,10 +271,9 @@ test("render_3d: таймаут, белый PNG и потеря WebGL исклю
 });
 
 test("render_3d: сохраняется проверенный PNG, контекст закрывается и при ошибке", async () => {
-  const png = makePng(320, 64, Array.from({ length: 64 }, (_, y) =>
-    Array.from({ length: 320 }, (_, x) => [x % 256, y, 0]).flat()));
+  const png = detailed;
   for (const [preset, gl] of [["iso", true], ["top", true], ["room", true], ["top", false]] as const) {
-    const opts = { preset, objectId: "1", planId: "2", widthPx: 320, rooms: ROOMS, roomRef: preset === "room" ? "R2" : undefined };
+    const opts = { preset, objectId: "1", planId: "2", saveId: "1", widthPx: 320, rooms: ROOMS, roomRef: preset === "room" ? "R2" : undefined };
     const rig = fakeScene(png, gl, sceneCamera(preset, ROOMS, opts.roomRef).camera.saved);
     const result = render3dToFile({ cookies: [] }, opts, async () => rig);
     if (gl) {
@@ -278,5 +286,115 @@ test("render_3d: сохраняется проверенный PNG, контек
       if (process.platform !== "win32") assert.equal(statSync(shot.path).mode & 0o777, 0o600);
     } else await assert.rejects(result, { code: "RENDER_3D_EMPTY" });
     assert.ok(rig.closed());
+  }
+});
+
+test("518 №1: поставляемая проба исключает запись и блокирует запросы вне visualRequest", () => {
+  const path = fileURLToPath(new URL("../../scripts/probes/3d-visual.ts", import.meta.url));
+  const script = readFileSync(path, "utf8");
+  assert.equal(/\b(saveModel|writeStage|isForced|Workspace)\b|\.save\(/.test(script), false);
+  const setup = new URL("../setup.ts", import.meta.url).href;
+  const probe = spawnSync(process.execPath, ["--import", setup, path, "--allow-write", "--write-only"],
+    { encoding: "utf8", timeout: 5000 });
+  assert.equal(probe.status, 1);
+  assert.match(probe.stderr, /Проба работает только на чтение/);
+  assert.match(script, /serviceWorkers: "block"/);
+  assert.match(script, /route\("\*\*\/\*"/);
+  assert.match(script, /visualRequest\(req.method\(\), req.url\(\)\)/);
+  assert.match(script, /action === "block"[\s\S]*?route.abort\(/);
+});
+
+const opts3d = { objectId: "1", planId: "3", saveId: "4", widthPx: 320, rooms: ROOMS, preset: "top" as const };
+function pattern(rgb: (x: number, y: number) => number[]): Buffer {
+  return makePng(320, 64, Array.from({ length: 64 }, (_, y) =>
+    Array.from({ length: 320 }, (_, x) => rgb(x, y)).flat()));
+}
+const detailed = pattern((x, y) => [x % 256, y, (x * 17) % 256]);
+
+test("518 №2: два плана одного объекта используют разные временные cookies без изменения общей сессии", async () => {
+  const session = { cookies: ["object_id", "object_plan_id"].map((name, i) =>
+    ({ name, value: String(i + 1), domain: ".remplanner.ru", path: "/", expires: -1 })) };
+  const initial = structuredClone(session);
+  const seen: string[][] = [];
+  for (const planId of ["2", "3", "3"]) {
+    await render3dToFile(session, { ...opts3d, planId }, async (copy) => {
+      seen.push(copy.cookies.map(c => c.value));
+      return fakeScene(detailed, true);
+    });
+    assert.deepEqual(session, initial);
+  }
+  assert.deepEqual(seen, [["1", "2"], ["1", "3"], ["1", "3"]]);
+});
+
+test("518 №3: игнорирование savedCamera и change при неизменном PNG исключает успех", async () => {
+  for (const preset of ["iso", "top", "room"] as const) {
+    const rig = fakeScene(detailed, true, sceneCamera(preset, ROOMS).camera.saved, true);
+    await assert.rejects(render3dToFile({ cookies: [] }, { ...opts3d, preset }, async () => rig),
+      { code: "EDITOR_INCOMPATIBLE" });
+    assert.ok(rig.closed());
+  }
+});
+
+test("518 №4: содержательная серая сетка, шум 240–255, локальное пятно и инверсия той же палитры", async () => {
+  const grid = pattern((x, y) => Array(3).fill(x % 16 && y % 8 ? 240 : (x + y) % 32));
+  const noise = pattern((x, y) => [240 + x % 16, 240 + y % 16, 240 + (x >> 4) % 16]);
+  // 7,5% × 7,5% в углу PNG 1600×832 из опыта ревьюера.
+  const spot = { w: 1600, h: 832, px: new Uint8Array(1600 * 832 * 4).fill(255) };
+  for (let x = 0; x < 120; x++) for (let y = 0; y < 62; y++) {
+    spot.px.set([x * 2, y * 4, (x * 17) % 256], (y * spot.w + x) * 4);
+  }
+  assert.ok(uniqueColors(spot) > 3000);
+  assert.ok(isBlankScene(spot));
+  const inverse = pattern((x, y) => [255 - x % 256, 255 - y, 255 - (x * 17) % 256]);
+  const shot = await waitStableScene(fakeScene(grid, true), Date.now() + 2000);
+  assert.equal(shot.colors, 33);
+  assert.equal(uniqueColors(decodePng(noise)), 4096);
+  await assert.rejects(waitStableScene(fakeScene(noise, true), Date.now() + 60), { code: "RENDER_3D_EMPTY" });
+  assert.equal(uniqueColors(decodePng(detailed)), uniqueColors(decodePng(inverse)));
+  let frames = 0;
+  const rig = fakeScene(detailed, true);
+  rig.page.screenshot = async () => ++frames === 1 ? detailed : inverse;
+  const stable = await waitStableScene(rig, Date.now() + 2000);
+  assert.equal(frames, 3);
+  assert.equal(stable.png, inverse);
+});
+
+test("518 №5: зависший evaluate ограничен дедлайном и временный контекст закрывается", async () => {
+  const rig = fakeScene(detailed, true);
+  rig.page.evaluate = () => new Promise(() => {});
+  const guard = new Promise((_, reject) => setTimeout(() => reject(new Error("таймер не сработал")), 1000).unref());
+  const error = { code: "RENDER_3D_EMPTY", hint: /WebGL2/ };
+  await assert.rejects(Promise.race([waitStableScene(rig, Date.now() + 30), guard]), error);
+  await assert.rejects(Promise.race([render3dToFile({ cookies: [] }, opts3d, async () => rig, 30), guard]), error);
+  assert.ok(rig.closed());
+  const opening = fakeScene(detailed, true);
+  await assert.rejects(Promise.race([render3dToFile({ cookies: [] }, opts3d, async (_, __, ___, onContext) => {
+    onContext(opening.context);
+    return new Promise<never>(() => {});
+  }, 30), guard]), error);
+  assert.ok(opening.closed());
+});
+
+test("518 №6: другая или отсутствующая ревизия visual запрещает снимок", () => {
+  for (const save_id of ["5", ""]) {
+    assert.throws(() => checkVisualModel({ object_id: "1", plan_id: "3", save_id, data: "{}" }, "1", "3", "4"),
+      { code: "RENDER_OUT_OF_SYNC" });
+  }
+});
+
+test("518 №8: PNG уже запрошенной ширины не выдаётся", async () => {
+  await assert.rejects(render3dToFile({ cookies: [] }, { ...opts3d, widthPx: 600 }, async () => fakeScene(detailed, true)),
+    { code: "EDITOR_INCOMPATIBLE", message: /ширин/ });
+});
+
+test("518 №3: за стеной даже в пределах допуска 5 см и при неверном направлении камера отклоняется", async () => {
+  const rooms = [rect("_r1", 0, 0, 12, 300)];
+  const saved = sceneCamera("room", rooms).camera.saved!;
+  const outside = { ...saved, position: { ...saved.position, x: -1 }, target: { ...saved.target, x: saved.target.x - 4 } };
+  const reverse = { ...saved, target: { ...saved.target, z: 0 } };
+  for (const actual of [outside, reverse]) {
+    const rig = fakeScene(detailed, true, actual);
+    await assert.rejects(render3dToFile({ cookies: [] }, { ...opts3d, preset: "room", rooms }, async () => rig),
+      { code: "EDITOR_INCOMPATIBLE" });
   }
 });

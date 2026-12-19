@@ -89,11 +89,7 @@ test("render_3d: мусор в preset отвергается схемой", asyn
 });
 
 test("render_3d: image и параметры, dirty как в editor_status, геометрия и save_id остаются серверными", async () => {
-  const ctx = new ServerContext();
-  ctx.session = () => ({ account: true, cookies: [] });
-  ctx.authStatus = async () => ({ logged_in: true, tariff: "pro", mode: "account", projects_limit: null, account_email_masked: null });
-  const model = JSON.parse(readFileSync(FIXTURE, "utf8")).model;
-  await ctx.open("1", "2", { anon: false, loaded: { object_id: "1", plan_id: "2", save_id: "3", model, units: "cm" } });
+  const ctx = await open3dFixture();
   const ws = ctx.workspace();
   const status = projectTools(ctx)["editor_status"]!;
   const render = planTools(ctx, async (_, options) => {
@@ -116,4 +112,43 @@ test("render_3d: image и параметры, dirty как в editor_status, г�
     assert.equal(!!params.note, dirty);
     assert.deepEqual([params.width_px, params.height_px, params.preset, params.path, params.unique_colors], [1200, 650, "iso", "test.png", 5678]);
   }
+});
+
+async function open3dFixture() {
+  const ctx = new ServerContext();
+  ctx.session = () => ({ account: true, cookies: [] });
+  ctx.authStatus = async () => ({ logged_in: true, tariff: "pro", mode: "account", projects_limit: null, account_email_masked: null });
+  const model = JSON.parse(readFileSync(FIXTURE, "utf8")).model;
+  await ctx.open("1", "2", { anon: false, loaded: { object_id: "1", plan_id: "2", save_id: "4", model, units: "cm" } });
+  return ctx;
+}
+
+test("518 №6: сохранение без изменения хеша модели не выдаёт старый кадр с dirty=false", async () => {
+  const ctx = await open3dFixture();
+  const project = ctx.workspace().project!;
+  project.dirty = true;
+  let revision;
+  const render = planTools(ctx, async (_, options) => {
+    revision = options.saveId;
+    project.saveId = "5";
+    project.dirty = false;
+    return { path: "test.png", base64: "iVBORw==", mimeType: "image/png", widthPx: 1200, heightPx: 650,
+      bytes: 4, room: null, preset: options.preset, uniqueColors: 5678 };
+  })["render_3d"]!;
+  assert.equal(errCode(await render.handler({})), "WORKSPACE_GENERATION_CHANGED");
+  assert.equal(revision, "4");
+});
+
+test("518 №3: одна ревизия и один PNG для разных ракурсов — ошибка", async () => {
+  const ctx = await open3dFixture();
+  const render = planTools(ctx, async (_, options) => ({
+    path: "test.png", base64: "iVBORw==", mimeType: "image/png", widthPx: 1200, heightPx: 650,
+    bytes: 4, room: options.roomRef ?? null, preset: options.preset, uniqueColors: 5678,
+  }))["render_3d"]!;
+  for (const room of ["R1", "R1"]) assert.equal((await render.handler({ preset: "room", room })).isError, undefined);
+  for (const args of [{ preset: "room", room: "R2" }, { preset: "iso" }, { preset: "top" }]) {
+    assert.equal(errCode(await render.handler(args)), "EDITOR_INCOMPATIBLE");
+  }
+  ctx.workspace().project!.saveId = "5";
+  assert.equal((await render.handler({ preset: "iso" })).isError, undefined);
 });

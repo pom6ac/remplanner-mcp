@@ -6,7 +6,7 @@ import { getSharedBrowser } from "./browser.ts";
 import { McpError } from "./errors.ts";
 import { ensurePrivateDir, writePrivateFile } from "./fs-safe.ts";
 import { newContextOptions } from "./editor/adapter.ts";
-import type { SessionState } from "./session.ts";
+import { effectiveCookieValue, type SessionState } from "./session.ts";
 import { edgeInwardNormal, type RoomPolygon } from "./model/rooms.ts";
 import { midpoint, pointInPolygon } from "./model/geometry.ts";
 import { parseLoadResponse, type RawLoadResponse } from "./api.ts";
@@ -17,18 +17,14 @@ import type { Model } from "./model/types.ts";
 // T23: render_3d — снимок WebGL-сцены /planner/visual/ в PNG + MCP image-контент.
 // Контракт проверен живой пробой .orca-reports/515-3d-probe.md:
 //  * проект 3D-страница берёт из cookie сессии (object_id/object_plan_id), query игнорирует;
-//  * сцена — `#paint_scene > canvas` (WebGL2), пустой холст отличим по числу цветов;
+//  * сцена — `#paint_scene > canvas` (WebGL2), проверяются контрастные границы по всему кадру;
 //  * снимок берётся page.screenshot (canvas.toDataURL пуст при preserveDrawingBuffer:false);
 //  * ракурсы: iso — select #camera_type = CamOrtho; top — localStorage savedCamera
-//    (position над целью); room — тур-режим #enter_tour_mode (+ walkerSavedCamera комнаты);
+//    (position над целью); room — MainCamera внутри помещения (приёмка 516);
 //  * 3D показывает сохранённое на сервере состояние, несохранённые правки в кадр не попадают.
 
 export type Render3dPreset = "iso" | "top" | "room";
 
-/** Минимум уникальных цветов кадра: меньше — пустой/одноцветный холст (провал, не успех). */
-// Проба 515, окно 1600×832: 2555 при отказе WebGL, минимум 11441 у трёх видов.
-// У room в центре всего 54 цвета, поэтому проверяем весь холст без панелей.
-export const RENDER_3D_MIN_COLORS = 3000;
 /** Ожидание стабилизации сцены (мс): загрузка моделей/текстур в headless занимает секунды. */
 const SCENE_TIMEOUT_MS = 45_000;
 const POLL_MS = 500;
@@ -49,6 +45,7 @@ export type SceneCamera = {
 export type Render3dOptions = {
   objectId: string;
   planId: string;
+  saveId: string;
   preset: Render3dPreset;
   /** Комната для preset=room (метка R<n> или id сайта); по умолчанию самая большая. */
   roomRef?: string;
@@ -240,16 +237,36 @@ export function decodePng(buf: Buffer): Img {
   return { w, h, px: out };
 }
 
-/** Число уникальных RGB-цветов снимка (признак непустоты кадра). */
+/** Число уникальных RGB-цветов снимка (диагностика). */
 export function uniqueColors(img: Img): number {
   const set = new Set<number>();
   for (let i = 0; i < img.px.length; i += 4) set.add((img.px[i]! << 16) | (img.px[i + 1]! << 8) | img.px[i + 2]!);
   return set.size;
 }
 
-/** Пустой/одноцветный кадр — провал, а не успех. */
-export function isBlankScene(colors: number): boolean {
-  return colors < RENDER_3D_MIN_COLORS;
+/** На PNG 516/517 без панелей минимум 14 из 64 ячеек и 1,16% пикселей
+ * с перепадом >=16. Оставляем запас для простых сцен. Шум 240–255 не
+ * достигает перепада, пятно 7,5% × 7,5% затронет максимум четыре ячейки. */
+export function isBlankScene({ w, h, px }: Img): boolean {
+  const tiles = new Uint32Array(64);
+  let edges = 0;
+  for (let y = 1; y < h; y++) {
+    for (let x = 1; x < w; x++) {
+      const i = (y * w + x) * 4;
+      for (let c = i; c < i + 3; c++) {
+        if (Math.abs(px[c]! - px[c - 4]!) < 16 && Math.abs(px[c]! - px[c - 4 * w]!) < 16) continue;
+        tiles[Math.floor(x * 8 / w) + 8 * Math.floor(y * 8 / h)]!++;
+        edges++;
+        break;
+      }
+    }
+  }
+  // Одиночная точка даёт до трёх перепадов (сама, справа, снизу).
+  return tiles.filter(count => count >= 4).length < 6 || edges < w * h * 0.001;
+}
+
+function sameFrame(a: Img, b: Img): boolean {
+  return a.w === b.w && a.h === b.h && Buffer.compare(a.px, b.px) === 0;
 }
 
 type PageRig = { context: BrowserContext; page: Page; failure?: McpError; loaded: boolean };
@@ -270,28 +287,64 @@ function mismatchError(): McpError {
 }
 
 /** Сверка ответа до передачи модели странице. В visual верхний object_id может отсутствовать. */
-export function checkVisualModel(raw: RawLoadResponse, objectId: string, planId: string): void {
+export function checkVisualModel(raw: RawLoadResponse, objectId: string, planId: string, saveId: string): void {
   const loaded = parseLoadResponse(raw);
   if (loaded.plan_id !== planId || (loaded.object_id && loaded.object_id !== objectId)) throw mismatchError();
   for (const [actual, expected] of [[loaded.model.id, objectId], [loaded.model.plan_id, planId]]) {
     if (actual && String(actual) !== "0" && String(actual) !== expected) throw mismatchError();
   }
+  if (!saveId || loaded.save_id !== saveId) {
+    throw new McpError("RENDER_OUT_OF_SYNC", "ревизия сцены 3D не совпадает с сохранённой планировкой", {
+      hint: "проверьте несохранённые правки перед повторным project_open",
+    });
+  }
   assertModelSafeForEditor(loaded.model as Model);
 }
+
+// Временная копия только для уже выбранного объекта. Не переключаем авторизацию
+// подменой object_id. DOM и ответ visual должны независимо подтвердить пару.
+function visualSession(session: SessionState, opts: Render3dOptions): SessionState {
+  if (effectiveCookieValue(session, "object_id") !== opts.objectId) return session;
+  const cookies = session.cookies.filter(c => c.name !== "object_plan_id");
+  cookies.push({ name: "object_plan_id", value: opts.planId, domain: "remplanner.ru", path: "/", expires: -1 });
+  return { ...session, cookies };
+}
+
+type DrawCamera = { ortho: boolean; matrix: number[] };
+type VisualWindow = Window & { __THREE_DEVTOOLS__?: EventTarget; __drawCamera?: DrawCamera };
 
 /** Выполняется в браузере до загрузки бандла. Все значения передаются аргументом. */
 export function initCamera({ objectId, planId, camera }: Pick<Render3dOptions, "objectId" | "planId"> & { camera: SceneCamera }): void {
   if (location.origin !== "https://remplanner.ru" || window !== window.top) return;
+  // Three.js r157 сообщает о создании WebGLRenderer через observe. Снимаем
+  // matrixWorld после реального render, независимо от localStorage и select.
+  const win = window as VisualWindow;
+  const events = win.__THREE_DEVTOOLS__ ??= new EventTarget();
+  events.addEventListener("observe", (event) => {
+    type Camera = { isOrthographicCamera?: boolean; matrixWorld: { elements: number[] } };
+    const renderer = (event as CustomEvent).detail;
+    if (!renderer?.isWebGLRenderer) return;
+    const render = renderer.render;
+    renderer.render = function (scene: { isScene?: boolean }, camera: Camera) {
+      const result = render.apply(this, arguments);
+      if (scene?.isScene && renderer.domElement === document.querySelector("#paint_scene > canvas")) {
+        win.__drawCamera = { ortho: !!camera.isOrthographicCamera, matrix: camera.matrixWorld.elements.slice() };
+      }
+      return result;
+    };
+  });
   const suffix = `_${objectId}_${planId}`;
   if (camera.saved) localStorage.setItem("RPlanner_savedCamera" + suffix, JSON.stringify(camera.saved));
   if (camera.walker) localStorage.setItem("RPlanner_walkerSavedCamera" + suffix, JSON.stringify(camera.walker));
   localStorage.setItem("RPlanner_camByMode" + suffix, JSON.stringify({ ...camera.modes, time: Date.now() }));
 }
 
-async function open3dPage(session: SessionState, opts: Render3dOptions, camera: SceneCamera): Promise<PageRig> {
+async function open3dPage(session: SessionState, opts: Render3dOptions, camera: SceneCamera,
+  onContext: (context: BrowserContext) => void): Promise<PageRig> {
   const browser = await getSharedBrowser();
   const height = Math.max(600, Math.round(opts.widthPx * 0.625));
   const context = await browser.newContext({ ...newContextOptions(), viewport: { width: opts.widthPx, height } });
+  onContext(context);
   try {
     const cookies = session.cookies.filter((c) => c.domain.replace(/^\./, "") === "remplanner.ru" &&
       (c.expires === -1 || c.expires > Date.now() / 1000));
@@ -308,7 +361,7 @@ async function open3dPage(session: SessionState, opts: Render3dOptions, camera: 
         await globalLimiter.acquire();
         const response = await route.fetch({ maxRedirects: 0, timeout: BROWSER_TIMEOUT_MS });
         if (!response.ok()) throw new McpError("SITE_ERROR", "не удалось загрузить модель 3D");
-        checkVisualModel(await response.json(), opts.objectId, opts.planId);
+        checkVisualModel(await response.json(), opts.objectId, opts.planId, opts.saveId);
         await route.fulfill({ response });
         rig.loaded = true;
       } catch (e) {
@@ -334,7 +387,6 @@ async function open3dPage(session: SessionState, opts: Render3dOptions, camera: 
     if (attrs.objectId !== opts.objectId || attrs.planId !== opts.planId) throw mismatchError();
     return rig;
   } catch (e) {
-    await context.close().catch(() => {});
     if (e instanceof playwrightErrors.TimeoutError) throw emptySceneError(0);
     if (e instanceof McpError) throw e;
     throw new McpError("SITE_ERROR", "не удалось открыть страницу 3D");
@@ -351,35 +403,50 @@ async function canvasBox(page: Page): Promise<{ x: number; y: number; width: num
   });
 }
 
-/** Ждём стабилизации сцены: два подряд одинаковых замера с непустым кадром. */
+/** У evaluate нет собственного timeout. Дедлайн общий для открытия, камеры и снимков. */
+async function within<T>(deadline: number, pending: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(emptySceneError(0)), Math.max(0, deadline - Date.now()));
+    });
+    const result = await Promise.race([pending, timeout]);
+    if (Date.now() >= deadline) throw emptySceneError(0);
+    return result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Два подряд попиксельно одинаковых кадра с видимыми границами сцены. */
 export async function waitStableScene(rig: PageRig, deadline: number) {
   const { page } = rig;
-  let previous = -1;
+  let previous: Img | undefined;
   let colors = 0;
   while (Date.now() < deadline) {
     if (rig.failure) throw rig.failure;
-    await page.waitForTimeout(POLL_MS);
+    await within(deadline, page.waitForTimeout(POLL_MS));
     if (!rig.loaded) continue;
-    const box = await canvasBox(page);
-    if (!box) continue;
-    const png = await page.screenshot({
+    const box = await within(deadline, canvasBox(page));
+    if (!box) { previous = undefined; continue; }
+    const png = await within(deadline, page.screenshot({
       clip: box, animations: "disabled", timeout: Math.max(1, deadline - Date.now()),
       // Панели и индикатор загрузки не должны давать цвета пустому WebGL-холсту.
       style: "body * { visibility: hidden !important } #paint_scene > canvas { visibility: visible !important }",
-    });
+    }));
     const img = decodePng(png);
     colors = uniqueColors(img);
     if (rig.failure) throw rig.failure;
-    if (!isBlankScene(colors) && previous === colors) {
-      const webgl = await page.evaluate(() => {
+    if (previous && sameFrame(previous, img) && !isBlankScene(img)) {
+      const webgl = await within(deadline, page.evaluate(() => {
         const canvas = document.querySelector<HTMLCanvasElement>("#paint_scene > canvas");
         const gl = canvas?.getContext("webgl2");
         return !!gl && !gl.isContextLost();
-      });
+      }));
       if (!webgl || Date.now() >= deadline) throw emptySceneError(colors);
-      return { png, width: img.w, height: img.h, colors };
+      return { png, img, width: img.w, height: img.h, colors };
     }
-    previous = colors;
+    previous = img;
   }
   throw rig.failure ?? emptySceneError(colors);
 }
@@ -394,7 +461,7 @@ function engineCrashError(): McpError {
 function emptySceneError(colors: number): McpError {
   return new McpError("RENDER_3D_EMPTY", "холст пуст или WebGL не успел отрисовать стабильную сцену", {
     hint: "проверьте WebGL2 в Chrome и наличие помещений в сохранённом проекте. Возможная причина — window_door без balconyDoor",
-    details: { unique_colors: colors, min_colors: RENDER_3D_MIN_COLORS },
+    details: { unique_colors: colors },
   });
 }
 
@@ -402,45 +469,57 @@ function sanitize(name: string): string {
   return name.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 40) || "object";
 }
 
-/**
- * Снимок 3D-сцены открытого проекта: PNG в renders/ и base64 для MCP image-контента.
- * Проект на сервере не меняется; запись visual API страницы блокируется.
- */
-export async function render3dToFile(session: SessionState, opts: Render3dOptions, openPage = open3dPage): Promise<Rendered3d> {
+/** В matrixWorld Three.js глаз в столбце 4, направление взгляда — минус ось Z. */
+function cameraMatches(actual: DrawCamera | undefined, expected: StorageCamera | null, room?: RoomPolygon): boolean {
+  const m = actual?.matrix;
+  if (!m || m.length !== 16 || !m.every(Number.isFinite)) return false;
+  if (!expected) return !!actual?.ortho && m[9]! > 0 && m[9]! < 1;
+  const { position: p, target: t } = expected;
+  if (actual?.ortho || Math.hypot(m[12]! - p.x, m[13]! - p.y, m[14]! - p.z) > 5) return false;
+  if (room && !pointInPolygon(room.polygon, { x: m[12]!, y: m[14]! })) return false;
+  const dx = p.x - t.x, dy = p.y - t.y, dz = p.z - t.z;
+  const dot = dx * m[8]! + dy * m[9]! + dz * m[10]!;
+  const lengths = Math.hypot(dx, dy, dz) * Math.hypot(m[8]!, m[9]!, m[10]!);
+  return lengths > 0 && dot / lengths >= Math.cos(Math.PI / 180); // допуск направления 1°
+}
+
+/** Снимок сохранённой 3D-сцены в PNG. Запись visual API страницы блокируется. */
+export async function render3dToFile(session: SessionState, opts: Render3dOptions, openPage = open3dPage,
+  timeoutMs = SCENE_TIMEOUT_MS): Promise<Rendered3d> {
   const { camera, room } = sceneCamera(opts.preset, opts.rooms, opts.roomRef);
-  const rig = await openPage(session, opts, camera);
-  const { context, page } = rig;
+  const deadline = Date.now() + timeoutMs;
+  let context: BrowserContext | undefined;
   try {
-    const deadline = Date.now() + SCENE_TIMEOUT_MS;
-    // Камера и тур реагируют на события только после инициализации сцены.
+    const rig = await within(deadline, openPage(visualSession(session, opts), opts, camera, (created) => {
+      // newContext мог завершиться уже после истечения общего дедлайна.
+      if (Date.now() >= deadline) {
+        void created.close().catch(() => {});
+        throw emptySceneError(0);
+      }
+      context = created;
+    }));
+    context = rig.context;
+    const { page } = rig;
     let shot = await waitStableScene(rig, deadline);
     if (opts.preset === "iso") {
-      const switched = await page.evaluate(() => {
+      const switched = await within(deadline, page.evaluate(() => {
         const sel = document.querySelector<HTMLSelectElement>("#camera_type");
         if (!sel) return false;
         sel.value = "CamOrtho";
         sel.dispatchEvent(new Event("change", { bubbles: true }));
-        return sel.value === "CamOrtho";
-      });
+        return true;
+      }));
       if (!switched) throw new McpError("EDITOR_INCOMPATIBLE", "на странице 3D недоступен переключатель камеры");
+      const initial = shot;
       shot = await waitStableScene(rig, deadline);
+      if (sameFrame(initial.img, shot.img)) throw new McpError("EDITOR_INCOMPATIBLE", "переключение камеры не изменило кадр");
     }
-    // Камера подтверждается значениями из localStorage: приложение применяет
-    // savedCamera при загрузке (top и room) и CamOrtho по select (iso).
-    const selected = await page.evaluate(({ preset, key, expected }) => {
-      if (preset === "iso") return document.querySelector<HTMLSelectElement>("#camera_type")?.value === "CamOrtho";
-      if (!expected) return false;
-      const cam = JSON.parse(localStorage.getItem("RPlanner_savedCamera_" + key) ?? "null");
-      if (!cam?.position || !cam?.target) return false;
-      const near = (a: number, b: number) => Math.abs(a - b) <= 5;
-      return cam.position.y > cam.target.y &&
-        near(cam.position.x, expected.position.x) && near(cam.position.y, expected.position.y) &&
-        near(cam.position.z, expected.position.z) && near(cam.target.x, expected.target.x) &&
-        near(cam.target.y, expected.target.y) && near(cam.target.z, expected.target.z);
-    }, { preset: opts.preset, key: `${opts.objectId}_${opts.planId}`, expected: camera.saved });
+    const actual = await within(deadline, page.evaluate(() => (window as VisualWindow).__drawCamera));
+    const selected = cameraMatches(actual, camera.saved, room ? resolveRoom(opts.rooms, room).room : undefined);
     if (rig.failure) throw rig.failure;
     if (!selected) throw new McpError("EDITOR_INCOMPATIBLE", "3D-страница не подтвердила выбранный ракурс или комнату");
     const { png, width, height, colors } = shot;
+    if (width !== opts.widthPx) throw new McpError("EDITOR_INCOMPATIBLE", "ширина холста 3D не совпадает с запрошенной шириной PNG");
     const dir = opts.dir ?? RENDERS_DIR;
     ensurePrivateDir(dir);
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -462,6 +541,6 @@ export async function render3dToFile(session: SessionState, opts: Render3dOption
     if (e instanceof McpError) throw e;
     throw new McpError("SITE_ERROR", "не удалось получить снимок 3D");
   } finally {
-    await context.close().catch(() => {});
+    if (context) await within(deadline, context.close()).catch(() => {});
   }
 }

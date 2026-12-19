@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { SCENARIO_HINT } from "./context.ts";
 import type { ServerContext } from "./context.ts";
@@ -176,6 +177,10 @@ const ZONE_TOOL_TEXTS: Record<ZoneDelimiterType, { add: string; remove: string }
 
 export function planTools(ctx: ServerContext, render3d = render3dToFile): Record<string, ToolDefLike> {
   const wsOf = () => ctx.workspace();
+  // Дополнительная защита от застывшего canvas между вызовами. Храним только
+  // отпечатки PNG текущей ревизии, без изображений и данных аккаунта.
+  let frameRevision = "";
+  const frameViews = new Map<string, string>();
 
   // Тарифный гейт PRO-инструментов (этап 328, единое правило — реестр src/server/pro.ts):
   // инструмент, помеченный is_pro в разметке редактора, на тарифе без PRO отклоняется
@@ -4196,7 +4201,9 @@ export function planTools(ctx: ServerContext, render3d = render3dToFile): Record
         const project = ws.project;
         if (!project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
         const hashBefore = modelHash(ws.model);
+        const { saveId, dirty } = project;
         const res = await render3d(ctx.session(), {
+          saveId,
           objectId: project.objectId,
           planId: project.planId,
           preset,
@@ -4209,7 +4216,20 @@ export function planTools(ctx: ServerContext, render3d = render3dToFile): Record
             details: { check: "model_hash", before: hashBefore, after: modelHash(ws.model) },
           });
         }
-        const dirty = project.dirty;
+        if (project.saveId !== saveId || project.dirty !== dirty) {
+          throw new McpError("WORKSPACE_GENERATION_CHANGED", "состояние сохранения изменилось во время снимка 3D — повторите");
+        }
+        const revision = JSON.stringify([project.objectId, project.planId, saveId]);
+        if (frameRevision !== revision) {
+          frameViews.clear();
+          frameRevision = revision;
+        }
+        const digest = createHash("sha256").update(res.base64, "base64").digest("hex");
+        const view = JSON.stringify([preset, res.room]);
+        if (frameViews.has(digest) && frameViews.get(digest) !== view) {
+          throw new McpError("EDITOR_INCOMPATIBLE", "3D-страница вернула одинаковый PNG для разных ракурсов");
+        }
+        frameViews.set(digest, view);
         return ok({
           path: res.path,
           width_px: res.widthPx,
