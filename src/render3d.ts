@@ -36,10 +36,8 @@ export type StorageWalker = { roomId: string | null; position: [number, number, 
 export type SceneCamera = {
   /** localStorage RPlanner_savedCamera_<object>_<plan> (null — не задаём). */
   saved: StorageCamera | null;
-  /** localStorage RPlanner_walkerSavedCamera_<object>_<plan> (null — не задаём). */
-  walker: StorageWalker | null;
   /** localStorage RPlanner_camByMode_<object>_<plan>. */
-  modes: { GENERAL: string; WALKER?: string };
+  modes: { GENERAL: "MainCamera" };
 };
 
 export type Render3dOptions = {
@@ -51,18 +49,14 @@ export type Render3dOptions = {
   roomRef?: string;
   widthPx: number;
   rooms: RoomPolygon[];
-  dir?: string;
 };
 
 export type Rendered3d = {
-  path: string;
-  base64: string;
-  mimeType: "image/png";
+  png: Buffer;
   widthPx: number;
   heightPx: number;
   preset: Render3dPreset;
   room: string | null;
-  bytes: number;
   uniqueColors: number;
 };
 
@@ -106,8 +100,8 @@ export function resolveRoom(rooms: RoomPolygon[], roomRef?: string): { room: Roo
     const byLabel = m ? rooms[Number(m[1]) - 1] : undefined;
     const room = byLabel ?? rooms.find((r) => r.roomId === ref);
     if (!room) {
-      throw new McpError("NOT_FOUND", `комната ${ref} не найдена (метки комнат — из model_get)`, {
-        hint: "room — метка R<n> или id сайта из model_get",
+      throw new McpError("NOT_FOUND", "комната не найдена в сохранённой планировке", {
+        hint: "укажите метку R<n> сохранённого плана или id комнаты сайта. При dirty метки model_get могут отличаться",
       });
     }
     const idx = rooms.indexOf(room) + 1;
@@ -161,16 +155,16 @@ export function sceneCamera(preset: Render3dPreset, rooms: RoomPolygon[], roomRe
   if (preset === "top") {
     const saved = topCamera(rooms);
     if (!saved) throw new McpError("GEOMETRY_CONFLICT", "в модели нет помещений — вид сверху не построить");
-    return { camera: { saved, walker: null, modes: { GENERAL: "MainCamera" } }, room: null };
+    return { camera: { saved, modes: { GENERAL: "MainCamera" } }, room: null };
   }
   if (preset === "room") {
     const { room, label } = resolveRoom(rooms, roomRef);
     // вид из комнаты — общая камера внутри помещения (проверено пробой: savedCamera
     // применяется при загрузке). Тур-режим сайта комнату не переключает (клик по карте
     // не меняет walker.roomId), поэтому внутренняя камера строится геометрией.
-    return { camera: { saved: roomInteriorCamera(room), walker: null, modes: { GENERAL: "MainCamera" } }, room: label };
+    return { camera: { saved: roomInteriorCamera(room), modes: { GENERAL: "MainCamera" } }, room: label };
   }
-  return { camera: { saved: null, walker: null, modes: { GENERAL: "MainCamera" } }, room: null };
+  return { camera: { saved: null, modes: { GENERAL: "MainCamera" } }, room: null };
 }
 
 // ---------- PNG без зависимостей: размеры, уникальные цвета ----------
@@ -310,7 +304,7 @@ function visualSession(session: SessionState, opts: Render3dOptions): SessionSta
   return { ...session, cookies };
 }
 
-type DrawCamera = { ortho: boolean; matrix: number[] };
+type DrawCamera = { ortho: boolean; matrix: number[]; version: number };
 type VisualWindow = Window & { __THREE_DEVTOOLS__?: EventTarget; __drawCamera?: DrawCamera };
 
 /** Выполняется в браузере до загрузки бандла. Все значения передаются аргументом. */
@@ -328,14 +322,19 @@ export function initCamera({ objectId, planId, camera }: Pick<Render3dOptions, "
     renderer.render = function (scene: { isScene?: boolean }, camera: Camera) {
       const result = render.apply(this, arguments);
       if (scene?.isScene && renderer.domElement === document.querySelector("#paint_scene > canvas")) {
-        win.__drawCamera = { ortho: !!camera.isOrthographicCamera, matrix: camera.matrixWorld.elements.slice() };
+        const ortho = !!camera.isOrthographicCamera;
+        const matrix = camera.matrixWorld.elements;
+        const prev = win.__drawCamera;
+        // Смена и возврат между двумя evaluate тоже разрывают пару снимков.
+        if (!prev || prev.ortho !== ortho || matrix.some((v, i) => v !== prev.matrix[i])) {
+          win.__drawCamera = { ortho, matrix: matrix.slice(), version: (prev?.version ?? 0) + 1 };
+        }
       }
       return result;
     };
   });
   const suffix = `_${objectId}_${planId}`;
   if (camera.saved) localStorage.setItem("RPlanner_savedCamera" + suffix, JSON.stringify(camera.saved));
-  if (camera.walker) localStorage.setItem("RPlanner_walkerSavedCamera" + suffix, JSON.stringify(camera.walker));
   localStorage.setItem("RPlanner_camByMode" + suffix, JSON.stringify({ ...camera.modes, time: Date.now() }));
 }
 
@@ -418,26 +417,46 @@ async function within<T>(deadline: number, pending: Promise<T>): Promise<T> {
   }
 }
 
-/** Два подряд попиксельно одинаковых кадра с видимыми границами сцены. */
-export async function waitStableScene(rig: PageRig, deadline: number) {
+/** Два одинаковых снимка одной позы. До переключения iso ждём исходную MainCamera. */
+export async function waitStableScene(rig: PageRig, deadline: number,
+  expected: StorageCamera | "initial" | null = "initial", room?: RoomPolygon) {
   const { page } = rig;
-  let previous: Img | undefined;
+  let previous: { img: Img; version: number } | undefined;
   let colors = 0;
+  let mismatch = false;
+  const cameraError = () => new McpError("EDITOR_INCOMPATIBLE", "3D-страница не подтвердила выбранный ракурс или комнату", {
+    hint: "повторите снимок и проверьте выбранный вид в 3D-редакторе",
+  });
+  const readCamera = () => within(deadline, page.evaluate(() => (window as VisualWindow).__drawCamera));
   while (Date.now() < deadline) {
     if (rig.failure) throw rig.failure;
+    if (mismatch && Date.now() + POLL_MS >= deadline) throw cameraError();
     await within(deadline, page.waitForTimeout(POLL_MS));
     if (!rig.loaded) continue;
     const box = await within(deadline, canvasBox(page));
     if (!box) { previous = undefined; continue; }
+    const before = await readCamera();
+    if (!before || !cameraMatches(before, expected, room)) {
+      previous = undefined;
+      mismatch = true;
+      continue;
+    }
     const png = await within(deadline, page.screenshot({
       clip: box, animations: "disabled", timeout: Math.max(1, deadline - Date.now()),
       // Панели и индикатор загрузки не должны давать цвета пустому WebGL-холсту.
       style: "body * { visibility: hidden !important } #paint_scene > canvas { visibility: visible !important }",
     }));
+    const after = await readCamera();
+    if (rig.failure) throw rig.failure;
+    if (!after || before.version !== after.version || !cameraMatches(after, expected, room)) {
+      previous = undefined;
+      mismatch = true;
+      continue;
+    }
+    mismatch = false;
     const img = decodePng(png);
     colors = uniqueColors(img);
-    if (rig.failure) throw rig.failure;
-    if (previous && sameFrame(previous, img) && !isBlankScene(img)) {
+    if (previous?.version === after.version && sameFrame(previous.img, img) && !isBlankScene(img)) {
       const webgl = await within(deadline, page.evaluate(() => {
         const canvas = document.querySelector<HTMLCanvasElement>("#paint_scene > canvas");
         const gl = canvas?.getContext("webgl2");
@@ -446,9 +465,9 @@ export async function waitStableScene(rig: PageRig, deadline: number) {
       if (!webgl || Date.now() >= deadline) throw emptySceneError(colors);
       return { png, img, width: img.w, height: img.h, colors };
     }
-    previous = img;
+    previous = { img, version: after.version };
   }
-  throw rig.failure ?? emptySceneError(colors);
+  throw rig.failure ?? (mismatch ? cameraError() : emptySceneError(colors));
 }
 
 function engineCrashError(): McpError {
@@ -470,12 +489,13 @@ function sanitize(name: string): string {
 }
 
 /** В matrixWorld Three.js глаз в столбце 4, направление взгляда — минус ось Z. */
-function cameraMatches(actual: DrawCamera | undefined, expected: StorageCamera | null, room?: RoomPolygon): boolean {
-  const m = actual?.matrix;
+function cameraMatches(actual: DrawCamera, expected: StorageCamera | "initial" | null, room?: RoomPolygon): boolean {
+  const m = actual.matrix;
   if (!m || m.length !== 16 || !m.every(Number.isFinite)) return false;
-  if (!expected) return !!actual?.ortho && m[9]! > 0 && m[9]! < 1;
+  if (expected === "initial") return !actual.ortho;
+  if (!expected) return actual.ortho && m[9]! > 0 && m[9]! < 1;
   const { position: p, target: t } = expected;
-  if (actual?.ortho || Math.hypot(m[12]! - p.x, m[13]! - p.y, m[14]! - p.z) > 5) return false;
+  if (actual.ortho || Math.hypot(m[12]! - p.x, m[13]! - p.y, m[14]! - p.z) > 5) return false;
   if (room && !pointInPolygon(room.polygon, { x: m[12]!, y: m[14]! })) return false;
   const dx = p.x - t.x, dy = p.y - t.y, dz = p.z - t.z;
   const dot = dx * m[8]! + dy * m[9]! + dz * m[10]!;
@@ -484,7 +504,7 @@ function cameraMatches(actual: DrawCamera | undefined, expected: StorageCamera |
 }
 
 /** Снимок сохранённой 3D-сцены в PNG. Запись visual API страницы блокируется. */
-export async function render3dToFile(session: SessionState, opts: Render3dOptions, openPage = open3dPage,
+export async function capture3d(session: SessionState, opts: Render3dOptions, openPage = open3dPage,
   timeoutMs = SCENE_TIMEOUT_MS): Promise<Rendered3d> {
   const { camera, room } = sceneCamera(opts.preset, opts.rooms, opts.roomRef);
   const deadline = Date.now() + timeoutMs;
@@ -500,7 +520,8 @@ export async function render3dToFile(session: SessionState, opts: Render3dOption
     }));
     context = rig.context;
     const { page } = rig;
-    let shot = await waitStableScene(rig, deadline);
+    const polygon = room ? resolveRoom(opts.rooms, room).room : undefined;
+    let shot = await waitStableScene(rig, deadline, camera.saved ?? "initial", polygon);
     if (opts.preset === "iso") {
       const switched = await within(deadline, page.evaluate(() => {
         const sel = document.querySelector<HTMLSelectElement>("#camera_type");
@@ -511,31 +532,13 @@ export async function render3dToFile(session: SessionState, opts: Render3dOption
       }));
       if (!switched) throw new McpError("EDITOR_INCOMPATIBLE", "на странице 3D недоступен переключатель камеры");
       const initial = shot;
-      shot = await waitStableScene(rig, deadline);
+      shot = await waitStableScene(rig, deadline, null);
       if (sameFrame(initial.img, shot.img)) throw new McpError("EDITOR_INCOMPATIBLE", "переключение камеры не изменило кадр");
     }
-    const actual = await within(deadline, page.evaluate(() => (window as VisualWindow).__drawCamera));
-    const selected = cameraMatches(actual, camera.saved, room ? resolveRoom(opts.rooms, room).room : undefined);
     if (rig.failure) throw rig.failure;
-    if (!selected) throw new McpError("EDITOR_INCOMPATIBLE", "3D-страница не подтвердила выбранный ракурс или комнату");
     const { png, width, height, colors } = shot;
     if (width !== opts.widthPx) throw new McpError("EDITOR_INCOMPATIBLE", "ширина холста 3D не совпадает с запрошенной шириной PNG");
-    const dir = opts.dir ?? RENDERS_DIR;
-    ensurePrivateDir(dir);
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const path = join(dir, `${sanitize(opts.objectId)}-3d-${opts.preset}-${stamp}.png`);
-    writePrivateFile(path, png);
-    return {
-      path,
-      base64: png.toString("base64"),
-      mimeType: "image/png",
-      widthPx: width,
-      heightPx: height,
-      preset: opts.preset,
-      room,
-      bytes: png.length,
-      uniqueColors: colors,
-    };
+    return { png, widthPx: width, heightPx: height, preset: opts.preset, room, uniqueColors: colors };
   } catch (e) {
     if (e instanceof playwrightErrors.TimeoutError) throw emptySceneError(0);
     if (e instanceof McpError) throw e;
@@ -543,4 +546,13 @@ export async function render3dToFile(session: SessionState, opts: Render3dOption
   } finally {
     if (context) await within(deadline, context.close()).catch(() => {});
   }
+}
+
+/** Только после проверки поколения рабочей копии и дублей PNG в render_3d. */
+export function publish3d(objectId: string, shot: Rendered3d): string {
+  ensurePrivateDir(RENDERS_DIR);
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const path = join(RENDERS_DIR, `${sanitize(objectId)}-3d-${shot.preset}-${stamp}.png`);
+  writePrivateFile(path, shot.png);
+  return path;
 }

@@ -19,10 +19,14 @@ import { BASE_URL, BROWSER_TIMEOUT_MS, STATE_PATH } from "../../src/config.ts";
 import { loadSession, type SessionCookie } from "../../src/session.ts";
 import { switchSessionObject } from "../../src/api.ts";
 import { chromeCandidates } from "../../src/browser.ts";
+import { maskSecrets } from "../../src/errors.ts";
 import { visualRequest } from "../../src/render3d.ts";
 
 // Старые флаги записи отклоняются до доступа к сессии.
-if (process.argv.length > 2) throw new Error("Проба работает только на чтение и не принимает аргументы");
+if (process.argv.length > 2) {
+  console.error("INVALID_ARGUMENT. Проба работает только на чтение и не принимает аргументы. Запустите без флагов.");
+  process.exit(1);
+}
 const URL_OBJECT = "7887657";
 const URL_PLAN = "1001798";
 const READ_OBJECT = "7937088"; // эталонный проект только для чтения (без записи)
@@ -126,10 +130,6 @@ function shotStats(path: string): { path: string; bytes: number; width: number; 
 }
 
 // ---------- сессия и браузер ----------
-const EXE = chromeCandidates()[0];
-if (!EXE) throw new Error("Chrome не найден: задайте REMPLANNER_BROWSER");
-const session = loadSession(STATE_PATH);
-
 function cookieArgs(cookies: SessionCookie[]) {
   return cookies
     .filter((c) => c.domain.endsWith("remplanner.ru"))
@@ -139,7 +139,7 @@ function cookieArgs(cookies: SessionCookie[]) {
 type VisualPage = {
   context: BrowserContext;
   page: Page;
-  errors: string[];
+  errors: { code: string; hint: string }[];
   blockedWrites: { n: number };
   payloads: { save_id: string | null; plan_id: number | null; bytes: number }[];
   counts: string[];
@@ -152,7 +152,7 @@ type VisualPage = {
 async function openVisual(browser: Browser, cookies: SessionCookie[]): Promise<VisualPage> {
   const context = await browser.newContext({ viewport: { width: 1600, height: 1000 }, locale: "ru-RU", serviceWorkers: "block" });
   await context.addCookies(cookieArgs(cookies));
-  const errors: string[] = [];
+  const errors: VisualPage["errors"] = [];
   const blockedWrites = { n: 0 };
   const payloads: VisualPage["payloads"] = [];
   const counts: string[] = [];
@@ -178,10 +178,13 @@ async function openVisual(browser: Browser, cookies: SessionCookie[]): Promise<V
   });
 
   const page = await context.newPage();
-  page.on("pageerror", (e) => errors.push(String(e.message).slice(0, 160)));
+  page.on("pageerror", () => {
+    if (!errors.length) errors.push({ code: "PAGE_ERROR", hint: "Проверьте загрузку сцены на /planner/visual/." });
+  });
   page.on("console", (m) => {
-    const t = m.text();
-    if (/Комнаты:|Предметы интерьера:|Общее число моделей:|RPlanner3D v/.test(t)) counts.push(t.replace(/%c/g, "").trim().slice(0, 80));
+    const t = maskSecrets(m.text()).replace(/%c/g, "");
+    const count = t.match(/(?:Комнаты:|Предметы интерьера:|Общее число моделей:|RPlanner3D v)\s*\d+(?:\.\d+)*/);
+    if (count) counts.push(count[0].slice(0, 80));
   });
   await page.goto(`${BASE_URL}/planner/visual/`, { waitUntil: "domcontentloaded", timeout: BROWSER_TIMEOUT_MS * 2 });
   return { context, page, errors, blockedWrites, payloads, counts };
@@ -232,6 +235,9 @@ function keepShot(path: string): ReturnType<typeof shotStats> {
 
 async function main(): Promise<void> {
   mkdirSync(OUT_DIR, { recursive: true });
+  const EXE = chromeCandidates()[0];
+  if (!EXE) throw new Error("Chrome не найден");
+  const session = loadSession(STATE_PATH);
   const switchedUrl = await switchSessionObject(session, URL_OBJECT);
   const urlCookies = switchedUrl.cookies;
   const browserDefault = await chromium.launch({ executablePath: EXE, headless: true });
@@ -323,7 +329,7 @@ async function main(): Promise<void> {
         try {
           const res = await fn({ strWxH: "screen", format: "png" });
           const blob = res?.blob;
-          if (!blob) return { present: true, ok: false, error: "no blob" };
+          if (!blob) return { present: true, ok: false, code: "NO_BLOB", hint: "Проверьте готовность холста 3D." };
           // сайт отдаёт JPEG даже при format:"png" — переводим в PNG для артефакта и подсчёта цветов
           const bmp = await createImageBitmap(blob);
           const canvas = new OffscreenCanvas(bmp.width, bmp.height);
@@ -335,8 +341,8 @@ async function main(): Promise<void> {
             fr.readAsDataURL(png);
           });
           return { present: true, ok: true, size: blob.size, type: blob.type, width: bmp.width, height: bmp.height, dataUrl };
-        } catch (e) {
-          return { present: true, ok: false, error: String(e).slice(0, 200) };
+        } catch {
+          return { present: true, ok: false, code: "BLOB_ERROR", hint: "Проверьте экспорт снимка в браузере." };
         }
       });
       let apiStats: Record<string, unknown> = { ...apiCall };
@@ -387,7 +393,7 @@ async function main(): Promise<void> {
           },
           center_unique_colors: st.center_unique_colors,
           unique_colors: st.unique_colors,
-          errors: [...new Set(v.errors)].slice(0, 2),
+          errors: v.errors,
         });
         await v.context.close();
         await b.close();
@@ -456,11 +462,16 @@ async function main(): Promise<void> {
 
 try {
   await main();
-} catch (e) {
-  const err = e as { name?: string; code?: string; message?: string };
-  results["error"] = { name: err.name ?? "Error", code: err.code ?? null, message: (err.message ?? "").slice(0, 300) };
-  console.error(`проба остановлена: ${err.name ?? "Error"} ${err.code ?? ""} ${(err.message ?? "").slice(0, 200)}`);
+} catch {
+  const error = { code: "PROBE_FAILED", hint: "Проверьте Chrome, сессию и доступ к /planner/visual/." };
+  results["error"] = error;
+  console.error(`${error.code}. ${error.hint}`);
   process.exitCode = 1;
 }
-writeFileSync(`${OUT_DIR}/3d-probe.json`, JSON.stringify(results, null, 1) + "\n");
-console.log(JSON.stringify({ ok: process.exitCode !== 1, json: `${OUT_DIR}/3d-probe.json` }));
+try {
+  writeFileSync(`${OUT_DIR}/3d-probe.json`, JSON.stringify(results, null, 1) + "\n");
+  console.log(JSON.stringify({ ok: process.exitCode !== 1, json: `${OUT_DIR}/3d-probe.json` }));
+} catch {
+  console.error("REPORT_WRITE_FAILED. Проверьте права на каталог .orca-reports.");
+  process.exitCode = 1;
+}

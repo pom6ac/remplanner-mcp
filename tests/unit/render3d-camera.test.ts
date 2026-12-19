@@ -2,12 +2,14 @@
 // PNG-декодер для подсчёта уникальных цветов. Живой Chrome не нужен.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { stripTypeScriptTypes } from "node:module";
+import { maskSecrets } from "../../src/errors.ts";
 import { runInNewContext } from "node:vm";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import type { BrowserContext, Page } from "playwright-core";
-import { deflateSync } from "node:zlib";
+import { deflateSync, inflateSync } from "node:zlib";
 import {
   type StorageCamera,
   decodePng,
@@ -15,7 +17,7 @@ import {
   initCamera,
   checkVisualModel,
   visualRequest,
-  render3dToFile,
+  capture3d,
   waitStableScene,
   resolveRoom,
   roomWalkerCamera,
@@ -24,6 +26,9 @@ import {
   topCamera,
   uniqueColors,
 } from "../../src/render3d.ts";
+import { RENDERS_DIR } from "../../src/config.ts";
+import { ServerContext } from "../../src/server/context.ts";
+import { planTools } from "../../src/server/tools-plan.ts";
 import { pointInPolygon } from "../../src/model/geometry.ts";
 import type { RoomPolygon } from "../../src/model/rooms.ts";
 
@@ -96,7 +101,7 @@ test("render_3d: камера не попадает за пределы Г-об�
 test("render_3d: состояние камеры пресета — какие ключи localStorage пишутся", () => {
   const iso = sceneCamera("iso", ROOMS);
   assert.equal(iso.camera.saved, null);
-  assert.equal(iso.camera.walker, null);
+  assert.ok(!("walker" in iso.camera));
   assert.deepEqual(iso.camera.modes, { GENERAL: "MainCamera" });
 
   const top = sceneCamera("top", ROOMS);
@@ -106,7 +111,7 @@ test("render_3d: состояние камеры пресета — какие �
   const room = sceneCamera("room", ROOMS, "R2");
   assert.equal(room.room, "R2");
   // вид из комнаты — общая камера внутри помещения (savedCamera), тур-режим не используется
-  assert.equal(room.camera.walker, null);
+  assert.ok(!("walker" in room.camera));
   assert.ok(room.camera.saved !== null);
   const [rx, ry, rz] = [room.camera.saved!.position.x, room.camera.saved!.position.y, room.camera.saved!.position.z];
   assert.ok(rx > 400 && rx < 700 && rz > 0 && rz < 300, `камера внутри комнаты R2: ${rx},${ry},${rz}`);
@@ -223,7 +228,8 @@ test("render_3d: чужая планировка в ответе или моде
 
 // Отдельный JS-контекст. Сигнал камеры возникает только после вызова render
 // заглушки Three.js r157. Пустой обработчик change не двигает камеру.
-function fakeScene(png: Buffer, gl: boolean, saved: StorageCamera | null = topCamera(ROOMS), ignoreCamera = false) {
+type Draw = { matrix: number[]; ortho: boolean };
+function fakeScene(png: Buffer | ((camera: Draw) => Buffer), gl: boolean, saved: StorageCamera | null = topCamera(ROOMS), ignoreCamera = false) {
   let closed = false, switched = false;
   const select = { value: "MainCamera", dispatchEvent: () => { switched = !ignoreCamera; } };
   const canvas = {
@@ -232,7 +238,7 @@ function fakeScene(png: Buffer, gl: boolean, saved: StorageCamera | null = topCa
   };
   const document = { querySelector: (selector: string) =>
     selector === "#camera_type" ? select : selector === "#paint_scene > canvas" ? canvas : null };
-  const window = { __THREE_DEVTOOLS__: new EventTarget() };
+  const window = { __THREE_DEVTOOLS__: new EventTarget(), __drawCamera: undefined as Draw | undefined };
   Object.assign(window, { top: window });
   const storage = new Map<string, string>();
   runInNewContext(`(${initCamera.toString()})(args)`, {
@@ -243,22 +249,23 @@ function fakeScene(png: Buffer, gl: boolean, saved: StorageCamera | null = topCa
   const renderer = { isWebGLRenderer: true, domElement: canvas, render(_scene: object, _camera: object) {} };
   window.__THREE_DEVTOOLS__.dispatchEvent(new CustomEvent("observe", { detail: renderer }));
   const base = pattern((x, y) => [y, x % 256, (x * 19) % 256]);
+  const initial = !ignoreCamera && saved ? saved : { position: { x: 10, y: 20, z: 10 }, target: { x: 0, y: 0, z: 0 } };
+  function draw(cam = initial, ortho = switched) {
+    const { position: p, target: t } = cam;
+    const back = [p.x - t.x, p.y - t.y, p.z - t.z];
+    const elements = [...Array(8).fill(0), ...back.map(v => v / Math.hypot(...back)), 0, p.x, p.y, p.z, 1];
+    renderer.render({ isScene: true }, { isOrthographicCamera: ortho, matrixWorld: { elements } });
+  }
   const page = {
-    waitForTimeout: async () => {},
-    screenshot: async () => {
-      const cam = !ignoreCamera && saved ? saved : { position: { x: 10, y: 20, z: 10 }, target: { x: 0, y: 0, z: 0 } };
-      const { position: p, target: t } = cam;
-      const back = [p.x - t.x, p.y - t.y, p.z - t.z];
-      const elements = [...Array(8).fill(0), ...back.map(v => v / Math.hypot(...back)), 0, p.x, p.y, p.z, 1];
-      renderer.render({ isScene: true }, { isOrthographicCamera: switched, matrixWorld: { elements } });
-      return !saved && !switched && !ignoreCamera ? base : png;
-    },
+    waitForTimeout: async () => draw(),
+    screenshot: async () => typeof png === "function" ? png(window.__drawCamera!)
+      : !saved && !switched && !ignoreCamera ? base : png,
     evaluate: async (fn: Function, args: unknown) => runInNewContext(`(${fn.toString()})(args)`, {
       args, Event, window, document, localStorage: { getItem: storage.get.bind(storage) },
     }),
   } as unknown as Page;
   const context = { close: async () => { closed = true; } } as unknown as BrowserContext;
-  return { page, context, loaded: true, closed: () => closed };
+  return { page, context, draw, loaded: true, closed: () => closed };
 }
 
 test("render_3d: таймаут, белый PNG и потеря WebGL исключают успешный снимок", async () => {
@@ -270,23 +277,59 @@ test("render_3d: таймаут, белый PNG и потеря WebGL исклю
   await assert.rejects(waitStableScene(fakeScene(rich, false), Date.now() + 1000), failed);
 });
 
-test("render_3d: сохраняется проверенный PNG, контекст закрывается и при ошибке", async () => {
-  const png = detailed;
-  for (const [preset, gl] of [["iso", true], ["top", true], ["room", true], ["top", false]] as const) {
-    const opts = { preset, objectId: "1", planId: "2", saveId: "1", widthPx: 320, rooms: ROOMS, roomRef: preset === "room" ? "R2" : undefined };
-    const rig = fakeScene(png, gl, sceneCamera(preset, ROOMS, opts.roomRef).camera.saved);
-    const result = render3dToFile({ cookies: [] }, opts, async () => rig);
-    if (gl) {
-      const shot = await result;
-      assert.equal(shot.preset, preset);
-      assert.equal(shot.room, opts.roomRef ?? null);
-      assert.deepEqual(readFileSync(shot.path), png);
-      assert.equal(shot.base64, png.toString("base64"));
-      assert.deepEqual([shot.widthPx, shot.heightPx, shot.bytes], [320, 64, png.length]);
-      if (process.platform !== "win32") assert.equal(statSync(shot.path).mode & 0o777, 0o600);
-    } else await assert.rejects(result, { code: "RENDER_3D_EMPTY" });
-    assert.ok(rig.closed());
+async function sceneFixture() {
+  const ctx = new ServerContext();
+  ctx.session = () => ({ account: true, cookies: [] });
+  ctx.authStatus = async () => ({ logged_in: true, tariff: "pro", mode: "account", projects_limit: null, account_email_masked: null });
+  const model = JSON.parse(readFileSync(new URL("../fixtures/editor-corridor-3rooms.json", import.meta.url), "utf8")).model;
+  async function open(object_id: string, plan_id: string, save_id: string) {
+    await ctx.open(object_id, plan_id, { anon: false, loaded: { object_id, plan_id, save_id, model, units: "cm" } });
   }
+  await open("1", "3", "4");
+  return { ctx, open };
+}
+
+test("520 №3: матрица отрисованной камеры определяет PNG в image и файле, контекст закрывается", async () => {
+  const { ctx } = await sceneFixture();
+  const frames = {
+    iso: pattern((x, y) => [y, 0, x % 2 * 255]),
+    top: detailed,
+    R1: pattern((x, y) => [y % 2 * 255, x % 256, 0]),
+    R2: pattern((x, y) => [0, x % 2 * 255, y]),
+  };
+  assert.equal(new Set(Object.values(frames).map(png => png.toString("base64"))).size, 4);
+  // Выбор только по сигналу Three.js, независимо от запрошенных preset и room.
+  function frame({ ortho, matrix: m }: Draw) {
+    if (ortho) return frames.iso;
+    if (m[13]! > 1700) return frames.top;
+    if (m[13] === 160) return m[12]! < 300 ? frames.R1 : frames.R2;
+    return base;
+  }
+  const base = pattern((x, y) => [y, x % 256, (x * 19) % 256]);
+  let gl = true, closed = () => false;
+  const render = planTools(ctx, (session, opts) => capture3d(session, opts, async (_, __, camera) => {
+    const rig = fakeScene(frame, gl, camera.saved);
+    closed = rig.closed;
+    return rig;
+  }, 2000))["render_3d"]!;
+  for (const [preset, room, key] of [
+    ["iso", undefined, "iso"], ["top", undefined, "top"], ["room", undefined, "R1"], ["room", "_dvxjh", "R2"],
+  ] as const) {
+    const res = await render.handler({ preset, room, width_px: 320 });
+    assert.ok(closed());
+    assert.equal(res.isError, undefined);
+    const meta = JSON.parse((res.content[1] as { text: string }).text);
+    assert.deepEqual([meta.preset, meta.room], [preset, preset === "room" ? key : null]);
+    const png = frames[key];
+    assert.deepEqual(res.content[0], { type: "image", data: png.toString("base64"), mimeType: "image/png" });
+    assert.deepEqual(readFileSync(meta.path), png);
+    assert.deepEqual([meta.width_px, meta.height_px, meta.bytes], [320, 64, png.length]);
+    if (process.platform !== "win32") assert.equal(statSync(meta.path).mode & 0o777, 0o600);
+  }
+  gl = false;
+  const failure = await render.handler({ preset: "top", width_px: 320 });
+  assert.equal(JSON.parse((failure.content[0] as { text: string }).text).code, "RENDER_3D_EMPTY");
+  assert.ok(closed());
 });
 
 test("518 №1: поставляемая проба исключает запись и блокирует запросы вне visualRequest", () => {
@@ -317,7 +360,7 @@ test("518 №2: два плана одного объекта использую
   const initial = structuredClone(session);
   const seen: string[][] = [];
   for (const planId of ["2", "3", "3"]) {
-    await render3dToFile(session, { ...opts3d, planId }, async (copy) => {
+    await capture3d(session, { ...opts3d, planId }, async (copy) => {
       seen.push(copy.cookies.map(c => c.value));
       return fakeScene(detailed, true);
     });
@@ -329,7 +372,7 @@ test("518 №2: два плана одного объекта использую
 test("518 №3: игнорирование savedCamera и change при неизменном PNG исключает успех", async () => {
   for (const preset of ["iso", "top", "room"] as const) {
     const rig = fakeScene(detailed, true, sceneCamera(preset, ROOMS).camera.saved, true);
-    await assert.rejects(render3dToFile({ cookies: [] }, { ...opts3d, preset }, async () => rig),
+    await assert.rejects(capture3d({ cookies: [] }, { ...opts3d, preset }, async () => rig, 250),
       { code: "EDITOR_INCOMPATIBLE" });
     assert.ok(rig.closed());
   }
@@ -365,10 +408,10 @@ test("518 №5: зависший evaluate ограничен дедлайном 
   const guard = new Promise((_, reject) => setTimeout(() => reject(new Error("таймер не сработал")), 1000).unref());
   const error = { code: "RENDER_3D_EMPTY", hint: /WebGL2/ };
   await assert.rejects(Promise.race([waitStableScene(rig, Date.now() + 30), guard]), error);
-  await assert.rejects(Promise.race([render3dToFile({ cookies: [] }, opts3d, async () => rig, 30), guard]), error);
+  await assert.rejects(Promise.race([capture3d({ cookies: [] }, opts3d, async () => rig, 30), guard]), error);
   assert.ok(rig.closed());
   const opening = fakeScene(detailed, true);
-  await assert.rejects(Promise.race([render3dToFile({ cookies: [] }, opts3d, async (_, __, ___, onContext) => {
+  await assert.rejects(Promise.race([capture3d({ cookies: [] }, opts3d, async (_, __, ___, onContext) => {
     onContext(opening.context);
     return new Promise<never>(() => {});
   }, 30), guard]), error);
@@ -383,7 +426,7 @@ test("518 №6: другая или отсутствующая ревизия vi
 });
 
 test("518 №8: PNG уже запрошенной ширины не выдаётся", async () => {
-  await assert.rejects(render3dToFile({ cookies: [] }, { ...opts3d, widthPx: 600 }, async () => fakeScene(detailed, true)),
+  await assert.rejects(capture3d({ cookies: [] }, { ...opts3d, widthPx: 600 }, async () => fakeScene(detailed, true)),
     { code: "EDITOR_INCOMPATIBLE", message: /ширин/ });
 });
 
@@ -394,7 +437,138 @@ test("518 №3: за стеной даже в пределах допуска 5 
   const reverse = { ...saved, target: { ...saved.target, z: 0 } };
   for (const actual of [outside, reverse]) {
     const rig = fakeScene(detailed, true, actual);
-    await assert.rejects(render3dToFile({ cookies: [] }, { ...opts3d, preset: "room", rooms }, async () => rig),
+    await assert.rejects(capture3d({ cookies: [] }, { ...opts3d, preset: "room", rooms }, async () => rig, 250),
       { code: "EDITOR_INCOMPATIBLE" });
   }
+});
+
+test("520 N1: после второго кадра сверху камера переходит в R2, выдаётся только PNG комнаты", async () => {
+  const room = sceneCamera("room", ROOMS, "R2").camera.saved!;
+  const top = topCamera(ROOMS)!;
+  const interior = pattern((x, y) => [0, x % 2 * 255, y]);
+  const rig = fakeScene(detailed, true);
+  let tick = 0, valid = 0;
+  rig.page.waitForTimeout = async () => rig.draw(++tick <= 2 ? top : room);
+  rig.page.screenshot = async () => {
+    if (tick === 2) rig.draw(room);
+    if (tick <= 2) return detailed;
+    valid++;
+    return interior;
+  };
+  const shot = await capture3d({ cookies: [] }, { ...opts3d, preset: "room", roomRef: "R2" }, async () => rig, 2000);
+  assert.equal(shot.room, "R2");
+  assert.ok(shot.png.equals(interior));
+  assert.equal(valid, 2);
+});
+
+test("520 N1: переход туда и обратно во время второго снимка сбрасывает пару", async () => {
+  const rig = fakeScene(detailed, true);
+  let frames = 0;
+  rig.page.screenshot = async () => {
+    if (++frames === 2) {
+      rig.draw(sceneCamera("room", ROOMS).camera.saved!);
+      rig.draw();
+    }
+    return detailed;
+  };
+  await capture3d({ cookies: [] }, opts3d, async () => rig, 2000);
+  assert.equal(frames, 4);
+});
+
+test("520 N1: исходная пара iso требует MainCamera, целевая — CamOrtho", async () => {
+  const rig = fakeScene(detailed, true, null);
+  const poll = rig.page.waitForTimeout;
+  let tick = 0;
+  rig.page.waitForTimeout = async ms => {
+    if (++tick <= 2) rig.draw(undefined, true);
+    else await poll(ms);
+  };
+  await capture3d({ cookies: [] }, { ...opts3d, preset: "iso" }, async () => rig, 2000);
+  assert.equal(tick, 6);
+});
+
+test("520 №3: возврат к плану и ревизии сохраняет запрет на дубль PNG", async () => {
+  const { ctx, open } = await sceneFixture();
+  const render = planTools(ctx, (session, opts) => capture3d(session, opts,
+    async (_, __, camera) => fakeScene(detailed, true, camera.saved), 2000))["render_3d"]!;
+  async function error() {
+    const res = await render.handler(room);
+    assert.equal(res.isError, true);
+    assert.equal(JSON.parse((res.content[0] as { text: string }).text).code, "EDITOR_INCOMPATIBLE");
+  }
+  assert.equal((await render.handler({ preset: "top", width_px: 320 })).isError, undefined);
+  const room = { preset: "room", room: "R1", width_px: 320 };
+  await error();
+  for (const [object, plan, save] of [["1", "2", "4"], ["2", "3", "4"], ["1", "3", "5"]] as const) {
+    await open(object, plan, save);
+    assert.equal((await render.handler(room)).isError, undefined);
+    await open("1", "3", "4");
+    await error();
+  }
+});
+
+test("520 N2: отказ из-за дубля или смены поколения не публикует PNG", async () => {
+  const { ctx } = await sceneFixture();
+  let change = false;
+  const render = planTools(ctx, async (session, opts) => {
+    const shot = await capture3d(session, opts, async (_, __, camera) => fakeScene(detailed, true, camera.saved), 2000);
+    if (change) ctx.workspace().project!.saveId = "5";
+    return shot;
+  })["render_3d"]!;
+  const first = await render.handler({ preset: "top", width_px: 320 });
+  assert.equal(first.isError, undefined);
+  const files = readdirSync(RENDERS_DIR);
+  for (const code of ["EDITOR_INCOMPATIBLE", "WORKSPACE_GENERATION_CHANGED"]) {
+    const res = await render.handler({ preset: "room", width_px: 320 });
+    assert.equal(res.isError, true);
+    assert.equal(JSON.parse((res.content[0] as { text: string }).text).code, code);
+    change = true;
+  }
+  assert.deepEqual(readdirSync(RENDERS_DIR), files);
+});
+
+test("520 №9: pageerror, console, ошибка Blob и остановка пробы не раскрывают исходные тексты", async () => {
+  const script = readFileSync(new URL("../../scripts/probes/3d-visual.ts", import.meta.url), "utf8");
+  // В VM нет доступа к файлам, сети, Chrome и сессии. Выполняем настоящие обработчики пробы.
+  const source = stripTypeScriptTypes(script).replace(/^export /gm, "").replace(/^import .*$/gm, "")
+    .replace(/const \{ fetchPlannerPage \} = await import\(.*?\);/, "")
+    .replace("await main();", "waitScene = async () => ({ marks: [] }); await main();");
+  const marker = "probe-marker";
+  const failure = new Error("raw-stack https://example.org/visual/?authkey=" + marker);
+  const stderr: string[] = [], stdout: string[] = [];
+  let report = "", opened = 0;
+  const page = {
+    on(event: string, handler: Function) {
+      if (event === "pageerror") handler(failure);
+      if (event === "console") handler({ text: () => "Комнаты: 3 " + failure.message });
+    },
+    goto() {}, waitForTimeout() {}, screenshot: () => detailed,
+    evaluate(fn: Function) {
+      if (fn.toString().includes("visualGetRenderAsBlob")) return fn();
+      if (fn.toString().includes("toDataURL")) return "data:image/png;base64," + detailed.toString("base64");
+      return {};
+    },
+  };
+  const browser = {
+    newContext() {
+      if (++opened === 8) throw failure; // после четырёх вариантов Chrome
+      return { addCookies() {}, route() {}, newPage: () => page, close() {} };
+    },
+    close: async () => {},
+  };
+  await runInNewContext(`(async () => { ${source} })()`, {
+    Buffer, inflateSync, maskSecrets,
+    process: { argv: ["node", "probe"] }, console: { error: (m: string) => stderr.push(m), log: (m: string) => stdout.push(m) },
+    chromeCandidates: () => ["fake"], loadSession: () => ({}), STATE_PATH: "", BASE_URL: "", BROWSER_TIMEOUT_MS: 1,
+    chromium: { launch: () => browser }, switchSessionObject: () => ({ cookies: [] }), fetchPlannerPage: () => "",
+    window: { visualGetRenderAsBlob: () => { throw failure; } },
+    mkdirSync() {}, readFileSync: () => detailed,
+    writeFileSync(path: string, body: string) { if (path.endsWith(".json")) report = body; },
+  });
+  const result = JSON.parse(report);
+  assert.equal(opened, 8);
+  assert.equal(result.capture.visual_get_render_as_blob.ok, false);
+  assert.ok(result.flags[0].errors.length && result.element.console_counts.length && stderr.length && stdout.length);
+  assert.ok([report, ...stdout, ...stderr].every(line => !line.includes(marker) && !line.includes("raw-stack")));
+  assert.ok(result.error.code && result.error.hint);
 });

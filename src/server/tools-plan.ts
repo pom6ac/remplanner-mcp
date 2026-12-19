@@ -67,7 +67,7 @@ import { addItem, updateItem, deleteItem, socketGroupAngleDeg } from "../model/i
 import { compactModel, wallLengthMm } from "../model/compact.ts";
 import { validateModel } from "../model/validate.ts";
 import { renderPlanToFile } from "../render.ts";
-import { render3dToFile, type Render3dPreset } from "../render3d.ts";
+import { capture3d, publish3d, type Render3dPreset } from "../render3d.ts";
 import { modelHash } from "../model/canonical.ts";
 import type { Model, ItemProps } from "../model/types.ts";
 // DTO-слой (аудит 65 C4): zod-примитивы, ссылки/метки model_get и преобразования
@@ -175,11 +175,10 @@ const ZONE_TOOL_TEXTS: Record<ZoneDelimiterType, { add: string; remove: string }
   },
 };
 
-export function planTools(ctx: ServerContext, render3d = render3dToFile): Record<string, ToolDefLike> {
+export function planTools(ctx: ServerContext, render3d = capture3d): Record<string, ToolDefLike> {
   const wsOf = () => ctx.workspace();
   // Дополнительная защита от застывшего canvas между вызовами. Храним только
-  // отпечатки PNG текущей ревизии, без изображений и данных аккаунта.
-  let frameRevision = "";
+  // отпечатки PNG по ревизиям до завершения сессии MCP, в том числе при возврате к плану.
   const frameViews = new Map<string, string>();
 
   // Тарифный гейт PRO-инструментов (этап 328, единое правило — реестр src/server/pro.ts):
@@ -4219,30 +4218,38 @@ export function planTools(ctx: ServerContext, render3d = render3dToFile): Record
         if (project.saveId !== saveId || project.dirty !== dirty) {
           throw new McpError("WORKSPACE_GENERATION_CHANGED", "состояние сохранения изменилось во время снимка 3D — повторите");
         }
-        const revision = JSON.stringify([project.objectId, project.planId, saveId]);
-        if (frameRevision !== revision) {
-          frameViews.clear();
-          frameRevision = revision;
-        }
-        const digest = createHash("sha256").update(res.base64, "base64").digest("hex");
+        const digest = createHash("sha256").update(res.png).digest("hex");
+        const frame = JSON.stringify([project.objectId, project.planId, saveId, digest]);
         const view = JSON.stringify([preset, res.room]);
-        if (frameViews.has(digest) && frameViews.get(digest) !== view) {
+        if (frameViews.has(frame) && frameViews.get(frame) !== view) {
           throw new McpError("EDITOR_INCOMPATIBLE", "3D-страница вернула одинаковый PNG для разных ракурсов");
         }
-        frameViews.set(digest, view);
+        const path = publish3d(project.objectId, res);
+        frameViews.set(frame, view);
         return ok({
-          path: res.path,
+          path,
           width_px: res.widthPx,
           height_px: res.heightPx,
           preset: res.preset,
           room: res.room,
-          bytes: res.bytes,
+          bytes: res.png.length,
           unique_colors: res.uniqueColors,
           dirty,
           ...(dirty
             ? { note: "В кадре только сохранённая версия. Несохранённые правки можно проверить через render_plan." }
             : {}),
-        }, [{ type: "image", data: res.base64, mimeType: "image/png" }]);
+        }, [{ type: "image", data: res.png.toString("base64"), mimeType: "image/png" }]);
+      }).catch((e: unknown) => {
+        if (e instanceof McpError && e.code !== "INTERNAL" && e.code !== "SITE_ERROR") {
+          if (e.hint) throw e;
+          throw new McpError(e.code, e.message, {
+            hint: "проверьте параметры снимка и сохранённый план, затем повторите",
+            details: e.details,
+          });
+        }
+        throw new McpError(e instanceof McpError ? e.code : "INTERNAL", "не удалось получить снимок 3D", {
+          hint: "проверьте доступность сайта, Chrome с WebGL2 и права на каталог renders",
+        });
       }),
       { readOnlyHint: true, openWorldHint: true },
     ),

@@ -3,6 +3,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { McpError } from "../../src/errors.ts";
+import { sceneCamera, resolveRoom } from "../../src/render3d.ts";
 import { planTools } from "../../src/server/tools-plan.ts";
 import { projectTools } from "../../src/server/tools-projects.ts";
 import { join } from "node:path";
@@ -12,7 +14,7 @@ import { buildServer } from "../../src/server.ts";
 import { ServerContext } from "../../src/server/context.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
-const FIXTURE = join(ROOT, "tests/fixtures/anon-rect-4000x3000.json");
+const FIXTURE = join(ROOT, "tests/fixtures/editor-corridor-3rooms.json");
 
 type ToolCallResult = { isError?: boolean; content?: { type: string; text?: string }[] };
 
@@ -93,11 +95,20 @@ test("render_3d: image и параметры, dirty как в editor_status, г�
   const ws = ctx.workspace();
   const status = projectTools(ctx)["editor_status"]!;
   const render = planTools(ctx, async (_, options) => {
-    assert.equal(options.rooms.length, 1);
+    assert.equal(options.saveId, "4");
+    const top = sceneCamera("top", options.rooms).camera.saved!;
+    assert.ok(Math.abs(top.position.x - 300) < 0.001 && Math.abs(top.position.y - 1744) < 0.001);
+    assert.equal(top.position.z, -90);
+    assert.equal(resolveRoom(options.rooms).label, "R1");
+    assert.equal(resolveRoom(options.rooms, "R2").room.roomId, "_dvxjh");
+    const camera = sceneCamera("room", options.rooms, "_dvxjh");
+    assert.equal(camera.room, "R2");
+    assert.deepEqual(camera.camera.saved!.position, { x: 355, y: 160, z: -220 });
+    assert.deepEqual(camera.camera.saved!.target, { x: 445, y: 120, z: -80 });
     assert.equal(options.widthPx, 1200);
     assert.equal(options.preset, "iso");
-    return { path: "test.png", base64: "iVBORw==", mimeType: "image/png", widthPx: 1200, heightPx: 650,
-      bytes: 4, room: null, preset: options.preset, uniqueColors: 5678 };
+    return { png: Buffer.from("iVBORw==", "base64"), widthPx: 1200, heightPx: 650,
+      room: null, preset: options.preset, uniqueColors: 5678 };
   })["render_3d"]!;
   for (const dirty of [false, true]) {
     if (dirty) ws.apply("изменить рабочую копию", (copy) => { copy.rooms2 = {}; });
@@ -110,7 +121,8 @@ test("render_3d: image и параметры, dirty как в editor_status, г�
     assert.equal(params.dirty, JSON.parse((before.content[0] as { text: string }).text).dirty);
     assert.equal(params.dirty, dirty);
     assert.equal(!!params.note, dirty);
-    assert.deepEqual([params.width_px, params.height_px, params.preset, params.path, params.unique_colors], [1200, 650, "iso", "test.png", 5678]);
+    assert.deepEqual([params.width_px, params.height_px, params.preset, params.bytes, params.unique_colors], [1200, 650, "iso", 4, 5678]);
+    assert.equal(readFileSync(params.path).toString("base64"), "iVBORw==");
   }
 });
 
@@ -132,8 +144,8 @@ test("518 №6: сохранение без изменения хеша моде
     revision = options.saveId;
     project.saveId = "5";
     project.dirty = false;
-    return { path: "test.png", base64: "iVBORw==", mimeType: "image/png", widthPx: 1200, heightPx: 650,
-      bytes: 4, room: null, preset: options.preset, uniqueColors: 5678 };
+    return { png: Buffer.from("iVBORw==", "base64"), widthPx: 1200, heightPx: 650,
+      room: null, preset: options.preset, uniqueColors: 5678 };
   })["render_3d"]!;
   assert.equal(errCode(await render.handler({})), "WORKSPACE_GENERATION_CHANGED");
   assert.equal(revision, "4");
@@ -142,8 +154,8 @@ test("518 №6: сохранение без изменения хеша моде
 test("518 №3: одна ревизия и один PNG для разных ракурсов — ошибка", async () => {
   const ctx = await open3dFixture();
   const render = planTools(ctx, async (_, options) => ({
-    path: "test.png", base64: "iVBORw==", mimeType: "image/png", widthPx: 1200, heightPx: 650,
-    bytes: 4, room: options.roomRef ?? null, preset: options.preset, uniqueColors: 5678,
+    png: Buffer.from("iVBORw==", "base64"), widthPx: 1200, heightPx: 650,
+    room: options.roomRef ?? null, preset: options.preset, uniqueColors: 5678,
   }))["render_3d"]!;
   for (const room of ["R1", "R1"]) assert.equal((await render.handler({ preset: "room", room })).isError, undefined);
   for (const args of [{ preset: "room", room: "R2" }, { preset: "iso" }, { preset: "top" }]) {
@@ -151,4 +163,24 @@ test("518 №3: одна ревизия и один PNG для разных ра
   }
   ctx.workspace().project!.saveId = "5";
   assert.equal((await render.handler({ preset: "iso" })).isError, undefined);
+});
+
+test("520 №7: README описывает MainCamera и метки сохранённого плана при dirty", () => {
+  const section = readFileSync(join(ROOT, "README.md"), "utf8").split("## Снимок 3D (PRO)")[1]!.split("## ")[0]!;
+  assert.doesNotMatch(section, /режиме\s+тура/);
+  assert.match(section, /MainCamera/);
+  assert.match(section, /dirty[^.]+метки[^.]+model_get/);
+  assert.match(section, /только для .*preset.*room/);
+});
+
+test("520 №9: внутренняя ошибка 3D не отдаёт клиенту исключение и детали, есть подсказка", async () => {
+  const ctx = await open3dFixture();
+  const marker = "raw-internal-marker";
+  for (const e of [new McpError("INTERNAL", marker, { details: { body: marker } }), new Error(marker)]) {
+    const render = planTools(ctx, async () => { throw e; })["render_3d"]!;
+    const result = await render.handler({});
+    assert.equal(errCode(result), "INTERNAL");
+    assert.ok(!JSON.stringify(result).includes(marker));
+    assert.ok(JSON.parse((result.content[0] as { text: string }).text).hint);
+  }
 });
