@@ -4212,7 +4212,13 @@ export function planTools(ctx: ServerContext, render3d = capture3d): Record<stri
           rooms: ws.savedRooms(),
         });
         // visual мог загрузить прежнюю ревизию до параллельной записи на сервер.
-        const fresh = await ctx.loadPlanModel(session, objectId, planId);
+        const fresh = await ctx.loadPlanModel(session, objectId, planId).catch((e: unknown) => {
+          // После HTTP 200 таймаут чтения тела приходит напрямую из Response.text().
+          if (e instanceof Error && e.name === "TimeoutError") {
+            throw new McpError("TIMEOUT", "таймаут проверки ревизии снимка 3D");
+          }
+          throw e;
+        });
         if (project !== ws.project || project.objectId !== objectId || project.planId !== planId || modelHash(ws.model) !== hashBefore) {
           throw new McpError("WORKSPACE_GENERATION_CHANGED", "рабочая модель изменилась во время снимка 3D — повторите", {
             details: { check: "model_hash", before: hashBefore, after: modelHash(ws.model) },

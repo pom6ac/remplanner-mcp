@@ -232,9 +232,17 @@ type Draw = { matrix: number[]; ortho: boolean };
 function fakeScene(png: Buffer | ((camera: Draw) => Buffer), gl: boolean, saved: StorageCamera | null = topCamera(ROOMS), ignoreCamera = false) {
   let closed = false, switched = false;
   const select = { value: "MainCamera", dispatchEvent: () => { switched = !ignoreCamera; } };
-  const canvas = {
+  const webgl = {
+    VIEWPORT: 1, SCISSOR_TEST: 2, SCISSOR_BOX: 3,
+    viewport: [0, 0, 320, 64], scissor: [0, 0, 320, 64], scissorTest: false,
+    getParameter: (key: number): number[] => key === webgl.VIEWPORT ? webgl.viewport : webgl.scissor,
+    isEnabled: (key: number): boolean => key === webgl.SCISSOR_TEST && webgl.scissorTest,
+    isContextLost: () => false,
+  };
+  let canvas = {
+    width: 320, height: 64,
     getBoundingClientRect: () => ({ x: 0, y: 0, width: 320, height: 64 }),
-    getContext: () => gl ? { isContextLost: () => false } : null,
+    getContext: () => gl ? webgl : null,
   };
   const document = { querySelector: (selector: string) =>
     selector === "#camera_type" ? select : selector === "#paint_scene > canvas" ? canvas : null };
@@ -247,7 +255,10 @@ function fakeScene(png: Buffer | ((camera: Draw) => Buffer), gl: boolean, saved:
     args: { objectId: "1", planId: "2", camera: { saved, modes: { GENERAL: "MainCamera" } } },
   });
   let target: object | null = null;
-  const renderer = { getRenderTarget: () => target, isWebGLRenderer: true, domElement: canvas, render(_scene: object, _camera: object) {} };
+  const renderer = {
+    getContext: () => webgl, getRenderTarget: () => target, isWebGLRenderer: true, domElement: canvas,
+    render(_scene: object, _camera: object) {},
+  };
   window.__THREE_DEVTOOLS__.dispatchEvent(new CustomEvent("observe", { detail: renderer }));
   const base = pattern((x, y) => [y, x % 256, (x * 19) % 256]);
   const initial = !ignoreCamera && saved ? saved : { position: { x: 10, y: 20, z: 10 }, target: { x: 0, y: 0, z: 0 } };
@@ -268,7 +279,8 @@ function fakeScene(png: Buffer | ((camera: Draw) => Buffer), gl: boolean, saved:
     }),
   } as unknown as Page;
   const context = { close: async () => { closed = true; } } as unknown as BrowserContext;
-  return { page, context, draw, loaded: true, closed: () => closed };
+  function replaceCanvas() { renderer.domElement = canvas = { ...canvas }; }
+  return { page, context, draw, webgl, replaceCanvas, loaded: true, closed: () => closed };
 }
 
 test("render_3d: таймаут, белый PNG и потеря WebGL исключают успешный снимок", async () => {
@@ -382,8 +394,8 @@ test("518 №3: игнорирование savedCamera и change при неиз
   }
 });
 
-test("518 №4: содержательная серая сетка, шум 240–255, локальное пятно и инверсия той же палитры", async () => {
-  const grid = pattern((x, y) => Array(3).fill(x % 16 && y % 8 ? 240 : (x + y) % 32));
+test("518 №4: серые поверхности, шум 240–255, локальное пятно и инверсия той же палитры", async () => {
+  const surfaces = pattern((x, y) => Array(3).fill(y >= 32 ? 255 : 7 * (Math.floor(x / 40) + 8 * Math.floor(y / 8))));
   const noise = pattern((x, y) => [240 + x % 16, 240 + y % 16, 240 + (x >> 4) % 16]);
   // 7,5% × 7,5% в углу PNG 1600×832 из опыта ревьюера.
   const spot = { w: 1600, h: 832, px: new Uint8Array(1600 * 832 * 4).fill(255) };
@@ -393,7 +405,7 @@ test("518 №4: содержательная серая сетка, шум 240�
   assert.ok(uniqueColors(spot) > 3000);
   assert.ok(isBlankScene(spot));
   const inverse = pattern((x, y) => [255 - x % 256, 255 - y, 255 - (x * 17) % 256]);
-  const shot = await waitStableScene(fakeScene(grid, true), Date.now() + 2000);
+  const shot = await waitStableScene(fakeScene(surfaces, true), Date.now() + 2000);
   assert.equal(shot.colors, 33);
   assert.equal(uniqueColors(decodePng(noise)), 4096);
   await assert.rejects(waitStableScene(fakeScene(noise, true), Date.now() + 60), { code: "RENDER_3D_EMPTY" });
@@ -680,3 +692,75 @@ test("522 №8: одиночная линия и полоса на стыке я
     assert.ok(isBlankScene(decodePng(pattern((x, y) => Array(3).fill(line(x, y) ? 0 : 255)))));
   }
 });
+
+const roomOpts = { ...opts3d, preset: "room" as const, roomRef: "R2" };
+const roomPose = sceneCamera("room", ROOMS, "R2").camera.saved!;
+
+for (const [name, line] of [
+  ["рамка", (x: number, y: number) => !x || !y || x === 319 || y === 63],
+  ["перекрестие", (x: number, y: number) => x === 160 || y === 32],
+  ["диагональ", (x: number, y: number) => Math.floor(x / 5) === y],
+  ["сетка", (x: number, y: number) => x % 8 < 2 || y % 8 < 2],
+] as const) {
+  test(`525 №1: ${name} на пустом холсте не подтверждает сцену R2`, async () => {
+    const png = pattern((x, y) => Array(3).fill(line(x, y) ? 0 : 255));
+    const rig = fakeScene(png, true, roomPose);
+    await assert.rejects(capture3d({ cookies: [] }, roomOpts, async () => rig, 100),
+      { code: "RENDER_3D_EMPTY", hint: /WebGL2/ });
+    assert.ok(rig.closed());
+    assert.ok(isBlankScene(decodePng(png)));
+  });
+}
+
+test("525 №1: серая сетка с 33 оттенками сама по себе пуста", () => {
+  const grid = pattern((x, y) => Array(3).fill(x % 16 && y % 8 ? 240 : (x + y) % 32));
+  assert.ok(isBlankScene(decodePng(grid)));
+});
+
+test("525 №1: простая комната с однотонной стеной и полом проходит даже при двух цветах", async () => {
+  const png = pattern((x, y) => Array(3).fill(x > 40 && x < 280 && y > 8 && y < 54 ? 190 : 255));
+  const shot = await capture3d({ cookies: [] }, roomOpts, async () => fakeScene(png, true, roomPose), 2000);
+  assert.equal(shot.uniqueColors, 2);
+});
+
+for (const stage of ["до опроса", "внутри screenshot", "между снимками с повторной отрисовкой"] as const) {
+  test(`525 №2: замена canvas ${stage} сбрасывает подтверждение R2`, async () => {
+    const rig = fakeScene(detailed, true, roomPose);
+    rig.draw();
+    let frames = 0;
+    rig.page.waitForTimeout = async () => {
+      if (stage === "до опроса") rig.replaceCanvas();
+      if (stage === "между снимками с повторной отрисовкой" && frames === 1) {
+        rig.replaceCanvas();
+        rig.draw();
+      }
+    };
+    rig.page.screenshot = async () => {
+      if (++frames === 2 && stage === "внутри screenshot") rig.replaceCanvas();
+      return detailed;
+    };
+    if (stage === "между снимками с повторной отрисовкой") {
+      await capture3d({ cookies: [] }, roomOpts, async () => rig, 2000);
+      assert.equal(frames, 3);
+    } else {
+      await assert.rejects(capture3d({ cookies: [] }, roomOpts, async () => rig, 250), { code: "EDITOR_INCOMPATIBLE" });
+    }
+  });
+}
+
+for (const region of ["viewport", "scissor"] as const) {
+  test(`525 №2: вставка R2 с частичным ${region} поверх top не подтверждает кадр`, async () => {
+    const rig = fakeScene(detailed, true);
+    rig.draw();
+    rig.webgl[region] = [0, 0, 48, 20];
+    rig.webgl.scissorTest = region === "scissor";
+    rig.draw(roomPose);
+    rig.webgl[region] = [0, 0, 320, 64];
+    rig.page.waitForTimeout = async () => {};
+    for (const opts of [roomOpts, opts3d]) {
+      await assert.rejects(capture3d({ cookies: [] }, opts, async () => rig, 250), { code: "EDITOR_INCOMPATIBLE" });
+    }
+    rig.draw(roomPose);
+    assert.equal((await capture3d({ cookies: [] }, roomOpts, async () => rig, 2000)).room, "R2");
+  });
+}

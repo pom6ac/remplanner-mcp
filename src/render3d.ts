@@ -238,10 +238,35 @@ export function uniqueColors(img: Img): number {
   return set.size;
 }
 
+// Исключаем рамку и подавляем тонкие штрихи медианой по строкам,
+// затем по столбцам. Так и на пересечениях сетки штрихи толщиной
+// до 3 px из 7 не меняют цвет фона. Нужен контраст самих поверхностей.
+function hasSurfaceContrast({ w, h, px }: Img): boolean {
+  const row = new Uint8Array(7), column = new Uint8Array(7);
+  const min = [255, 255, 255], max = [0, 0, 0];
+  for (let y = 4; y + 7 <= h - 4; y += 7) {
+    for (let x = 4; x + 7 <= w - 4; x += 7) {
+      for (let c = 0; c < 3; c++) {
+        for (let j = 0; j < 7; j++) {
+          const start = ((y + j) * w + x) * 4 + c;
+          for (let i = 0; i < 7; i++) row[i] = px[start + 4 * i]!;
+          column[j] = row.sort()[3]!;
+        }
+        const median = column.sort()[3]!;
+        min[c] = Math.min(min[c]!, median);
+        max[c] = Math.max(max[c]!, median);
+        if (max[c]! - min[c]! >= 16) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** На PNG 516/517 без панелей минимум 14 из 64 ячеек и 1,16% пикселей
  * с перепадом >=16. Оставляем запас для простых сцен. Шум 240–255 не
  * достигает перепада, пятно 7,5% × 7,5% затронет максимум четыре ячейки. */
-export function isBlankScene({ w, h, px }: Img): boolean {
+export function isBlankScene(img: Img): boolean {
+  const { w, h, px } = img;
   const tiles = new Uint32Array(64);
   let edges = 0;
   for (let y = 1; y < h; y++) {
@@ -265,7 +290,7 @@ export function isBlankScene({ w, h, px }: Img): boolean {
     rows.add(Math.floor(i / 8));
     columns.add(i % 8);
   });
-  return active < 6 || rows.size < 3 || columns.size < 3 || edges < w * h * 0.001;
+  return active < 6 || rows.size < 3 || columns.size < 3 || edges < w * h * 0.001 || !hasSurfaceContrast(img);
 }
 
 function sameFrame(a: Img, b: Img): boolean {
@@ -314,7 +339,10 @@ function visualSession(session: SessionState, opts: Render3dOptions): SessionSta
 }
 
 type DrawCamera = { ortho: boolean; matrix: number[]; version: number };
-type VisualWindow = Window & { __THREE_DEVTOOLS__?: EventTarget; __drawCamera?: DrawCamera };
+type VisualWindow = Window & {
+  __THREE_DEVTOOLS__?: EventTarget;
+  __drawCamera?: DrawCamera & { canvas: HTMLCanvasElement; width: number; height: number };
+};
 
 /** Выполняется в браузере до загрузки бандла. Все значения передаются аргументом. */
 export function initCamera({ objectId, planId, camera }: Pick<Render3dOptions, "objectId" | "planId"> & { camera: SceneCamera }): void {
@@ -322,6 +350,10 @@ export function initCamera({ objectId, planId, camera }: Pick<Render3dOptions, "
   // Three.js r157 сообщает о создании WebGLRenderer через observe. Снимаем
   // matrixWorld после реального render, независимо от localStorage и select.
   const win = window as VisualWindow;
+  const fullScreen = (gl: WebGLRenderingContext, canvas: HTMLCanvasElement) => {
+    const full = (rect: Int32Array | null) => rect?.[0] === 0 && rect[1] === 0 && rect[2] === canvas.width && rect[3] === canvas.height;
+    return full(gl.getParameter(gl.VIEWPORT)) && (!gl.isEnabled(gl.SCISSOR_TEST) || full(gl.getParameter(gl.SCISSOR_BOX)));
+  };
   const events = win.__THREE_DEVTOOLS__ ??= new EventTarget();
   events.addEventListener("observe", (event) => {
     type Camera = { isOrthographicCamera?: boolean; matrixWorld: { elements: number[] } };
@@ -330,21 +362,21 @@ export function initCamera({ objectId, planId, camera }: Pick<Render3dOptions, "
     const render = renderer.render;
     renderer.render = function (scene: { isScene?: boolean }, camera: Camera) {
       // Один renderer обслуживает и холст, и промежуточные WebGLRenderTarget.
-      const screen = renderer.getRenderTarget?.() === null;
+      const canvas = renderer.domElement;
+      const screen = renderer.getRenderTarget?.() === null && canvas === document.querySelector("#paint_scene > canvas");
+      const complete = screen && scene?.isScene === true && fullScreen(renderer.getContext(), canvas);
       const result = render.apply(this, arguments);
-      if (screen && renderer.domElement === document.querySelector("#paint_scene > canvas")) {
-        // Финальный проход без камеры сцены (например, полноэкранный quad)
-        // не подтверждает позу предыдущего прохода.
-        if (!scene?.isScene || renderer.getRenderTarget() !== null) {
-          win.__drawCamera = { ortho: false, matrix: [], version: (win.__drawCamera?.version ?? 0) + 1 };
-          return result;
-        }
-        const ortho = !!camera.isOrthographicCamera;
-        const matrix = camera.matrixWorld.elements;
+      if (screen) {
+        const { width, height } = canvas;
         const prev = win.__drawCamera;
-        // Смена и возврат между двумя evaluate тоже разрывают пару снимков.
-        if (!prev || prev.ortho !== ortho || matrix.some((v, i) => v !== prev.matrix[i])) {
-          win.__drawCamera = { ortho, matrix: matrix.slice(), version: (prev?.version ?? 0) + 1 };
+        // Вставка и финальный quad не подтверждают ни свою камеру, ни прежний полный кадр.
+        const valid = complete && renderer.getRenderTarget() === null && fullScreen(renderer.getContext(), canvas);
+        const ortho = valid && !!camera.isOrthographicCamera;
+        const matrix: number[] = valid ? camera.matrixWorld.elements : [];
+        // Смена холста или позы и возврат между двумя evaluate тоже разрывают пару.
+        if (!prev || prev.canvas !== canvas || prev.width !== width || prev.height !== height ||
+          !valid || prev.ortho !== ortho || matrix.some((v, i) => v !== prev.matrix[i])) {
+          win.__drawCamera = { canvas, width, height, ortho, matrix: matrix.slice(), version: (prev?.version ?? 0) + 1 };
         }
       }
       return result;
@@ -410,13 +442,18 @@ async function open3dPage(session: SessionState, opts: Render3dOptions, camera: 
   }
 }
 
-async function canvasBox(page: Page): Promise<{ x: number; y: number; width: number; height: number } | null> {
+async function canvasBox(page: Page) {
   return page.evaluate(() => {
-    const c = document.querySelector("#paint_scene > canvas") as HTMLCanvasElement | null;
+    const c = document.querySelector<HTMLCanvasElement>("#paint_scene > canvas");
     if (!c) return null;
     const r = c.getBoundingClientRect();
     if (r.width < 10 || r.height < 10) return null;
-    return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) };
+    const box = { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) };
+    const draw = (window as VisualWindow).__drawCamera;
+    const camera = draw && draw.canvas === c && draw.width === c.width && draw.height === c.height
+      ? { ortho: draw.ortho, matrix: draw.matrix, version: draw.version } : null;
+    const gl = camera && c.getContext("webgl2");
+    return { box, camera, webgl: !!gl && !gl.isContextLost() };
   });
 }
 
@@ -445,15 +482,14 @@ export async function waitStableScene(rig: PageRig, deadline: number,
   const cameraError = () => new McpError("EDITOR_INCOMPATIBLE", "3D-страница не подтвердила выбранный ракурс или комнату", {
     hint: "повторите снимок и проверьте выбранный вид в 3D-редакторе",
   });
-  const readCamera = () => within(deadline, page.evaluate(() => (window as VisualWindow).__drawCamera));
   while (Date.now() < deadline) {
     if (rig.failure) throw rig.failure;
     if (mismatch && Date.now() + POLL_MS >= deadline) throw cameraError();
     await within(deadline, page.waitForTimeout(POLL_MS));
     if (!rig.loaded) continue;
-    const box = await within(deadline, canvasBox(page));
-    if (!box) { previous = undefined; continue; }
-    const before = await readCamera();
+    const snapshot = await within(deadline, canvasBox(page));
+    if (!snapshot) { previous = undefined; continue; }
+    const { box, camera: before } = snapshot;
     if (!before || !cameraMatches(before, expected, room)) {
       previous = undefined;
       mismatch = true;
@@ -464,9 +500,10 @@ export async function waitStableScene(rig: PageRig, deadline: number,
       // Панели и индикатор загрузки не должны давать цвета пустому WebGL-холсту.
       style: "body * { visibility: hidden !important } #paint_scene > canvas { visibility: visible !important }",
     }));
-    const after = await readCamera();
+    const after = await within(deadline, canvasBox(page));
     if (rig.failure) throw rig.failure;
-    if (!after || before.version !== after.version || !cameraMatches(after, expected, room)) {
+    if (!after?.camera || before.version !== after.camera.version || !cameraMatches(after.camera, expected, room) ||
+      box.x !== after.box.x || box.y !== after.box.y || box.width !== after.box.width || box.height !== after.box.height) {
       previous = undefined;
       mismatch = true;
       continue;
@@ -474,16 +511,11 @@ export async function waitStableScene(rig: PageRig, deadline: number,
     mismatch = false;
     const img = decodePng(png);
     colors = uniqueColors(img);
-    if (previous?.version === after.version && sameFrame(previous.img, img) && !isBlankScene(img)) {
-      const webgl = await within(deadline, page.evaluate(() => {
-        const canvas = document.querySelector<HTMLCanvasElement>("#paint_scene > canvas");
-        const gl = canvas?.getContext("webgl2");
-        return !!gl && !gl.isContextLost();
-      }));
-      if (!webgl || Date.now() >= deadline) throw emptySceneError(colors);
+    if (previous?.version === after.camera.version && sameFrame(previous.img, img) && !isBlankScene(img)) {
+      if (!after.webgl || Date.now() >= deadline) throw emptySceneError(colors);
       return { png, img, width: img.w, height: img.h, colors };
     }
-    previous = { img, version: after.version };
+    previous = { img, version: after.camera.version };
   }
   throw rig.failure ?? (mismatch ? cameraError() : emptySceneError(colors));
 }
