@@ -98,6 +98,8 @@ export const PRO_TOOL_GROUPS: readonly ProToolGroup[] = [
   // Этап 495: стяжка — apply-инструменты листа «Стяжка» (cap_*; снятие floor_cap_remove
   // не гейтится — ластик). Частичный гейт по ключу — PRO_PARTIAL_TOOLS.floor_cap_set.
   { tools: ["floor_cap_set"], editorKeys: ["cap_wet", "cap_halfwet", "cap_dry", "cap_finish (бандл: план floor_cap)"], label: "стяжка (лист «Стяжка»)" },
+  // Этап 516: 3D-визуализация — отдельная PRO-страница /planner/visual/ (проба 515)
+  { tools: ["render_3d"], editorKeys: ["visual (режим 3D, /planner/visual/ — PRO-страница сайта)"], label: "3D-визуализация" },
 ] as const;
 
 /**

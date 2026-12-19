@@ -66,6 +66,8 @@ import { addItem, updateItem, deleteItem, socketGroupAngleDeg } from "../model/i
 import { compactModel, wallLengthMm } from "../model/compact.ts";
 import { validateModel } from "../model/validate.ts";
 import { renderPlanToFile } from "../render.ts";
+import { render3dToFile, type Render3dPreset } from "../render3d.ts";
+import { modelHash } from "../model/canonical.ts";
 import type { Model, ItemProps } from "../model/types.ts";
 // DTO-слой (аудит 65 C4): zod-примитивы, ссылки/метки model_get и преобразования
 // editor↔public вынесены в src/dto; tools-*.ts — регистрация + workspace + DTO.
@@ -172,7 +174,7 @@ const ZONE_TOOL_TEXTS: Record<ZoneDelimiterType, { add: string; remove: string }
   },
 };
 
-export function planTools(ctx: ServerContext): Record<string, ToolDefLike> {
+export function planTools(ctx: ServerContext, render3d = render3dToFile): Record<string, ToolDefLike> {
   const wsOf = () => ctx.workspace();
 
   // Тарифный гейт PRO-инструментов (этап 328, единое правило — реестр src/server/pro.ts):
@@ -4165,6 +4167,64 @@ export function planTools(ctx: ServerContext): Record<string, ToolDefLike> {
         return ok({ path: res.path, width_px: res.widthPx, sheet: res.sheet, bytes: res.bytes, revision: res.revision },
           [{ type: "image", data: res.base64, mimeType: "image/png" }]);
       },
+    ),
+
+    render_3d: tool(
+      "Снять 3D-вид открытого проекта (PRO). Возвращает PNG блоком image, путь в ~/.remplanner-mcp/renders/, " +
+        "ракурс, комнату, размеры, число байтов и уникальных цветов. В кадре только сохранённая на сервере версия. " +
+        "При dirty=true есть несохранённые правки. Инструмент не сохраняет проект. " +
+        "Пустой холст или таймаут WebGL дают RENDER_3D_EMPTY.",
+      {
+        preset: z.enum(["iso", "top", "room"]).optional().describe("iso — изометрия по умолчанию, top — сверху, room — из комнаты"),
+        room: z.string().trim().min(1).max(MAX_NAME_CHARS).optional().describe("для preset=room — метка R<n> сохранённого плана или id сайта. По умолчанию самая большая комната"),
+        width_px: z.number().int().min(320).max(MAX_RENDER_WIDTH_PX).optional().describe("ширина PNG в пикселях, по умолчанию 1600"),
+      },
+      async (a) => ctx.withOpenLock(async () => {
+        const ws = wsOf();
+        const preset = ((a["preset"] as string | undefined) ?? "iso") as Render3dPreset;
+        const roomRef = a["room"] as string | undefined;
+        if (roomRef !== undefined && preset !== "room") {
+          throw new McpError("INVALID_ARGUMENT", "room задаётся только для preset=room");
+        }
+        // тарифный гейт ДО браузера: 3D — PRO-страница сайта
+        await proGate("render_3d");
+        if (ctx.mode === "offline") {
+          throw new McpError("AUTH_REQUIRED", "3D-визуализация требует сайта и браузера — офлайн-режим её не поддерживает", {
+            hint: "уберите REMPLANNER_OFFLINE_FIXTURE и откройте проект PRO-аккаунта",
+          });
+        }
+        const project = ws.project;
+        if (!project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
+        const hashBefore = modelHash(ws.model);
+        const res = await render3d(ctx.session(), {
+          objectId: project.objectId,
+          planId: project.planId,
+          preset,
+          roomRef,
+          widthPx: (a["width_px"] as number | undefined) ?? 1600,
+          rooms: ws.savedRooms(),
+        });
+        if (project !== ws.project || modelHash(ws.model) !== hashBefore) {
+          throw new McpError("WORKSPACE_GENERATION_CHANGED", "рабочая модель изменилась во время снимка 3D — повторите", {
+            details: { check: "model_hash", before: hashBefore, after: modelHash(ws.model) },
+          });
+        }
+        const dirty = project.dirty;
+        return ok({
+          path: res.path,
+          width_px: res.widthPx,
+          height_px: res.heightPx,
+          preset: res.preset,
+          room: res.room,
+          bytes: res.bytes,
+          unique_colors: res.uniqueColors,
+          dirty,
+          ...(dirty
+            ? { note: "В кадре только сохранённая версия. Несохранённые правки можно проверить через render_plan." }
+            : {}),
+        }, [{ type: "image", data: res.base64, mimeType: "image/png" }]);
+      }),
+      { readOnlyHint: true, openWorldHint: true },
     ),
   };
 }

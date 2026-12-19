@@ -1,0 +1,119 @@
+// T23: render_3d на уровне MCP-инструмента без Chrome: регистрация, тарифный гейт,
+// офлайн-режим и схема аргументов. Живой снимок проверяется живой приёмкой.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { planTools } from "../../src/server/tools-plan.ts";
+import { projectTools } from "../../src/server/tools-projects.ts";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { buildServer } from "../../src/server.ts";
+import { ServerContext } from "../../src/server/context.ts";
+
+const ROOT = join(import.meta.dirname, "..", "..");
+const FIXTURE = join(ROOT, "tests/fixtures/anon-rect-4000x3000.json");
+
+type ToolCallResult = { isError?: boolean; content?: { type: string; text?: string }[] };
+
+async function start(tariff: "free" | "pro"): Promise<Client> {
+  const ctx = new ServerContext({ offlineFixture: FIXTURE, offlineTariff: tariff, offlineAnon: false });
+  const server = buildServer(ctx);
+  const client = new Client({ name: "render3d", version: "0.0.0" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(b), client.connect(a)]);
+  return client;
+}
+
+function errCode(result: unknown): string {
+  assert.equal((result as ToolCallResult).isError, true, "ожидалась ошибка");
+  const parsed = JSON.parse((result as ToolCallResult).content?.[0]?.text ?? "{}") as { code?: string };
+  return parsed.code ?? "";
+}
+
+test("render_3d: инструмент зарегистрирован, схема принимает пресеты", async () => {
+  const client = await start("pro");
+  try {
+    const { tools } = await client.listTools();
+    const tool = tools.find((t) => t.name === "render_3d");
+    assert.ok(tool, "render_3d не зарегистрирован");
+    assert.match(tool!.description ?? "", /PRO/);
+    assert.match(tool!.description ?? "", /RENDER_3D_EMPTY/);
+    const schema = tool!.inputSchema as { properties?: Record<string, unknown> };
+    assert.ok(schema.properties?.["preset"], "нет параметра preset");
+    assert.ok(schema.properties?.["room"], "нет параметра room");
+    assert.ok(schema.properties?.["width_px"], "нет параметра width_px");
+  } finally {
+    await client.close();
+  }
+});
+
+test("render_3d: бесплатный тариф — NOT_AVAILABLE_ON_TARIFF до браузера", async () => {
+  const client = await start("free");
+  try {
+    const res = await client.callTool({ name: "render_3d", arguments: { preset: "iso" } });
+    assert.equal(errCode(res), "NOT_AVAILABLE_ON_TARIFF");
+  } finally {
+    await client.close();
+  }
+});
+
+test("render_3d: PRO в офлайн-режиме — AUTH_REQUIRED (нет сайта/браузера), не белый PNG", async () => {
+  const client = await start("pro");
+  try {
+    const res = await client.callTool({ name: "render_3d", arguments: { preset: "top" } });
+    assert.equal(errCode(res), "AUTH_REQUIRED");
+  } finally {
+    await client.close();
+  }
+});
+
+test("render_3d: room только с preset=room — INVALID_ARGUMENT", async () => {
+  const client = await start("pro");
+  try {
+    const res = await client.callTool({ name: "render_3d", arguments: { preset: "iso", room: "R1" } });
+    assert.equal(errCode(res), "INVALID_ARGUMENT");
+  } finally {
+    await client.close();
+  }
+});
+
+test("render_3d: мусор в preset отвергается схемой", async () => {
+  const client = await start("pro");
+  try {
+    const res = await client.callTool({ name: "render_3d", arguments: { preset: "bird" } });
+    assert.equal((res as ToolCallResult).isError, true);
+  } finally {
+    await client.close();
+  }
+});
+
+test("render_3d: image и параметры, dirty как в editor_status, геометрия и save_id остаются серверными", async () => {
+  const ctx = new ServerContext();
+  ctx.session = () => ({ account: true, cookies: [] });
+  ctx.authStatus = async () => ({ logged_in: true, tariff: "pro", mode: "account", projects_limit: null, account_email_masked: null });
+  const model = JSON.parse(readFileSync(FIXTURE, "utf8")).model;
+  await ctx.open("1", "2", { anon: false, loaded: { object_id: "1", plan_id: "2", save_id: "3", model, units: "cm" } });
+  const ws = ctx.workspace();
+  const status = projectTools(ctx)["editor_status"]!;
+  const render = planTools(ctx, async (_, options) => {
+    assert.equal(options.rooms.length, 1);
+    assert.equal(options.widthPx, 1200);
+    assert.equal(options.preset, "iso");
+    return { path: "test.png", base64: "iVBORw==", mimeType: "image/png", widthPx: 1200, heightPx: 650,
+      bytes: 4, room: null, preset: options.preset, uniqueColors: 5678 };
+  })["render_3d"]!;
+  for (const dirty of [false, true]) {
+    if (dirty) ws.apply("изменить рабочую копию", (copy) => { copy.rooms2 = {}; });
+    const before = await status.handler({});
+    const res = await render.handler({ width_px: 1200 });
+    assert.deepEqual(await status.handler({}), before);
+    assert.equal(res.isError, undefined);
+    assert.deepEqual(res.content[0], { type: "image", data: "iVBORw==", mimeType: "image/png" });
+    const params = JSON.parse((res.content[1] as { text: string }).text);
+    assert.equal(params.dirty, JSON.parse((before.content[0] as { text: string }).text).dirty);
+    assert.equal(params.dirty, dirty);
+    assert.equal(!!params.note, dirty);
+    assert.deepEqual([params.width_px, params.height_px, params.preset, params.path, params.unique_colors], [1200, 650, "iso", "test.png", 5678]);
+  }
+});

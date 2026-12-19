@@ -467,6 +467,11 @@ export class Workspace {
       }));
   }
 
+  /** Геометрия камеры 3D берётся из базы последнего открытия/сохранения, даже при dirty. */
+  savedRooms(): RoomPolygon[] {
+    return this.roomSaveBase ? roomPolygons({ rooms2: this.roomSaveBase.rooms } as Model) : this.rooms();
+  }
+
   private pushSnapshot(label: string): void {
     this.snapshots.splice(this.historyIndex + 1);
     this.snapshots.push({ json: JSON.stringify(this.model), label, at: Date.now() });

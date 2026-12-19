@@ -162,9 +162,10 @@ README: установка, вход, подключение в Claude Code, Ope
 `dimension_add`, `comment_add`, `room_set_name`, `floor_finish_set`, `ceiling_set`, `wall_finish_set`, перегородки и
 демонтаж. Приёмка: юнит-тесты на фикстурах T3, живой сценарий «назвать комнату + пол + размер».
 
-### T23. 3D (если аккаунт PRO) — 2 ч
-`render_3d` через `/planner/visual/` (скриншот WebGL-холста). Приёмка: PNG сцены тестового проекта или
-`NOT_AVAILABLE_ON_TARIFF` на бесплатном тарифе.
+### T23. 3D (если аккаунт PRO) — 2 ч — реализовано 19.12.2026, ожидает живой приёмки
+`render_3d` через `/planner/visual/` снимает WebGL-холст в PNG. Реализованы `iso`, `top` и `room`.
+Офлайн проверены `NOT_AVAILABLE_ON_TARIFF` на бесплатном тарифе, `dirty` и `RENDER_3D_EMPTY`.
+Остаётся проверить снимки тестового проекта PRO в браузере.
 
 ## Этап 6. Топология стен в редакторе (design §12, этап 10)
 

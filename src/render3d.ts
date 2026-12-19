@@ -1,0 +1,467 @@
+import { join } from "node:path";
+import { inflateSync } from "node:zlib";
+import { errors as playwrightErrors, type BrowserContext, type Page } from "playwright-core";
+import { BASE_URL, BROWSER_TIMEOUT_MS, RENDERS_DIR } from "./config.ts";
+import { getSharedBrowser } from "./browser.ts";
+import { McpError } from "./errors.ts";
+import { ensurePrivateDir, writePrivateFile } from "./fs-safe.ts";
+import { newContextOptions } from "./editor/adapter.ts";
+import type { SessionState } from "./session.ts";
+import { edgeInwardNormal, type RoomPolygon } from "./model/rooms.ts";
+import { midpoint, pointInPolygon } from "./model/geometry.ts";
+import { parseLoadResponse, type RawLoadResponse } from "./api.ts";
+import { globalLimiter } from "./http.ts";
+import { assertModelSafeForEditor } from "./model/strings.ts";
+import type { Model } from "./model/types.ts";
+
+// T23: render_3d — снимок WebGL-сцены /planner/visual/ в PNG + MCP image-контент.
+// Контракт проверен живой пробой .orca-reports/515-3d-probe.md:
+//  * проект 3D-страница берёт из cookie сессии (object_id/object_plan_id), query игнорирует;
+//  * сцена — `#paint_scene > canvas` (WebGL2), пустой холст отличим по числу цветов;
+//  * снимок берётся page.screenshot (canvas.toDataURL пуст при preserveDrawingBuffer:false);
+//  * ракурсы: iso — select #camera_type = CamOrtho; top — localStorage savedCamera
+//    (position над целью); room — тур-режим #enter_tour_mode (+ walkerSavedCamera комнаты);
+//  * 3D показывает сохранённое на сервере состояние, несохранённые правки в кадр не попадают.
+
+export type Render3dPreset = "iso" | "top" | "room";
+
+/** Минимум уникальных цветов кадра: меньше — пустой/одноцветный холст (провал, не успех). */
+// Проба 515, окно 1600×832: 2555 при отказе WebGL, минимум 11441 у трёх видов.
+// У room в центре всего 54 цвета, поэтому проверяем весь холст без панелей.
+export const RENDER_3D_MIN_COLORS = 3000;
+/** Ожидание стабилизации сцены (мс): загрузка моделей/текстур в headless занимает секунды. */
+const SCENE_TIMEOUT_MS = 45_000;
+const POLL_MS = 500;
+
+export type CameraPoint = { x: number; y: number; z: number };
+export type StorageCamera = { position: CameraPoint; target: CameraPoint; time: number };
+export type StorageWalker = { roomId: string | null; position: [number, number, number]; target: [number, number, number]; time: number };
+
+export type SceneCamera = {
+  /** localStorage RPlanner_savedCamera_<object>_<plan> (null — не задаём). */
+  saved: StorageCamera | null;
+  /** localStorage RPlanner_walkerSavedCamera_<object>_<plan> (null — не задаём). */
+  walker: StorageWalker | null;
+  /** localStorage RPlanner_camByMode_<object>_<plan>. */
+  modes: { GENERAL: string; WALKER?: string };
+};
+
+export type Render3dOptions = {
+  objectId: string;
+  planId: string;
+  preset: Render3dPreset;
+  /** Комната для preset=room (метка R<n> или id сайта); по умолчанию самая большая. */
+  roomRef?: string;
+  widthPx: number;
+  rooms: RoomPolygon[];
+  dir?: string;
+};
+
+export type Rendered3d = {
+  path: string;
+  base64: string;
+  mimeType: "image/png";
+  widthPx: number;
+  heightPx: number;
+  preset: Render3dPreset;
+  room: string | null;
+  bytes: number;
+  uniqueColors: number;
+};
+
+/** Область комнат в см: центр и габариты (для камеры «сверху»). */
+export function roomsBounds(rooms: RoomPolygon[]): { cx: number; cy: number; minX: number; minY: number; maxX: number; maxY: number } | null {
+  if (rooms.length === 0) return null;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const room of rooms) {
+    for (const p of room.polygon) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+  }
+  return { cx: (minX + maxX) / 2, cy: (minY + maxY) / 2, minX, minY, maxX, maxY };
+}
+
+/** Камера «сверху»: точка над центром комнат, цель — пол под ней (см; ось Y вверх). */
+export function topCamera(rooms: RoomPolygon[]): StorageCamera | null {
+  const b = roomsBounds(rooms);
+  if (!b) return null;
+  const height = Math.max(b.maxX - b.minX, b.maxY - b.minY) * 1.8 + 700;
+  return {
+    position: { x: b.cx, y: height, z: b.cy },
+    target: { x: b.cx, y: 0, z: b.cy },
+    time: Date.now(),
+  };
+}
+
+/** Комната preset=room: по метке R<n> (порядок model_get) или id сайта; иначе самая большая. */
+export function resolveRoom(rooms: RoomPolygon[], roomRef?: string): { room: RoomPolygon; label: string } {
+  if (rooms.length === 0) {
+    throw new McpError("GEOMETRY_CONFLICT", "в модели нет замкнутых помещений — вид из комнаты недоступен", {
+      details: { kind: "no_rooms" },
+    });
+  }
+  if (roomRef !== undefined && roomRef.trim() !== "") {
+    const ref = roomRef.trim();
+    const m = /^R(\d+)$/i.exec(ref);
+    const byLabel = m ? rooms[Number(m[1]) - 1] : undefined;
+    const room = byLabel ?? rooms.find((r) => r.roomId === ref);
+    if (!room) {
+      throw new McpError("NOT_FOUND", `комната ${ref} не найдена (метки комнат — из model_get)`, {
+        hint: "room — метка R<n> или id сайта из model_get",
+      });
+    }
+    const idx = rooms.indexOf(room) + 1;
+    return { room, label: `R${idx}` };
+  }
+  const largest = rooms.reduce((a, b) => (b.areaCm2 > a.areaCm2 ? b : a));
+  return { room: largest, label: `R${rooms.indexOf(largest) + 1}` };
+}
+
+/** Камера walker: глаз в углу комнаты на 160 см, цель — противоположный угол (см). */
+export function roomWalkerCamera(room: RoomPolygon): StorageWalker {
+  const xs = room.polygon.map((p) => p.x);
+  const ys = room.polygon.map((p) => p.y);
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minY = Math.min(...ys), maxY = Math.max(...ys);
+  const w = maxX - minX, h = maxY - minY;
+  let eye = { x: minX + w * 0.25, y: minY + h * 0.25 };
+  let look = { x: minX + w * 0.75, y: minY + h * 0.75 };
+  // В Г-образной комнате угол габаритного прямоугольника может лежать за стеной.
+  const poly = room.polygon;
+  if (!pointInPolygon(poly, eye) || !pointInPolygon(poly, look)) {
+    const edge = poly.findIndex((a, i) => {
+      const b = poly[(i + 1) % poly.length]!;
+      const n = edgeInwardNormal(a, b, poly);
+      if (!n) return false;
+      const mid = midpoint(a, b);
+      eye = { x: mid.x + 30 * n.x, y: mid.y + 30 * n.y };
+      look = { x: mid.x + 60 * n.x, y: mid.y + 60 * n.y };
+      return pointInPolygon(poly, eye) && pointInPolygon(poly, look);
+    });
+    if (edge < 0) throw new McpError("GEOMETRY_CONFLICT", "не удалось поставить камеру внутри выбранной комнаты");
+  }
+  return {
+    roomId: room.roomId,
+    position: [eye.x, 160, eye.y],
+    target: [look.x, 120, look.y],
+    time: Date.now(),
+  };
+}
+
+/** Внутренняя камера комнаты в формате localStorage savedCamera (глаз 160 см, цель 120 см). */
+export function roomInteriorCamera(room: RoomPolygon): StorageCamera {
+  const walker = roomWalkerCamera(room);
+  const [x, y, z] = walker.position;
+  const [tx, ty, tz] = walker.target;
+  return { position: { x, y, z }, target: { x: tx, y: ty, z: tz }, time: Date.now() };
+}
+
+/** Состояние камеры для пресета: localStorage-ключи и режим. */
+export function sceneCamera(preset: Render3dPreset, rooms: RoomPolygon[], roomRef?: string): { camera: SceneCamera; room: string | null } {
+  if (preset === "top") {
+    const saved = topCamera(rooms);
+    if (!saved) throw new McpError("GEOMETRY_CONFLICT", "в модели нет помещений — вид сверху не построить");
+    return { camera: { saved, walker: null, modes: { GENERAL: "MainCamera" } }, room: null };
+  }
+  if (preset === "room") {
+    const { room, label } = resolveRoom(rooms, roomRef);
+    // вид из комнаты — общая камера внутри помещения (проверено пробой: savedCamera
+    // применяется при загрузке). Тур-режим сайта комнату не переключает (клик по карте
+    // не меняет walker.roomId), поэтому внутренняя камера строится геометрией.
+    return { camera: { saved: roomInteriorCamera(room), walker: null, modes: { GENERAL: "MainCamera" } }, room: label };
+  }
+  return { camera: { saved: null, walker: null, modes: { GENERAL: "MainCamera" } }, room: null };
+}
+
+// ---------- PNG без зависимостей: размеры, уникальные цвета ----------
+type Img = { w: number; h: number; px: Uint8Array };
+
+/** Минимальный декодер PNG (8 бит/канал, color type 0/2/4/6) — только для подсчёта цветов. */
+export function decodePng(buf: Buffer): Img {
+  if (buf.length < 8 || buf.readUInt32BE(0) !== 0x89504e47) throw new McpError("INTERNAL", "снимок холста не является PNG");
+  let off = 8;
+  let w = 0, h = 0, bitDepth = 0, colorType = 0;
+  const idat: Buffer[] = [];
+  while (off + 8 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString("latin1", off + 4, off + 8);
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (type === "IHDR") {
+      w = data.readUInt32BE(0); h = data.readUInt32BE(4);
+      bitDepth = data[8]!; colorType = data[9]!;
+    } else if (type === "IDAT") idat.push(data);
+    else if (type === "IEND") break;
+    off += 12 + len;
+  }
+  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 0 ? 1 : colorType === 4 ? 2 : -1;
+  if (bitDepth !== 8 || bpp < 0) {
+    throw new McpError("INTERNAL", `снимок холста: неподдерживаемый PNG (bitDepth ${bitDepth}, colorType ${colorType})`);
+  }
+  const raw = inflateSync(Buffer.concat(idat));
+  const stride = w * bpp;
+  const out = new Uint8Array(w * h * 4);
+  const prev = new Uint8Array(stride);
+  const cur = new Uint8Array(stride);
+  let pos = 0;
+  for (let y = 0; y < h; y++) {
+    const filter = raw[pos++]!;
+    for (let x = 0; x < stride; x++) {
+      const v = raw[pos++]!;
+      const a = x >= bpp ? cur[x - bpp]! : 0;
+      const b = prev[x]!;
+      const c = x >= bpp ? prev[x - bpp]! : 0;
+      let r: number;
+      switch (filter) {
+        case 0: r = v; break;
+        case 1: r = v + a; break;
+        case 2: r = v + b; break;
+        case 3: r = v + ((a + b) >> 1); break;
+        case 4: {
+          const p = a + b - c;
+          const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+          r = v + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
+          break;
+        }
+        default: throw new McpError("INTERNAL", `снимок холста: неизвестный PNG-фильтр ${filter}`);
+      }
+      cur[x] = r & 0xff;
+    }
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      if (bpp >= 3) { out[i] = cur[x * bpp]!; out[i + 1] = cur[x * bpp + 1]!; out[i + 2] = cur[x * bpp + 2]!; }
+      else { out[i] = out[i + 1] = out[i + 2] = cur[x * bpp]!; }
+      out[i + 3] = bpp === 4 ? cur[x * bpp + 3]! : 255;
+    }
+    prev.set(cur);
+  }
+  return { w, h, px: out };
+}
+
+/** Число уникальных RGB-цветов снимка (признак непустоты кадра). */
+export function uniqueColors(img: Img): number {
+  const set = new Set<number>();
+  for (let i = 0; i < img.px.length; i += 4) set.add((img.px[i]! << 16) | (img.px[i + 1]! << 8) | img.px[i + 2]!);
+  return set.size;
+}
+
+/** Пустой/одноцветный кадр — провал, а не успех. */
+export function isBlankScene(colors: number): boolean {
+  return colors < RENDER_3D_MIN_COLORS;
+}
+
+type PageRig = { context: BrowserContext; page: Page; failure?: McpError; loaded: boolean };
+
+/** Временная страница читает модель POST-запросом. Сохранения и прочие POST запрещены. */
+export function visualRequest(method: string, url: string): "read" | "model" | "block" {
+  const u = new URL(url);
+  if (u.origin === BASE_URL && u.pathname === "/setup/api/visual/" && method === "POST") return "model";
+  if (method !== "GET" && method !== "HEAD") return "block";
+  if (u.pathname.startsWith("/setup/") || u.pathname.startsWith("/client/")) return "block";
+  return "read";
+}
+
+function mismatchError(): McpError {
+  return new McpError("EDITOR_PROJECT_MISMATCH", "3D-страница открыла другой проект или планировку", {
+    hint: "проверьте текущий проект и план сессии. Перед повторным project_open учтите несохранённые правки",
+  });
+}
+
+/** Сверка ответа до передачи модели странице. В visual верхний object_id может отсутствовать. */
+export function checkVisualModel(raw: RawLoadResponse, objectId: string, planId: string): void {
+  const loaded = parseLoadResponse(raw);
+  if (loaded.plan_id !== planId || (loaded.object_id && loaded.object_id !== objectId)) throw mismatchError();
+  for (const [actual, expected] of [[loaded.model.id, objectId], [loaded.model.plan_id, planId]]) {
+    if (actual && String(actual) !== "0" && String(actual) !== expected) throw mismatchError();
+  }
+  assertModelSafeForEditor(loaded.model as Model);
+}
+
+/** Выполняется в браузере до загрузки бандла. Все значения передаются аргументом. */
+export function initCamera({ objectId, planId, camera }: Pick<Render3dOptions, "objectId" | "planId"> & { camera: SceneCamera }): void {
+  if (location.origin !== "https://remplanner.ru" || window !== window.top) return;
+  const suffix = `_${objectId}_${planId}`;
+  if (camera.saved) localStorage.setItem("RPlanner_savedCamera" + suffix, JSON.stringify(camera.saved));
+  if (camera.walker) localStorage.setItem("RPlanner_walkerSavedCamera" + suffix, JSON.stringify(camera.walker));
+  localStorage.setItem("RPlanner_camByMode" + suffix, JSON.stringify({ ...camera.modes, time: Date.now() }));
+}
+
+async function open3dPage(session: SessionState, opts: Render3dOptions, camera: SceneCamera): Promise<PageRig> {
+  const browser = await getSharedBrowser();
+  const height = Math.max(600, Math.round(opts.widthPx * 0.625));
+  const context = await browser.newContext({ ...newContextOptions(), viewport: { width: opts.widthPx, height } });
+  try {
+    const cookies = session.cookies.filter((c) => c.domain.replace(/^\./, "") === "remplanner.ru" &&
+      (c.expires === -1 || c.expires > Date.now() / 1000));
+    if (cookies.length > 0) await context.addCookies(cookies);
+    const page = await context.newPage();
+    const rig: PageRig = { context, page, loaded: false };
+    await context.route("**/*", async (route) => {
+      const req = route.request();
+      const action = visualRequest(req.method(), req.url());
+      if (action === "block") return route.abort().catch(() => {});
+      if (action === "read") return route.continue().catch(() => {});
+      try {
+        if (new URL(req.url()).searchParams.get("object_id") !== opts.objectId) throw mismatchError();
+        await globalLimiter.acquire();
+        const response = await route.fetch({ maxRedirects: 0, timeout: BROWSER_TIMEOUT_MS });
+        if (!response.ok()) throw new McpError("SITE_ERROR", "не удалось загрузить модель 3D");
+        checkVisualModel(await response.json(), opts.objectId, opts.planId);
+        await route.fulfill({ response });
+        rig.loaded = true;
+      } catch (e) {
+        rig.failure = e instanceof McpError ? e : new McpError("SITE_ERROR", "не удалось проверить модель 3D");
+        await route.abort().catch(() => {});
+      }
+    });
+    await context.addInitScript(initCamera, { objectId: opts.objectId, planId: opts.planId, camera });
+    page.on("pageerror", (e) => {
+      if (/balconyDoor|reading 'type'|reading 'Context'/i.test(e.message)) rig.failure ??= engineCrashError();
+    });
+    await globalLimiter.acquire();
+    await page.goto(`${BASE_URL}/planner/visual/`, { waitUntil: "domcontentloaded", timeout: BROWSER_TIMEOUT_MS });
+    const attrs = await page.evaluate(() => ({
+      objectId: document.body.getAttribute("data-object-id"),
+      planId: document.body.getAttribute("data-plan_id"),
+    }));
+    if (attrs.objectId === null || attrs.objectId === "") {
+      throw new McpError("SESSION_EXPIRED", "3D-страница открылась без проекта (нет active-сессии или cookie объекта)", {
+        hint: "выполните project_open нужного проекта (и npm run login при истёкшей сессии)",
+      });
+    }
+    if (attrs.objectId !== opts.objectId || attrs.planId !== opts.planId) throw mismatchError();
+    return rig;
+  } catch (e) {
+    await context.close().catch(() => {});
+    if (e instanceof playwrightErrors.TimeoutError) throw emptySceneError(0);
+    if (e instanceof McpError) throw e;
+    throw new McpError("SITE_ERROR", "не удалось открыть страницу 3D");
+  }
+}
+
+async function canvasBox(page: Page): Promise<{ x: number; y: number; width: number; height: number } | null> {
+  return page.evaluate(() => {
+    const c = document.querySelector("#paint_scene > canvas") as HTMLCanvasElement | null;
+    if (!c) return null;
+    const r = c.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) return null;
+    return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) };
+  });
+}
+
+/** Ждём стабилизации сцены: два подряд одинаковых замера с непустым кадром. */
+export async function waitStableScene(rig: PageRig, deadline: number) {
+  const { page } = rig;
+  let previous = -1;
+  let colors = 0;
+  while (Date.now() < deadline) {
+    if (rig.failure) throw rig.failure;
+    await page.waitForTimeout(POLL_MS);
+    if (!rig.loaded) continue;
+    const box = await canvasBox(page);
+    if (!box) continue;
+    const png = await page.screenshot({
+      clip: box, animations: "disabled", timeout: Math.max(1, deadline - Date.now()),
+      // Панели и индикатор загрузки не должны давать цвета пустому WebGL-холсту.
+      style: "body * { visibility: hidden !important } #paint_scene > canvas { visibility: visible !important }",
+    });
+    const img = decodePng(png);
+    colors = uniqueColors(img);
+    if (rig.failure) throw rig.failure;
+    if (!isBlankScene(colors) && previous === colors) {
+      const webgl = await page.evaluate(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>("#paint_scene > canvas");
+        const gl = canvas?.getContext("webgl2");
+        return !!gl && !gl.isContextLost();
+      });
+      if (!webgl || Date.now() >= deadline) throw emptySceneError(colors);
+      return { png, width: img.w, height: img.h, colors };
+    }
+    previous = colors;
+  }
+  throw rig.failure ?? emptySceneError(colors);
+}
+
+function engineCrashError(): McpError {
+  return new McpError("RENDER_3D_EMPTY", "движок 3D упал при загрузке сцены", {
+    hint: "проверьте балконные двери в сохранённой модели. Известная причина — проём window_door без объекта balconyDoor",
+    details: { reason: "engine_crash" },
+  });
+}
+
+function emptySceneError(colors: number): McpError {
+  return new McpError("RENDER_3D_EMPTY", "холст пуст или WebGL не успел отрисовать стабильную сцену", {
+    hint: "проверьте WebGL2 в Chrome и наличие помещений в сохранённом проекте. Возможная причина — window_door без balconyDoor",
+    details: { unique_colors: colors, min_colors: RENDER_3D_MIN_COLORS },
+  });
+}
+
+function sanitize(name: string): string {
+  return name.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 40) || "object";
+}
+
+/**
+ * Снимок 3D-сцены открытого проекта: PNG в renders/ и base64 для MCP image-контента.
+ * Проект на сервере не меняется; запись visual API страницы блокируется.
+ */
+export async function render3dToFile(session: SessionState, opts: Render3dOptions, openPage = open3dPage): Promise<Rendered3d> {
+  const { camera, room } = sceneCamera(opts.preset, opts.rooms, opts.roomRef);
+  const rig = await openPage(session, opts, camera);
+  const { context, page } = rig;
+  try {
+    const deadline = Date.now() + SCENE_TIMEOUT_MS;
+    // Камера и тур реагируют на события только после инициализации сцены.
+    let shot = await waitStableScene(rig, deadline);
+    if (opts.preset === "iso") {
+      const switched = await page.evaluate(() => {
+        const sel = document.querySelector<HTMLSelectElement>("#camera_type");
+        if (!sel) return false;
+        sel.value = "CamOrtho";
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+        return sel.value === "CamOrtho";
+      });
+      if (!switched) throw new McpError("EDITOR_INCOMPATIBLE", "на странице 3D недоступен переключатель камеры");
+      shot = await waitStableScene(rig, deadline);
+    }
+    // Камера подтверждается значениями из localStorage: приложение применяет
+    // savedCamera при загрузке (top и room) и CamOrtho по select (iso).
+    const selected = await page.evaluate(({ preset, key, expected }) => {
+      if (preset === "iso") return document.querySelector<HTMLSelectElement>("#camera_type")?.value === "CamOrtho";
+      if (!expected) return false;
+      const cam = JSON.parse(localStorage.getItem("RPlanner_savedCamera_" + key) ?? "null");
+      if (!cam?.position || !cam?.target) return false;
+      const near = (a: number, b: number) => Math.abs(a - b) <= 5;
+      return cam.position.y > cam.target.y &&
+        near(cam.position.x, expected.position.x) && near(cam.position.y, expected.position.y) &&
+        near(cam.position.z, expected.position.z) && near(cam.target.x, expected.target.x) &&
+        near(cam.target.y, expected.target.y) && near(cam.target.z, expected.target.z);
+    }, { preset: opts.preset, key: `${opts.objectId}_${opts.planId}`, expected: camera.saved });
+    if (rig.failure) throw rig.failure;
+    if (!selected) throw new McpError("EDITOR_INCOMPATIBLE", "3D-страница не подтвердила выбранный ракурс или комнату");
+    const { png, width, height, colors } = shot;
+    const dir = opts.dir ?? RENDERS_DIR;
+    ensurePrivateDir(dir);
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const path = join(dir, `${sanitize(opts.objectId)}-3d-${opts.preset}-${stamp}.png`);
+    writePrivateFile(path, png);
+    return {
+      path,
+      base64: png.toString("base64"),
+      mimeType: "image/png",
+      widthPx: width,
+      heightPx: height,
+      preset: opts.preset,
+      room,
+      bytes: png.length,
+      uniqueColors: colors,
+    };
+  } catch (e) {
+    if (e instanceof playwrightErrors.TimeoutError) throw emptySceneError(0);
+    if (e instanceof McpError) throw e;
+    throw new McpError("SITE_ERROR", "не удалось получить снимок 3D");
+  } finally {
+    await context.close().catch(() => {});
+  }
+}
