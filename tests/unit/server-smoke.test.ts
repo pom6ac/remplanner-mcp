@@ -98,6 +98,8 @@ const EXPECTED_TOOLS = [
   "warm_wall_add", "warm_wall_list", "warm_wall_update", "warm_wall_delete",
   // §7.6
   "model_get", "model_validate", "render_plan",
+  // этап 516: снимок 3D-сцены (/planner/visual/, PRO)
+  "render_3d",
   // этап 458 (ревью 455 №6): аудит планировки только для чтения, без записи и сети
   "audit_layout",
   // этап 470 (P2): проверка комплектности готового PDF-альбома, read-only

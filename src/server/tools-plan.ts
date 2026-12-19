@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { SCENARIO_HINT } from "./context.ts";
 import type { ServerContext } from "./context.ts";
@@ -66,6 +67,8 @@ import { addItem, updateItem, deleteItem, socketGroupAngleDeg } from "../model/i
 import { compactModel, wallLengthMm } from "../model/compact.ts";
 import { validateModel } from "../model/validate.ts";
 import { renderPlanToFile } from "../render.ts";
+import { capture3d, publish3d, type Render3dPreset } from "../render3d.ts";
+import { modelHash } from "../model/canonical.ts";
 import type { Model, ItemProps } from "../model/types.ts";
 // DTO-слой (аудит 65 C4): zod-примитивы, ссылки/метки model_get и преобразования
 // editor↔public вынесены в src/dto; tools-*.ts — регистрация + workspace + DTO.
@@ -172,8 +175,11 @@ const ZONE_TOOL_TEXTS: Record<ZoneDelimiterType, { add: string; remove: string }
   },
 };
 
-export function planTools(ctx: ServerContext): Record<string, ToolDefLike> {
+export function planTools(ctx: ServerContext, render3d = capture3d): Record<string, ToolDefLike> {
   const wsOf = () => ctx.workspace();
+  // Дополнительная защита от застывшего canvas между вызовами. Храним только
+  // отпечатки PNG по ревизиям до завершения сессии MCP, в том числе при возврате к плану.
+  const frameViews = new Map<string, string>();
 
   // Тарифный гейт PRO-инструментов (этап 328, единое правило — реестр src/server/pro.ts):
   // инструмент, помеченный is_pro в разметке редактора, на тарифе без PRO отклоняется
@@ -4165,6 +4171,101 @@ export function planTools(ctx: ServerContext): Record<string, ToolDefLike> {
         return ok({ path: res.path, width_px: res.widthPx, sheet: res.sheet, bytes: res.bytes, revision: res.revision },
           [{ type: "image", data: res.base64, mimeType: "image/png" }]);
       },
+    ),
+
+    render_3d: tool(
+      "Снять 3D-вид открытого проекта (PRO). Возвращает PNG блоком image, путь в ~/.remplanner-mcp/renders/, " +
+        "ракурс, комнату, размеры, число байтов и уникальных цветов. В кадре только сохранённая на сервере версия. " +
+        "При dirty=true есть несохранённые правки. Инструмент не сохраняет проект. " +
+        "Пустой холст или таймаут WebGL дают RENDER_3D_EMPTY.",
+      {
+        preset: z.enum(["iso", "top", "room"]).optional().describe("iso — изометрия по умолчанию, top — сверху, room — из комнаты"),
+        room: z.string().trim().min(1).max(MAX_NAME_CHARS).optional().describe("для preset=room — метка R<n> сохранённого плана или id сайта. По умолчанию самая большая комната"),
+        width_px: z.number().int().min(320).max(MAX_RENDER_WIDTH_PX).optional().describe("ширина PNG в пикселях, по умолчанию 1600"),
+      },
+      async (a) => ctx.withOpenLock(async () => {
+        const ws = wsOf();
+        const preset = ((a["preset"] as string | undefined) ?? "iso") as Render3dPreset;
+        const roomRef = a["room"] as string | undefined;
+        if (roomRef !== undefined && preset !== "room") {
+          throw new McpError("INVALID_ARGUMENT", "room задаётся только для preset=room");
+        }
+        // тарифный гейт ДО браузера: 3D — PRO-страница сайта
+        await proGate("render_3d");
+        if (ctx.mode === "offline") {
+          throw new McpError("AUTH_REQUIRED", "3D-визуализация требует сайта и браузера — офлайн-режим её не поддерживает", {
+            hint: "уберите REMPLANNER_OFFLINE_FIXTURE и откройте проект PRO-аккаунта",
+          });
+        }
+        const project = ws.project;
+        if (!project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
+        const hashBefore = modelHash(ws.model);
+        const { objectId, planId, saveId, dirty } = project;
+        const session = ctx.session();
+        const res = await render3d(session, {
+          saveId,
+          objectId,
+          planId,
+          preset,
+          roomRef,
+          widthPx: (a["width_px"] as number | undefined) ?? 1600,
+          rooms: ws.savedRooms(),
+        });
+        // visual мог загрузить прежнюю ревизию до параллельной записи на сервер.
+        const fresh = await ctx.loadPlanModel(session, objectId, planId);
+        if (project !== ws.project || project.objectId !== objectId || project.planId !== planId || modelHash(ws.model) !== hashBefore) {
+          throw new McpError("WORKSPACE_GENERATION_CHANGED", "рабочая модель изменилась во время снимка 3D — повторите", {
+            details: { check: "model_hash", before: hashBefore, after: modelHash(ws.model) },
+          });
+        }
+        if (project.saveId !== saveId || project.dirty !== dirty) {
+          throw new McpError("WORKSPACE_GENERATION_CHANGED", "состояние сохранения изменилось во время снимка 3D — повторите");
+        }
+        const wrongId = (id: unknown, expected: string) => !!id && String(id) !== "0" && String(id) !== expected;
+        if (!saveId || fresh.save_id !== saveId || fresh.object_id !== objectId || fresh.plan_id !== planId ||
+          wrongId(fresh.model.id, objectId) || wrongId(fresh.model.plan_id, planId)) {
+          throw new McpError("RENDER_OUT_OF_SYNC", "сервер не подтвердил план и ревизию снимка 3D", {
+            hint: "проверьте несохранённые правки перед повторным project_open",
+          });
+        }
+        const digest = createHash("sha256").update(res.png).digest("hex");
+        const frame = JSON.stringify([project.objectId, project.planId, saveId, digest]);
+        const view = JSON.stringify([preset, res.room]);
+        if (frameViews.has(frame) && frameViews.get(frame) !== view) {
+          throw new McpError("EDITOR_INCOMPATIBLE", "3D-страница вернула одинаковый PNG для разных ракурсов");
+        }
+        const path = publish3d(project.objectId, res);
+        frameViews.set(frame, view);
+        return ok({
+          path,
+          width_px: res.widthPx,
+          height_px: res.heightPx,
+          preset: res.preset,
+          room: res.room,
+          bytes: res.png.length,
+          unique_colors: res.uniqueColors,
+          dirty,
+          ...(dirty
+            ? { note: "В кадре только сохранённая версия. Несохранённые правки можно проверить через render_plan." }
+            : {}),
+        }, [{ type: "image", data: res.png.toString("base64"), mimeType: "image/png" }]);
+      }).catch((e: unknown) => {
+        // И проверка PRO, и контрольный GET могут прерваться при чтении тела HTTP 200.
+        if (e instanceof Error && e.name === "TimeoutError") {
+          e = new McpError("TIMEOUT", "таймаут проверки тарифа или ревизии снимка 3D");
+        }
+        if (e instanceof McpError && e.code !== "INTERNAL" && e.code !== "SITE_ERROR") {
+          if (e.hint) throw e;
+          throw new McpError(e.code, e.message, {
+            hint: "проверьте параметры снимка и сохранённый план, затем повторите",
+            details: e.details,
+          });
+        }
+        throw new McpError(e instanceof McpError ? e.code : "INTERNAL", "не удалось получить снимок 3D", {
+          hint: "проверьте доступность сайта, Chrome с WebGL2 и права на каталог renders",
+        });
+      }),
+      { readOnlyHint: true, openWorldHint: true },
     ),
   };
 }

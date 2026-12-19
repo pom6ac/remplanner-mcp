@@ -29,7 +29,7 @@
 | 3. Планировка мебели | `/planner/support/video/furniture/` | https://www.youtube.com/watch?v=T5BBZKmwvYc | — |
 | 4. Электрика и освещение | `/planner/support/video/electrics/` | https://www.youtube.com/watch?v=OTBw7bCrv-o | Розетки 00:26, Выводы 05:36, Освещение 06:24, Выключатели 10:19, Проводка 11:54, Метраж 13:32, Распред. коробки 16:35 |
 | 5. Чистовая отделка | `/planner/support/video/facings/` | https://www.youtube.com/watch?v=XZVP-aCcyPw | Полы 00:10, Зонирование 02:44, Подъём пола 03:36, Плинтусы 04:43, Потолки 05:33, Короб 07:43, Закарнизные ниши 09:00, Стены 10:40, Плитка 13:45 |
-| 6. 3D-визуализация | `/planner/support/video/visual/` | https://www.youtube.com/watch?v=15adx2qg6wE | — (PRO) |
+| 6. 3D-визуализация | `/planner/support/video/visual/` | https://www.youtube.com/watch?v=15adx2qg6wE | `render_3d` (PRO, этап 516) |
 | 7. Развёртки стен | `/planner/support/video/projections/` | https://www.youtube.com/watch?v=sHqHKfm6Puc | нумерация 02:10, режимы 03:20, плитка 05:01, молдинги 06:18, ниши 07:15 |
 | 8. Инженерные системы | `/planner/support/video/engineer/` | https://www.youtube.com/watch?v=qaMF-CA_Lew | Водоснабжение 02:27, Автопостроение 06:33 |
 | 9. Дополнительные инструменты | `/planner/support/video/tools/` | https://www.youtube.com/watch?v=DLECjUlqX5M | Размеры 00:52, Комментарии 03:30 |
@@ -132,7 +132,12 @@ MCP** — `project_export_pdf`/`project_export_png` (клиентский `$Prin
 «загрязнённая» страница после неопределённого завершения — редактор открывается заново, отбор конкретных
 щитов в умолчании, PNG только штатным кликом по пункту меню;
 гейт — реестр `PRO_TOOL_GROUPS`, тест с моком free; живая проба —
-отчёт `.orca-reports/433-export.md`, исправления — `.orca-reports/437-fix-export.md`). SVG/DXF/3D остаются вне MCP.
+отчёт `.orca-reports/433-export.md`, исправления — `.orca-reports/437-fix-export.md`). SVG/DXF остаются вне MCP.
+
+**Этап 516.** `render_3d` (PRO) снимает PNG сохранённой сцены в изометрии, сверху или из комнаты.
+Страница `/planner/visual/` загружает модель с сервера. Несохранённые правки отмечены полем `dirty`.
+Гейт проверен на офлайн-фикстуре бесплатного тарифа. Механика снимка проверена в пробе 515.
+
 **Этап 486: «Построить автоматически» покрыт MCP** — `water_auto_build_preview`
 (глобалы `build_santeh_nodes`/`build_santeh_pipes`) и `shield_auto_build_preview`
 (`$ShieldBuilder.build`, деструктивен). Этап 488 (фикс ревью 487): мастера
