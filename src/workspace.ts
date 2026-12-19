@@ -236,7 +236,7 @@ export class Workspace {
    *  локальной моделью после операции; изменённые пользователем стены = разница
    *  «база → рабочая копия». С ревью 319 №1 — и снимок zone_c-делителей: комнаты
    *  с изменённым набором делителей считаются от той же базы. */
-  private roomSaveBase: { rooms: Record<string, unknown>; walls: Record<string, { p1: Point; p2: Point; depth?: number }>; zoneDelimiters: Record<string, unknown> } | null = null;
+  private roomSaveBase: ReturnType<Workspace["captureRoomBase"]> | null = null;
   /** Комнаты с правками пользовательских полей через MCP (room_set_name/
    *  room_set_color, этап 347): сверка комнат до записи — от рабочей копии,
    *  а не от базы, где правки ещё не сохранены. Сырые правки модели мимо
@@ -308,9 +308,10 @@ export class Workspace {
   }
 
   /** Комнаты, стены и zone_c-делители базы сверки комнат (модель с сервера / после последнего save). */
-  private captureRoomBase(): { rooms: Record<string, unknown>; walls: Record<string, { p1: Point; p2: Point; depth?: number }>; zoneDelimiters: Record<string, unknown> } {
+  private captureRoomBase() {
     const m = this.modelInternal! as unknown as Record<string, unknown>;
     return {
+      saveId: this.project!.saveId,
       rooms: structuredClone(((m["rooms2"] ?? m["rooms1"]) ?? {}) as Record<string, unknown>),
       walls: structuredClone((m["walls"] ?? {}) as Record<string, { p1: Point; p2: Point; depth?: number }>),
       zoneDelimiters: structuredClone((m["zone_delimiters"] ?? {}) as Record<string, unknown>),
@@ -469,7 +470,12 @@ export class Workspace {
 
   /** Геометрия камеры 3D берётся из базы последнего открытия/сохранения, даже при dirty. */
   savedRooms(): RoomPolygon[] {
-    return this.roomSaveBase ? roomPolygons({ rooms2: this.roomSaveBase.rooms } as Model) : this.rooms();
+    if (!this.roomSaveBase || this.roomSaveBase.saveId !== this.project?.saveId) {
+      throw new McpError("RENDER_OUT_OF_SYNC", "ревизия сохранённых комнат устарела после попытки сохранения", {
+        hint: "проверьте несохранённые правки перед повторным project_open",
+      });
+    }
+    return roomPolygons({ rooms2: this.roomSaveBase.rooms } as Model);
   }
 
   private pushSnapshot(label: string): void {
@@ -1065,13 +1071,12 @@ export class Workspace {
       onVerified: (model) => {
         this.assertSaveGeneration(gen, true);
         this.modelInternal = model;
-        // база сверки комнат — серверная истина после записи (этап 128);
-        // правки полей (этап 347) теперь в базе — отметки снимаются
-        this.roomSaveBase = this.captureRoomBase();
-        this.roomFieldEdited = new Set();
       },
       onSaved: () => {
         this.assertSaveGeneration(gen, true);
+        // Только здесь проект уже получил итоговый saveId проверенной модели.
+        this.roomSaveBase = this.captureRoomBase();
+        this.roomFieldEdited = new Set();
         this.snapshots = [];
         this.historyIndex = -1;
         this.pushSnapshot("saved");

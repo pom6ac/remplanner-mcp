@@ -256,7 +256,16 @@ export function isBlankScene({ w, h, px }: Img): boolean {
     }
   }
   // Одиночная точка даёт до трёх перепадов (сама, справа, снизу).
-  return tiles.filter(count => count >= 4).length < 6 || edges < w * h * 0.001;
+  // Узкая полоса может пересечь границу ячеек и занять два ряда или столбца.
+  const rows = new Set<number>(), columns = new Set<number>();
+  let active = 0;
+  tiles.forEach((count, i) => {
+    if (count < 4) return;
+    active++;
+    rows.add(Math.floor(i / 8));
+    columns.add(i % 8);
+  });
+  return active < 6 || rows.size < 3 || columns.size < 3 || edges < w * h * 0.001;
 }
 
 function sameFrame(a: Img, b: Img): boolean {
@@ -320,8 +329,16 @@ export function initCamera({ objectId, planId, camera }: Pick<Render3dOptions, "
     if (!renderer?.isWebGLRenderer) return;
     const render = renderer.render;
     renderer.render = function (scene: { isScene?: boolean }, camera: Camera) {
+      // Один renderer обслуживает и холст, и промежуточные WebGLRenderTarget.
+      const screen = renderer.getRenderTarget?.() === null;
       const result = render.apply(this, arguments);
-      if (scene?.isScene && renderer.domElement === document.querySelector("#paint_scene > canvas")) {
+      if (screen && renderer.domElement === document.querySelector("#paint_scene > canvas")) {
+        // Финальный проход без камеры сцены (например, полноэкранный quad)
+        // не подтверждает позу предыдущего прохода.
+        if (!scene?.isScene || renderer.getRenderTarget() !== null) {
+          win.__drawCamera = { ortho: false, matrix: [], version: (win.__drawCamera?.version ?? 0) + 1 };
+          return result;
+        }
         const ortho = !!camera.isOrthographicCamera;
         const matrix = camera.matrixWorld.elements;
         const prev = win.__drawCamera;
@@ -364,7 +381,8 @@ async function open3dPage(session: SessionState, opts: Render3dOptions, camera: 
         await route.fulfill({ response });
         rig.loaded = true;
       } catch (e) {
-        rig.failure = e instanceof McpError ? e : new McpError("SITE_ERROR", "не удалось проверить модель 3D");
+        rig.failure = e instanceof playwrightErrors.TimeoutError ? emptySceneError(0)
+          : e instanceof McpError ? e : new McpError("SITE_ERROR", "не удалось проверить модель 3D");
         await route.abort().catch(() => {});
       }
     });
@@ -493,7 +511,16 @@ function cameraMatches(actual: DrawCamera, expected: StorageCamera | "initial" |
   const m = actual.matrix;
   if (!m || m.length !== 16 || !m.every(Number.isFinite)) return false;
   if (expected === "initial") return !actual.ortho;
-  if (!expected) return actual.ortho && m[9]! > 0 && m[9]! < 1;
+  if (!expected) {
+    if (!actual.ortho) return false;
+    const x = Math.abs(m[8]!), z = Math.abs(m[10]!);
+    const elevation = Math.atan2(m[9]!, Math.hypot(x, z)) * 180 / Math.PI;
+    const azimuth = Math.atan2(Math.min(x, z), Math.max(x, z)) * 180 / Math.PI;
+    // Ортопроекция CamOrtho на кадре 523 (наклон ≈22°, азимут ≈11° от
+    // ближайшей оси) или классическая изометрия. Допуск по обеим осям 5°.
+    return (Math.abs(elevation - 22) <= 5 && Math.abs(azimuth - 11) <= 5) ||
+      (Math.abs(elevation - 35.264) <= 5 && Math.abs(azimuth - 45) <= 5);
+  }
   const { position: p, target: t } = expected;
   if (actual.ortho || Math.hypot(m[12]! - p.x, m[13]! - p.y, m[14]! - p.z) > 5) return false;
   if (room && !pointInPolygon(room.polygon, { x: m[12]!, y: m[14]! })) return false;

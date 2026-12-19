@@ -3,12 +3,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { stripTypeScriptTypes } from "node:module";
-import { maskSecrets } from "../../src/errors.ts";
+import { maskSecrets, McpError } from "../../src/errors.ts";
 import { runInNewContext } from "node:vm";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import type { BrowserContext, Page } from "playwright-core";
+import { errors as playwrightErrors, type BrowserContext, type Page } from "playwright-core";
 import { deflateSync, inflateSync } from "node:zlib";
 import {
   type StorageCamera,
@@ -188,7 +188,7 @@ test("render_3d: PNG-декодер отвергает не-PNG", () => {
 test("render_3d: детали по краям проходят при одноцветном центре", () => {
   // Синтетическая PNG с одноцветным центром и деталями по краям.
   const rows = Array.from({ length: 128 }, (_, y) =>
-    Array.from({ length: 128 }, (_, x) => y < 48 ? [x, y, 0] : [255, 255, 255]).flat());
+    Array.from({ length: 128 }, (_, x) => y < 48 ? [x % 8 * 32, y, 0] : [255, 255, 255]).flat());
   assert.equal(isBlankScene(decodePng(makePng(128, 128, rows))), false);
 });
 
@@ -246,11 +246,14 @@ function fakeScene(png: Buffer | ((camera: Draw) => Buffer), gl: boolean, saved:
     localStorage: { setItem: storage.set.bind(storage) },
     args: { objectId: "1", planId: "2", camera: { saved, modes: { GENERAL: "MainCamera" } } },
   });
-  const renderer = { isWebGLRenderer: true, domElement: canvas, render(_scene: object, _camera: object) {} };
+  let target: object | null = null;
+  const renderer = { getRenderTarget: () => target, isWebGLRenderer: true, domElement: canvas, render(_scene: object, _camera: object) {} };
   window.__THREE_DEVTOOLS__.dispatchEvent(new CustomEvent("observe", { detail: renderer }));
   const base = pattern((x, y) => [y, x % 256, (x * 19) % 256]);
   const initial = !ignoreCamera && saved ? saved : { position: { x: 10, y: 20, z: 10 }, target: { x: 0, y: 0, z: 0 } };
-  function draw(cam = initial, ortho = switched) {
+  const iso = { position: { x: 18, y: 37, z: 91 }, target: { x: 0, y: 0, z: 0 } };
+  function draw(cam = switched ? iso : initial, ortho = switched, offscreen = false) {
+    target = offscreen ? {} : null;
     const { position: p, target: t } = cam;
     const back = [p.x - t.x, p.y - t.y, p.z - t.z];
     const elements = [...Array(8).fill(0), ...back.map(v => v / Math.hypot(...back)), 0, p.x, p.y, p.z, 1];
@@ -283,6 +286,7 @@ async function sceneFixture() {
   ctx.authStatus = async () => ({ logged_in: true, tariff: "pro", mode: "account", projects_limit: null, account_email_masked: null });
   const model = JSON.parse(readFileSync(new URL("../fixtures/editor-corridor-3rooms.json", import.meta.url), "utf8")).model;
   async function open(object_id: string, plan_id: string, save_id: string) {
+    ctx.loadPlanModel = async () => ({ object_id, plan_id, save_id, model: { ...model, id: object_id, plan_id }, units: "cm" });
     await ctx.open(object_id, plan_id, { anon: false, loaded: { object_id, plan_id, save_id, model, units: "cm" } });
   }
   await open("1", "3", "4");
@@ -542,8 +546,13 @@ test("520 №9: pageerror, console, ошибка Blob и остановка пр
       if (event === "pageerror") handler(failure);
       if (event === "console") handler({ text: () => "Комнаты: 3 " + failure.message });
     },
-    goto() {}, waitForTimeout() {}, screenshot: () => detailed,
+    goto() {}, waitForTimeout() {},
+    screenshot: ({ style }: { style: string }) => {
+      assert.match(style, /visibility: hidden.*#paint_scene > canvas/);
+      return detailed;
+    },
     evaluate(fn: Function) {
+      if (fn.toString().includes("data-object-id")) return { object_id: marker, plan_id: marker };
       if (fn.toString().includes("visualGetRenderAsBlob")) return fn();
       if (fn.toString().includes("toDataURL")) return "data:image/png;base64," + detailed.toString("base64");
       return {};
@@ -560,7 +569,7 @@ test("520 №9: pageerror, console, ошибка Blob и остановка пр
     Buffer, inflateSync, maskSecrets,
     process: { argv: ["node", "probe"] }, console: { error: (m: string) => stderr.push(m), log: (m: string) => stdout.push(m) },
     chromeCandidates: () => ["fake"], loadSession: () => ({}), STATE_PATH: "", BASE_URL: "", BROWSER_TIMEOUT_MS: 1,
-    chromium: { launch: () => browser }, switchSessionObject: () => ({ cookies: [] }), fetchPlannerPage: () => "",
+    chromium: { launch: () => browser }, switchSessionObject: () => ({ cookies: [] }), fetchPlannerPage: () => `href="https://example.invalid/?test=${marker}/planner/visual/"`,
     window: { visualGetRenderAsBlob: () => { throw failure; } },
     mkdirSync() {}, readFileSync: () => detailed,
     writeFileSync(path: string, body: string) { if (path.endsWith(".json")) report = body; },
@@ -571,4 +580,103 @@ test("520 №9: pageerror, console, ошибка Blob и остановка пр
   assert.ok(result.flags[0].errors.length && result.element.console_counts.length && stderr.length && stdout.length);
   assert.ok([report, ...stdout, ...stderr].every(line => !line.includes(marker) && !line.includes("raw-stack")));
   assert.ok(result.error.code && result.error.hint);
+});
+
+test("522 №1: отказы route пробы не выводят query, cookie или заголовки в stderr", () => {
+  const script = readFileSync(new URL("../../scripts/probes/3d-visual.ts", import.meta.url), "utf8");
+  const source = stripTypeScriptTypes(script.slice(script.indexOf("function cookieArgs"), script.indexOf("async function waitScene")));
+  // Playwright вызывает обработчик отдельно от main. Необработанный отказ завершит дочерний процесс.
+  const child = spawnSync(process.execPath, ["--unhandled-rejections=strict", "--input-type=module"], {
+    encoding: "utf8", timeout: 5000, input: `
+      const BASE_URL = "", BROWSER_TIMEOUT_MS = 1, visualRequest = method => method;
+      ${source}
+      let handler, aborts = 0;
+      const context = { addCookies() {}, route(_, cb) { handler = cb }, newPage: () => ({ on() {}, goto() {} }) };
+      const v = await openVisual({ newContext: () => context }, []);
+      const fail = async () => { throw Error("https://example.invalid/?test=queryMark Cookie: cookieMark Authorization: headerMark") };
+      for (const stage of ["fetch", "fulfill", "continue", "ok"]) {
+        const route = {
+          request: () => ({ method: () => stage === "continue" ? "read" : "model", url: () => "" }),
+          abort: async () => { aborts++; await fail() }, continue: fail,
+          fetch: stage === "fetch" ? fail : async () => ({ text: () => JSON.stringify({ save_id: "queryMark", plan_id: 3 }) }),
+          fulfill: stage === "fulfill" ? fail : async () => {}
+        };
+        await handler(route);
+      }
+      console.log(JSON.stringify({ aborts, errors: v.errors, payloads: v.payloads }));
+    `,
+  });
+  assert.equal(/queryMark|cookieMark|headerMark/.test(child.stderr + child.stdout), false);
+  assert.equal(child.status, 0);
+  const result = JSON.parse(child.stdout);
+  assert.equal(result.aborts, 3);
+  assert.ok(result.errors.some((e: { code: string; hint: string }) => e.code === "ROUTE_FAILED" && e.hint));
+  assert.equal(result.payloads.at(-1).save_id, null);
+  assert.equal(result.payloads.at(-1).plan_id, 3);
+});
+
+test("522 №7: документирован только режим чтения пробы, каждый прежний флаг отклоняется отдельно", () => {
+  const path = fileURLToPath(new URL("../../scripts/probes/3d-visual.ts", import.meta.url));
+  for (const flag of ["--allow-write", "--write-only"]) {
+    const child = spawnSync(process.execPath, ["--import", new URL("../setup.ts", import.meta.url).href, path, flag],
+      { encoding: "utf8", timeout: 5000 });
+    assert.equal(child.status, 1);
+    assert.match(child.stderr, /Проба работает только на чтение/);
+  }
+  assert.match(readFileSync(new URL("../../README.md", import.meta.url), "utf8"), /3d-visual\.ts` работает только на чтение/);
+});
+
+test("522 №4: проход комнаты в render target не подменяет матрицу видимого top", async () => {
+  const rig = fakeScene(detailed, true);
+  const room = sceneCamera("room", ROOMS, "R2").camera.saved!;
+  rig.draw();
+  rig.page.waitForTimeout = async () => rig.draw(room, false, true);
+  await assert.rejects(capture3d({ cookies: [] }, { ...opts3d, preset: "room", roomRef: "R2" }, async () => rig, 250),
+    { code: "EDITOR_INCOMPATIBLE" });
+  assert.equal((await capture3d({ cookies: [] }, opts3d, async () => rig, 2000)).preset, "top");
+});
+
+test("522 №5: CamOrtho почти сверху, сбоку или вдоль стены не подтверждает iso", async () => {
+  for (const position of [{ x: 0, y: 2000, z: 0.1 }, { x: 100, y: 0.1, z: 100 }, { x: 0, y: 37, z: 91 }]) {
+    const rig = fakeScene(detailed, true, null);
+    const poll = rig.page.waitForTimeout;
+    let n = 0;
+    rig.page.waitForTimeout = async ms => {
+      if (++n <= 2) await poll(ms);
+      else rig.draw({ position, target: { x: 0, y: 0, z: 0 } }, true);
+    };
+    await assert.rejects(capture3d({ cookies: [] }, { ...opts3d, preset: "iso" }, async () => rig, 250),
+      { code: "EDITOR_INCOMPATIBLE" });
+  }
+});
+
+test("522 №6: таймаут fetch в обработчике visual даёт RENDER_3D_EMPTY и abort", async () => {
+  const script = readFileSync(new URL("../../src/render3d.ts", import.meta.url), "utf8");
+  const source = stripTypeScriptTypes(script.slice(script.indexOf("async function open3dPage"), script.indexOf("async function canvasBox")));
+  let handler!: (route: object) => Promise<void>;
+  const context = {
+    newPage: () => ({ on() {}, goto() {}, evaluate: () => ({ objectId: "1", planId: "3" }) }),
+    route(_: string, cb: typeof handler) { handler = cb; }, addInitScript() {},
+  };
+  const open = runInNewContext(source + "\nopen3dPage", {
+    getSharedBrowser: () => ({ newContext: () => context }), newContextOptions: () => ({}), globalLimiter: { acquire() {} },
+    URL, BROWSER_TIMEOUT_MS: 1, BASE_URL: "", visualRequest, initCamera, McpError, playwrightErrors,
+    emptySceneError: () => new McpError("RENDER_3D_EMPTY", "timeout"),
+  });
+  const rig = await open({ cookies: [] }, opts3d, {}, () => {});
+  let aborted = false;
+  await handler({
+    request: () => ({ method: () => "POST", url: () => "https://remplanner.ru/setup/api/visual/?object_id=1" }),
+    fetch: async () => { throw new playwrightErrors.TimeoutError("timeout"); },
+    abort: async () => { aborted = true; },
+  });
+  assert.ok(aborted);
+  assert.equal(rig.failure.code, "RENDER_3D_EMPTY");
+});
+
+test("522 №8: одиночная линия и полоса на стыке ячеек в обеих осях не образуют сцену", () => {
+  for (const line of [(x: number, y: number) => y === 2, (x: number, y: number) => y >= 7 && y <= 9,
+    (x: number) => x >= 39 && x <= 41]) {
+    assert.ok(isBlankScene(decodePng(pattern((x, y) => Array(3).fill(line(x, y) ? 0 : 255)))));
+  }
 });

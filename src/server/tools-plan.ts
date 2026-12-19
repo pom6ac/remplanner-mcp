@@ -4200,23 +4200,33 @@ export function planTools(ctx: ServerContext, render3d = capture3d): Record<stri
         const project = ws.project;
         if (!project) throw new McpError("INVALID_ARGUMENT", "проект не открыт — сначала project_open");
         const hashBefore = modelHash(ws.model);
-        const { saveId, dirty } = project;
-        const res = await render3d(ctx.session(), {
+        const { objectId, planId, saveId, dirty } = project;
+        const session = ctx.session();
+        const res = await render3d(session, {
           saveId,
-          objectId: project.objectId,
-          planId: project.planId,
+          objectId,
+          planId,
           preset,
           roomRef,
           widthPx: (a["width_px"] as number | undefined) ?? 1600,
           rooms: ws.savedRooms(),
         });
-        if (project !== ws.project || modelHash(ws.model) !== hashBefore) {
+        // visual мог загрузить прежнюю ревизию до параллельной записи на сервер.
+        const fresh = await ctx.loadPlanModel(session, objectId, planId);
+        if (project !== ws.project || project.objectId !== objectId || project.planId !== planId || modelHash(ws.model) !== hashBefore) {
           throw new McpError("WORKSPACE_GENERATION_CHANGED", "рабочая модель изменилась во время снимка 3D — повторите", {
             details: { check: "model_hash", before: hashBefore, after: modelHash(ws.model) },
           });
         }
         if (project.saveId !== saveId || project.dirty !== dirty) {
           throw new McpError("WORKSPACE_GENERATION_CHANGED", "состояние сохранения изменилось во время снимка 3D — повторите");
+        }
+        const wrongId = (id: unknown, expected: string) => !!id && String(id) !== "0" && String(id) !== expected;
+        if (!saveId || fresh.save_id !== saveId || fresh.object_id !== objectId || fresh.plan_id !== planId ||
+          wrongId(fresh.model.id, objectId) || wrongId(fresh.model.plan_id, planId)) {
+          throw new McpError("RENDER_OUT_OF_SYNC", "сервер не подтвердил план и ревизию снимка 3D", {
+            hint: "проверьте несохранённые правки перед повторным project_open",
+          });
         }
         const digest = createHash("sha256").update(res.png).digest("hex");
         const frame = JSON.stringify([project.objectId, project.planId, saveId, digest]);

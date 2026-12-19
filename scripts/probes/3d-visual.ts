@@ -3,7 +3,7 @@
 //
 // Что проверяет:
 //  1) URL 3D-вида и откуда страница берёт object_id/plan_id (cookie, не query);
-//  2) элемент сцены (canvas, id/класс, WebGL-контекст) и время готовности к снимку;
+//  2) элемент сцены (canvas, размеры, WebGL-контекст) и время готовности к снимку;
 //  3) способы снимка (page.screenshot / canvas.toDataURL / visualGetRenderAsBlob)
 //     и набор флагов headless Chrome, при которых WebGL-сцена вообще рисуется;
 //  4) управление ракурсом из JS (localStorage камеры, select камеры, тур-режим);
@@ -136,6 +136,11 @@ function cookieArgs(cookies: SessionCookie[]) {
     .map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path || "/" }));
 }
 
+function numericId(value: unknown): string | null {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+  return typeof value === "string" && /^\d+$/.test(value) ? value : null;
+}
+
 type VisualPage = {
   context: BrowserContext;
   page: Page;
@@ -158,23 +163,25 @@ async function openVisual(browser: Browser, cookies: SessionCookie[]): Promise<V
   const counts: string[] = [];
 
   await context.route("**/*", async (route) => {
-    const req = route.request();
-    const action = visualRequest(req.method(), req.url());
-    if (action === "block") { blockedWrites.n++; return route.abort(); }
-    if (action === "read") return route.continue();
-    const resp = await route.fetch({ maxRedirects: 0, timeout: BROWSER_TIMEOUT_MS });
-    const body = await resp.text();
     try {
+      const req = route.request();
+      const action = visualRequest(req.method(), req.url());
+      if (action === "block") { blockedWrites.n++; await route.abort(); return; }
+      if (action === "read") { await route.continue(); return; }
+      const resp = await route.fetch({ maxRedirects: 0, timeout: BROWSER_TIMEOUT_MS });
+      const body = await resp.text();
       const j = JSON.parse(body) as { save_id?: unknown; plan_id?: unknown };
+      await route.fulfill({ response: resp });
       payloads.push({
-        save_id: j.save_id === undefined ? null : String(j.save_id),
-        plan_id: typeof j.plan_id === "number" ? j.plan_id : null,
+        save_id: numericId(j.save_id),
+        plan_id: typeof j.plan_id === "number" && Number.isSafeInteger(j.plan_id) && j.plan_id >= 0 ? j.plan_id : null,
         bytes: body.length,
       });
     } catch {
-      /* не JSON — отдаём как есть */
+      // Playwright вызывает route вне main. В ошибке могут быть URL и заголовки запроса.
+      errors.push({ code: "ROUTE_FAILED", hint: "Проверьте доступность страницы 3D и загрузку модели." });
+      try { await route.abort(); } catch { /* контекст мог закрыться */ }
     }
-    await route.fulfill({ response: resp });
   });
 
   const page = await context.newPage();
@@ -208,7 +215,11 @@ async function waitScene(page: Page, timeoutMs = 45000): Promise<{ marks: { t: n
 
 /** Снимок страницы: пишет PNG и возвращает статистику по тем же байтам (без повторного чтения файла). */
 async function shot(page: Page, name: string): Promise<ReturnType<typeof shotStats>> {
-  const buf = await page.screenshot({ animations: "disabled" });
+  // В шапке страницы видны данные аккаунта. Сохраняем только сцену.
+  const buf = await page.screenshot({
+    animations: "disabled",
+    style: "body * { visibility: hidden !important } #paint_scene > canvas { visibility: visible !important }",
+  });
   const path = `${OUT_DIR}/${name}`;
   writeFileSync(path, buf);
   const img = decodePng(buf);
@@ -252,20 +263,19 @@ async function main(): Promise<void> {
         object_id: document.body.getAttribute("data-object-id"),
         plan_id: document.body.getAttribute("data-plan_id"),
         has_canvas: !!document.querySelector("canvas"),
-        visual_link: [...document.querySelectorAll("a")].map((a) => a.getAttribute("href")).filter((h) => h && h.includes("/planner/visual")).slice(0, 3),
       }));
       const payload = v.payloads.at(-1) ?? null;
       // ссылка на 3D-режим на странице редактора (только чтение HTML)
       const { fetchPlannerPage } = await import("../../src/api.ts");
       const plannerHtml = await fetchPlannerPage({ cookies: urlCookies, account: true }, URL_OBJECT, URL_PLAN);
-      const visualLinks = [...new Set([...plannerHtml.matchAll(/href="([^"]*\/planner\/visual\/)"/g)].map((m) => m[1]))];
+      const hasVisualLink = /href="[^"]*\/planner\/visual\/"/.test(plannerHtml);
       results["url"] = {
         page_path: "/planner/visual/",
         query_ignored: attrs.object_id === URL_OBJECT,
-        from_cookie: { object_id: attrs.object_id, plan_id: attrs.plan_id },
+        from_cookie: { object_id: numericId(attrs.object_id), plan_id: numericId(attrs.plan_id) },
         visual_api: payload ? { save_id: payload.save_id, plan_id: payload.plan_id, bytes: payload.bytes } : null,
         canvas_present: attrs.has_canvas,
-        link_on_planner_page: visualLinks,
+        link_on_planner_page: hasVisualLink,
         note: "object_id/plan_id страница берёт из cookies сессии (object_id, object_plan_id), query-параметры не влияют",
       };
       await v.context.close();
@@ -286,8 +296,8 @@ async function main(): Promise<void> {
         const gl = (c.getContext("webgl2") ?? c.getContext("webgl")) as WebGLRenderingContext | null;
         return {
           selector: "#paint_scene > canvas",
-          id: c.id,
-          class: c.className,
+          has_id: !!c.id,
+          class_count: c.classList.length,
           width: c.width,
           height: c.height,
           client: { w: c.clientWidth, h: c.clientHeight },
@@ -298,6 +308,7 @@ async function main(): Promise<void> {
       });
       results["element"] = {
         ...element,
+        three_revision: numericId(element.three_revision),
         ready: {
           first_colors_ms: firstAny?.t ?? null,
           scene_ms: sceneOk?.t ?? null,
@@ -340,7 +351,7 @@ async function main(): Promise<void> {
             fr.onload = () => resolve(String(fr.result));
             fr.readAsDataURL(png);
           });
-          return { present: true, ok: true, size: blob.size, type: blob.type, width: bmp.width, height: bmp.height, dataUrl };
+          return { present: true, ok: true, size: blob.size, type: ["image/jpeg", "image/png"].includes(blob.type) ? blob.type : null, width: bmp.width, height: bmp.height, dataUrl };
         } catch {
           return { present: true, ok: false, code: "BLOB_ERROR", hint: "Проверьте экспорт снимка в браузере." };
         }
@@ -384,7 +395,7 @@ async function main(): Promise<void> {
           webgl: await v.page.evaluate(() => {
             const c = document.querySelector("canvas") as HTMLCanvasElement | null;
             const gl = c ? (c.getContext("webgl2") as WebGL2RenderingContext | null) : null;
-            return gl ? gl.getParameter(gl.VERSION) : null;
+            return !!gl;
           }),
           ready: {
             scene_ms: sceneOk?.t ?? null,
@@ -413,10 +424,10 @@ async function main(): Promise<void> {
       const selectInfo = await v.page.evaluate(() => {
         const sel = document.querySelector("#camera_type") as HTMLSelectElement | null;
         if (!sel) return { ok: false };
-        const options = [...sel.options].map((o) => `${o.value}:${o.text}`);
+        const option_count = sel.options.length;
         sel.value = "CamOrtho";
         sel.dispatchEvent(new Event("change", { bubbles: true }));
-        return { ok: true, options, value: sel.value };
+        return { ok: sel.value === "CamOrtho", option_count };
       });
       await v.page.waitForTimeout(2500);
       const orthoStats = await shot(v.page, "3d-angle-iso.png");
@@ -427,7 +438,7 @@ async function main(): Promise<void> {
         const t = document.querySelector("#enter_tour_mode") as HTMLElement | null;
         if (!t) return { ok: false };
         t.click();
-        return { ok: true, switch_class: document.querySelector("#tour_mode_switch")?.className };
+        return { ok: true, has_switch: !!document.querySelector("#tour_mode_switch") };
       });
       await v.page.waitForTimeout(2500);
       const tourStats = await shot(v.page, "3d-angle-room.png");

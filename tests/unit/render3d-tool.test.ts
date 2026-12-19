@@ -131,6 +131,7 @@ async function open3dFixture() {
   ctx.session = () => ({ account: true, cookies: [] });
   ctx.authStatus = async () => ({ logged_in: true, tariff: "pro", mode: "account", projects_limit: null, account_email_masked: null });
   const model = JSON.parse(readFileSync(FIXTURE, "utf8")).model;
+  ctx.loadPlanModel = async () => ({ object_id: "1", plan_id: "2", save_id: "4", model: { ...model, id: "1", plan_id: "2" }, units: "cm" });
   await ctx.open("1", "2", { anon: false, loaded: { object_id: "1", plan_id: "2", save_id: "4", model, units: "cm" } });
   return ctx;
 }
@@ -161,7 +162,9 @@ test("518 №3: одна ревизия и один PNG для разных ра
   for (const args of [{ preset: "room", room: "R2" }, { preset: "iso" }, { preset: "top" }]) {
     assert.equal(errCode(await render.handler(args)), "EDITOR_INCOMPATIBLE");
   }
-  ctx.workspace().project!.saveId = "5";
+  const loaded = { ...await ctx.loadPlanModel(ctx.session(), "1", "2"), save_id: "5" };
+  ctx.loadPlanModel = async () => loaded;
+  await ctx.open("1", "2", { anon: false, loaded });
   assert.equal((await render.handler({ preset: "iso" })).isError, undefined);
 });
 
@@ -183,4 +186,47 @@ test("520 №9: внутренняя ошибка 3D не отдаёт клие�
     assert.ok(!JSON.stringify(result).includes(marker));
     assert.ok(JSON.parse((result.content[0] as { text: string }).text).hint);
   }
+});
+
+test("522 №2: после кадра проверяются серверная пара и ревизия, затем локальные изменения", async () => {
+  const ctx = await open3dFixture();
+  const ws = ctx.workspace();
+  const original = await ctx.loadPlanModel(ctx.session(), "1", "2");
+  let captured = false;
+  const render = planTools(ctx, async (_, opts) => {
+    captured = true;
+    return { png: Buffer.from("frame"), widthPx: 320, heightPx: 64, preset: opts.preset, room: null, uniqueColors: 2000 };
+  })["render_3d"]!;
+  for (const change of [{ save_id: "5" }, { plan_id: "9" }, { object_id: "9" }, { model: { id: "9" } }, {}]) {
+    captured = false;
+    let readAfter = false;
+    ctx.loadPlanModel = async (_, object, plan) => {
+      readAfter = captured && object === "1" && plan === "2";
+      if (!Object.keys(change).length) ws.project!.dirty = true;
+      return { ...original, ...change };
+    };
+    const result = await render.handler({});
+    assert.equal(errCode(result), Object.keys(change).length ? "RENDER_OUT_OF_SYNC" : "WORKSPACE_GENERATION_CHANGED");
+    assert.ok(readAfter);
+    assert.ok(result.content.every(c => c.type !== "image"));
+  }
+});
+
+test("522 №3: сбой force-save после смены saveId исключает камеру по старым комнатам", async () => {
+  const ctx = await open3dFixture();
+  const ws = ctx.workspace();
+  const server = await ctx.loadPlanModel(ctx.session(), "1", "2");
+  server.save_id = "5";
+  server.model.rooms2 = Object.fromEntries(Object.entries(server.model.rooms2 as object).reverse());
+  ws.deps.loadModel = ctx.loadPlanModel = async () => server;
+  ws.deps.openEditor = async () => { throw new Error("editor unavailable"); };
+  ws.apply("изменить рабочую копию", copy => { copy.rooms2 = {}; });
+  await assert.rejects(ws.save({ force: true }), /editor unavailable/);
+  assert.equal(ws.project!.saveId, "5");
+  let called = false;
+  const render = planTools(ctx, async () => { called = true; throw new Error("stale camera"); })["render_3d"]!;
+  assert.equal(errCode(await render.handler({ preset: "room", room: "R1" })), "RENDER_OUT_OF_SYNC");
+  assert.equal(called, false);
+  await ctx.open("1", "2", { anon: false, loaded: server });
+  assert.equal(ws.savedRooms()[0]!.roomId, Object.keys(server.model.rooms2 as object)[0]);
 });
